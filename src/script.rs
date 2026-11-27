@@ -1,0 +1,2877 @@
+//! LiveMaker 3 (LSB 117) command reader and interactive scene interpreter.
+
+mod audio;
+mod binary;
+mod database;
+mod expression;
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt,
+    sync::Arc,
+};
+
+use serde::Serialize;
+
+use crate::archive::key;
+use crate::menu::MenuButton;
+use crate::project::ProjectValue;
+use audio::{volume_percent, Audio, AUTOSCRAP, PAUSED, PLAYING, REPEAT, VOLUME};
+use binary::{Command, Instruction, Properties, Target, Word};
+use database::Database;
+use expression::{append, Expression, Value, Variables};
+
+pub use audio::{AudioEvent, AudioTrack};
+pub use binary::Program;
+
+const STEP_LIMIT: usize = 20_000;
+const CALL_LIMIT: usize = 64;
+const CHOICE_LIMIT: usize = 64;
+const OBJECT_LIMIT: usize = 256;
+const TIMED_FRAME_LIMIT: usize = 64;
+const TIMED_DURATION_LIMIT_MS: u64 = 300_000;
+const TIMER_QUANTUM_MS: u64 = 15;
+const TIMER_DELAY: usize = 0x1b;
+const TIMER_CALLBACK: usize = 0x22;
+const TEXT: usize = 0x33;
+const FONT_NAME: usize = 0x10;
+const FONT_HEIGHT: usize = 0x11;
+const LINE_SPACE: usize = 0x13;
+const FONT_COLOR: usize = 0x14;
+const MARGIN_X: usize = 0x34;
+const MARGIN_Y: usize = 0x35;
+const H_ALIGN: usize = 0x36;
+const FONT_SHADOW_COLOR: usize = 0x8e;
+const FONT_SHADOW: usize = 0x90;
+const PADDING_LEFT: usize = 0xac;
+const PADDING_RIGHT: usize = 0xad;
+const HANDLE_KEY: usize = 0x94;
+const READ_ONLY: usize = 0x63;
+const IME_MODE: usize = 0xa7;
+const TEXT_INPUT_LIMIT: usize = 4096;
+
+#[derive(Debug)]
+pub struct ScriptError(String);
+
+impl fmt::Display for ScriptError {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(output)
+    }
+}
+
+impl std::error::Error for ScriptError {}
+
+fn fail(message: impl Into<String>) -> ScriptError {
+    ScriptError(message.into())
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Scene {
+    pub canvas_width: i32,
+    pub canvas_height: i32,
+    pub title: Option<String>,
+    pub background: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub image_layers: Vec<ImageLayer>,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_layers: Option<Vec<MessageLayer>>,
+    pub choices: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub choice_images: Vec<ChoiceImage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice_menu: Option<ChoiceMenu>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_input: Option<TextInput>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub timed_frames: Vec<TimedFrame>,
+    /// Looping tracks to restore when loading this point in input history.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<AudioTrack>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub audio_events: Vec<AudioEvent>,
+    pub audio_sequence: u64,
+    pub finished: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TextInput {
+    pub prompt: String,
+    pub fields: Vec<TextField>,
+    pub submit_label: String,
+    pub cancel_label: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TextField {
+    pub text: String,
+    pub ime_mode: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ImageLayer {
+    pub left: i32,
+    pub top: i32,
+    #[serde(skip_serializing_if = "opaque")]
+    pub opacity: u8,
+    #[serde(flatten)]
+    pub content: LayerContent,
+}
+
+fn opaque(opacity: &u8) -> bool {
+    *opacity == 255
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum LayerContent {
+    Image {
+        source: String,
+    },
+    Fill {
+        fill_rgb: u32,
+        width: i32,
+        height: i32,
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TimedFrame {
+    pub duration_ms: u32,
+    pub background: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub image_layers: Vec<ImageLayer>,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_layers: Option<Vec<MessageLayer>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<AudioTrack>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub audio_events: Vec<AudioEvent>,
+    pub audio_sequence: u64,
+    /// One-shot playback IDs that must finish before the next frame.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub wait_audio: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ChoiceImage {
+    pub index: usize,
+    pub source: String,
+    pub left: i32,
+    pub top: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MessageLayer {
+    pub name: String,
+    pub text: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub visible: bool,
+    #[serde(flatten)]
+    pub style: StageTextStyle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StageTextStyle {
+    pub margin_left: i32,
+    pub margin_top: i32,
+    pub margin_right: i32,
+    pub margin_bottom: i32,
+    pub font_size: i32,
+    pub line_spacing: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    pub color: String,
+    pub align: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_color: Option<String>,
+    pub opacity: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_color: Option<String>,
+    pub shadow_size: i32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ChoiceMenu {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<i32>,
+    #[serde(flatten)]
+    pub style: StageTextStyle,
+    pub rows: Vec<ChoiceMenuRow>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ChoiceMenuRow {
+    pub row: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    pub text: String,
+}
+
+#[derive(Debug)]
+enum Script {
+    Unloaded(Vec<u8>),
+    Loaded(Arc<Program>),
+}
+
+#[derive(Debug)]
+struct Frame {
+    path: String,
+    pc: usize,
+    result: String,
+    args: Arc<Vec<Value>>,
+    branches: Vec<(u32, bool)>,
+    writing: Option<TextRun>,
+    pending_callback: Option<(String, String, Vec<Value>)>,
+    wait_deadline: Option<u64>,
+}
+
+impl Frame {
+    fn new(path: String) -> Self {
+        Self {
+            path,
+            pc: 0,
+            result: String::new(),
+            args: Arc::new(Vec::new()),
+            branches: Vec::new(),
+            writing: None,
+            pending_callback: None,
+            wait_deadline: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TextRun {
+    command: usize,
+    next: usize,
+    clear_before: bool,
+    wait_at_end: bool,
+    target: String,
+}
+
+#[derive(Debug)]
+struct MenuInput {
+    callback: String,
+    auto_scrap: bool,
+    choices: Vec<String>,
+    preview: Option<Arc<Vec<MenuButton>>>,
+    click: String,
+    hidden: Vec<bool>,
+    disabled: Vec<bool>,
+}
+
+struct PresentedTextInput {
+    root: String,
+    fields: Vec<String>,
+    submit: (String, String),
+    cancel: Option<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObjectKind {
+    Box,
+    Image,
+    Message,
+    Caption,
+    Button,
+    Edit,
+    Tile,
+    Menu,
+    Cinema,
+    Sound,
+    Timer,
+    Motion,
+    Scrollbar,
+    Cabinet,
+}
+
+#[derive(Debug)]
+struct Object {
+    kind: ObjectKind,
+    sequence: usize,
+    properties: BTreeMap<usize, Value>,
+    message_text: String,
+}
+
+#[derive(Debug)]
+struct Motion {
+    target: String,
+    property: usize,
+    value: Value,
+    deadline: u64,
+}
+
+#[derive(Default)]
+struct WaitDependencies {
+    audio: BTreeMap<String, u64>,
+    timed_objects: bool,
+}
+
+impl Object {
+    fn is_timed(&self) -> bool {
+        matches!(self.kind, ObjectKind::Motion | ObjectKind::Timer)
+    }
+
+    fn optional_number(&self, field: usize) -> Option<i32> {
+        self.properties
+            .get(&field)
+            .filter(|value| **value != Value::Empty)
+            .and_then(|value| value.integer().ok())
+    }
+
+    fn number(&self, field: usize, default: i32) -> i32 {
+        self.optional_number(field).unwrap_or(default)
+    }
+
+    fn set_property(&mut self, index: usize, value: Value) {
+        if self.kind == ObjectKind::Message && index == TEXT {
+            self.message_text = value.string().unwrap_or_default();
+        }
+        self.properties.insert(index, value);
+    }
+
+    fn source(&self) -> Option<&str> {
+        match self.properties.get(&3) {
+            Some(Value::Str(path)) if !path.is_empty() => Some(path),
+            _ => None,
+        }
+    }
+
+    fn parent(&self) -> &str {
+        match self.properties.get(&2) {
+            Some(Value::Str(name)) => name,
+            _ => "",
+        }
+    }
+
+    fn layer_content(&self) -> Option<LayerContent> {
+        match self.kind {
+            ObjectKind::Image | ObjectKind::Cinema => {
+                self.source().map(|source| LayerContent::Image {
+                    source: source.to_owned(),
+                })
+            }
+            ObjectKind::Box => {
+                let color = self.number(9, -1) as u32;
+                let width = self.number(6, 0);
+                let height = self.number(7, 0);
+                if width <= 0 || height <= 0 {
+                    return None;
+                }
+                let fill_rgb = color_rgb(color)?;
+                Some(LayerContent::Fill {
+                    fill_rgb,
+                    width,
+                    height,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn color_rgb(bgr: u32) -> Option<u32> {
+    (bgr <= 0xff_ffff).then_some(((bgr & 0xff) << 16) | (bgr & 0xff00) | ((bgr >> 16) & 0xff))
+}
+
+impl StageTextStyle {
+    fn from_object(object: &Object) -> Self {
+        let color =
+            |index| color_rgb(object.number(index, -1) as u32).map(|rgb| format!("#{rgb:06X}"));
+        let margin_x = object.number(MARGIN_X, 0).max(0);
+        let margin_y = object.number(MARGIN_Y, 0).max(0);
+        let shadow_size = object.number(FONT_SHADOW, 0).max(0);
+        Self {
+            margin_left: margin_x.saturating_add(object.number(PADDING_LEFT, 0).max(0)),
+            margin_top: margin_y,
+            margin_right: margin_x.saturating_add(object.number(PADDING_RIGHT, 0).max(0)),
+            margin_bottom: margin_y,
+            font_size: object.number(FONT_HEIGHT, 24).saturating_abs().max(1),
+            line_spacing: object.number(LINE_SPACE, 0).max(0),
+            font_family: property_string(&object.properties, FONT_NAME)
+                .ok()
+                .filter(|font| !font.is_empty()),
+            color: color(FONT_COLOR).unwrap_or_else(|| "#FFFFFF".into()),
+            align: match object.number(H_ALIGN, 0) {
+                1 => "center",
+                2 => "right",
+                _ => "left",
+            },
+            background_color: color(9),
+            opacity: object.number(0x0c, 255).clamp(0, 255) as u8,
+            shadow_color: (shadow_size > 0)
+                .then(|| color(FONT_SHADOW_COLOR).unwrap_or_else(|| "#000000".into())),
+            shadow_size,
+        }
+    }
+}
+
+pub struct Vm {
+    scripts: HashMap<String, Script>,
+    previews: HashMap<String, Result<Arc<Vec<MenuButton>>, String>>,
+    image_sizes: HashMap<String, (i32, i32)>,
+    text_resources: HashMap<String, String>,
+    database: Database,
+    history_limits: HashMap<String, i32>,
+    frame: Frame,
+    calls: Vec<(Frame, Value, Value)>,
+    variables: Variables,
+    objects: HashMap<String, Object>,
+    audio: Audio,
+    scene: Scene,
+    menus: HashMap<String, MenuInput>,
+    presented_menu: Option<String>,
+    presented_text_input: Option<PresentedTextInput>,
+    timers: HashMap<String, u64>,
+    motions: HashMap<String, Motion>,
+    clock_ms: u64,
+    random_state: u32,
+    sequence: usize,
+    failed: bool,
+}
+
+impl Vm {
+    pub fn new(entry: &str) -> Result<Self, ScriptError> {
+        let entry = key(entry).map_err(fail)?;
+        let mut variables = Variables::default();
+        for name in ["@KeyPush", "@KeyClick", "@KeyRepeat"] {
+            variables.assign(name.into(), Value::Array(Arc::new(Vec::new())))?;
+        }
+        for name in [
+            "@LClick",
+            "@RClick",
+            "@HistoryCount",
+            "@ParamCount",
+            "@StackCount",
+            "@TickCount",
+        ] {
+            variables.assign(name.into(), Value::Int(0))?;
+        }
+        variables.assign("@ParamStr".into(), Value::Array(Arc::new(Vec::new())))?;
+        Ok(Self {
+            scripts: HashMap::new(),
+            previews: HashMap::new(),
+            image_sizes: HashMap::new(),
+            text_resources: HashMap::new(),
+            database: Database::default(),
+            history_limits: HashMap::new(),
+            frame: Frame::new(entry),
+            calls: Vec::new(),
+            variables,
+            objects: HashMap::new(),
+            audio: Audio::default(),
+            scene: Scene::default(),
+            menus: HashMap::new(),
+            presented_menu: None,
+            presented_text_input: None,
+            timers: HashMap::new(),
+            motions: HashMap::new(),
+            clock_ms: 0,
+            random_state: 1,
+            sequence: 0,
+            failed: false,
+        })
+    }
+
+    pub fn insert_preview_menu(
+        &mut self,
+        path: &str,
+        buttons: Result<Vec<MenuButton>, String>,
+    ) -> Result<(), ScriptError> {
+        let path = key(path).map_err(fail)?;
+        if self.previews.contains_key(&path) {
+            return Err(fail(format!("duplicate preview menu {path:?}")));
+        }
+        self.previews.insert(path, buttons.map(Arc::new));
+        Ok(())
+    }
+
+    pub fn insert_image_size(
+        &mut self,
+        path: &str,
+        width: i32,
+        height: i32,
+    ) -> Result<(), ScriptError> {
+        if width <= 0 || height <= 0 {
+            return Err(fail("invalid image size"));
+        }
+        self.image_sizes
+            .insert(key(path).map_err(fail)?, (width, height));
+        Ok(())
+    }
+
+    pub fn set_project_value(
+        &mut self,
+        name: &str,
+        value: ProjectValue,
+    ) -> Result<(), ScriptError> {
+        let value = match value {
+            ProjectValue::Int(value) => Value::Int(value),
+            ProjectValue::Float(value) => Value::Float(value),
+            ProjectValue::Flag(value) => Value::Flag(value),
+            ProjectValue::String(value) => Value::Str(value),
+        };
+        self.variables.assign(name.into(), value)
+    }
+
+    pub fn set_screen_size(&mut self, width: i32, height: i32) -> Result<(), ScriptError> {
+        self.scene.canvas_width = width;
+        self.scene.canvas_height = height;
+        self.variables
+            .assign("@ScrWidth".into(), Value::Int(width))?;
+        self.variables
+            .assign("@ScrHeight".into(), Value::Int(height))
+    }
+
+    pub fn insert_text_resource(&mut self, path: &str, bytes: &[u8]) -> Result<(), ScriptError> {
+        let path = key(path).map_err(fail)?;
+        // Text tables may be Unicode or Windows-932.
+        let (encoding, offset) =
+            encoding_rs::Encoding::for_bom(bytes).unwrap_or((encoding_rs::SHIFT_JIS, 0));
+        let text = encoding.decode(&bytes[offset..]).0.into_owned();
+        self.text_resources.insert(path, text);
+        Ok(())
+    }
+
+    /// Store the compiled bytes. Decode a script when control flow first reaches it.
+    pub fn insert_script(&mut self, path: &str, bytes: &[u8]) -> Result<(), ScriptError> {
+        let path = key(path).map_err(fail)?;
+        if self.scripts.contains_key(&path) {
+            return Err(fail(format!("duplicate compiled script {path:?}")));
+        }
+        self.scripts
+            .insert(path, Script::Unloaded(bytes.to_owned()));
+        Ok(())
+    }
+
+    /// Run from the current instruction to the next dialogue, choice, or end.
+    pub fn advance(&mut self, choice: Option<usize>) -> Result<&Scene, ScriptError> {
+        if self.failed {
+            return Err(fail("script execution previously failed"));
+        }
+        if self.scene.finished {
+            return Err(fail("script execution has ended"));
+        }
+        if self.scene.text_input.is_some() {
+            return Err(fail("text input is required for the current scene"));
+        }
+        match (self.scene.choices.is_empty(), choice) {
+            (true, None) => {}
+            (false, Some(index)) if index < self.scene.choices.len() => {
+                if let Err(error) = self.choose(index) {
+                    self.failed = true;
+                    return Err(error);
+                }
+            }
+            _ => return Err(fail("unexpected input for the current scene")),
+        }
+        self.resume()
+    }
+
+    pub fn submit_text(&mut self, fields: Option<&[String]>) -> Result<&Scene, ScriptError> {
+        let input = self
+            .presented_text_input
+            .as_ref()
+            .ok_or_else(|| fail("no active text input"))?;
+        let (sender, callback) = match fields {
+            Some(fields) => {
+                if fields.len() != input.fields.len()
+                    || fields.iter().any(|field| field.len() > TEXT_INPUT_LIMIT)
+                {
+                    return Err(fail("invalid text input fields"));
+                }
+                input.submit.clone()
+            }
+            None => input
+                .cancel
+                .clone()
+                .ok_or_else(|| fail("text input cannot be cancelled"))?,
+        };
+        let input = self.presented_text_input.take().unwrap();
+        if let Some(fields) = fields {
+            for (name, value) in input.fields.iter().zip(fields) {
+                self.objects
+                    .get_mut(name)
+                    .unwrap()
+                    .properties
+                    .insert(TEXT, Value::Str(value.clone()));
+            }
+        }
+        self.scene.text_input = None;
+        if let Err(error) = self.invoke(&callback, &sender, Vec::new()) {
+            self.failed = true;
+            return Err(error);
+        }
+        self.resume()
+    }
+
+    fn resume(&mut self) -> Result<&Scene, ScriptError> {
+        self.scene.timed_frames.clear();
+        if let Err(error) = self.run() {
+            self.failed = true;
+            return Err(error);
+        }
+        self.update_background();
+        self.update_messages();
+        if self.scene.finished {
+            self.audio.stop_all();
+        }
+        self.scene.audio = self.audio.loops();
+        self.scene.audio_events = std::mem::take(&mut self.audio.events);
+        self.scene.audio_sequence = self.audio.sequence;
+        Ok(&self.scene)
+    }
+
+    fn program(&mut self, path: &str) -> Result<Arc<Program>, ScriptError> {
+        let script = self
+            .scripts
+            .get_mut(path)
+            .ok_or_else(|| fail(format!("missing compiled script {path:?}")))?;
+        if let Script::Unloaded(bytes) = script {
+            let program = Program::parse(bytes).map_err(|err| fail(format!("{path}: {err}")))?;
+            *script = Script::Loaded(Arc::new(program));
+        }
+        let Script::Loaded(program) = script else {
+            unreachable!()
+        };
+        Ok(Arc::clone(program))
+    }
+
+    fn run(&mut self) -> Result<(), ScriptError> {
+        for _ in 0..STEP_LIMIT {
+            let path = self.frame.path.clone();
+            let program = self.program(&path)?;
+            if let Some((callback, sender, args)) = self.frame.pending_callback.take() {
+                self.invoke(&callback, &sender, args)?;
+                continue;
+            }
+            if let Some(run) = self.frame.writing.take() {
+                let instruction = &program.instructions[run.command];
+                let Command::Text { text, .. } = &instruction.command else {
+                    unreachable!()
+                };
+                if self
+                    .write(run, text)
+                    .map_err(|err| instruction_error(&path, instruction, err))?
+                {
+                    return Ok(());
+                }
+                continue;
+            }
+            let Some(instruction) = program.instructions.get(self.frame.pc) else {
+                self.return_from_script()?;
+                if self.scene.finished {
+                    return Ok(());
+                }
+                continue;
+            };
+            self.frame.pc += 1;
+            self.frame
+                .branches
+                .retain(|(indent, _)| *indent <= instruction.indent);
+            if !matches!(instruction.command, Command::ElseIf(_) | Command::Else) {
+                self.frame
+                    .branches
+                    .retain(|(indent, _)| *indent < instruction.indent);
+            }
+            if instruction.muted
+                || self
+                    .frame
+                    .branches
+                    .iter()
+                    .any(|(indent, taken)| *indent < instruction.indent && !taken)
+            {
+                continue;
+            }
+            let yielded = self
+                .execute(instruction)
+                .map_err(|err| instruction_error(&path, instruction, err))?;
+            if yielded || self.scene.finished {
+                return Ok(());
+            }
+        }
+        let path = self.frame.path.clone();
+        let program = self.program(&path)?;
+        let instruction = program.instructions.get(self.frame.pc);
+        let message = fail(format!(
+            "{STEP_LIMIT} instructions executed without yielding a scene"
+        ));
+        Err(match instruction {
+            Some(instruction) => instruction_error(&path, instruction, message),
+            None => message,
+        })
+    }
+
+    fn eval(&mut self, expression: &Expression) -> Result<Value, ScriptError> {
+        self.eval_for_wait(expression, &mut WaitDependencies::default())
+    }
+
+    fn eval_for_wait(
+        &mut self,
+        expression: &Expression,
+        dependencies: &mut WaitDependencies,
+    ) -> Result<Value, ScriptError> {
+        let objects = &mut self.objects;
+        let audio = &self.audio;
+        let menus = &mut self.menus;
+        let text = &self.scene.text;
+        let resources = &self.text_resources;
+        let database = &mut self.database;
+        let images = &self.image_sizes;
+        let history_limits = &mut self.history_limits;
+        let random_state = &mut self.random_state;
+        self.variables
+            .evaluate(expression, &mut |opcode, args| match (opcode, args) {
+                (0x02, [name, property]) => {
+                    let name = name.string()?;
+                    let index = property_index(property)?;
+                    dependencies.timed_objects |= objects.get(&name).is_some_and(Object::is_timed);
+                    if index == PLAYING {
+                        if let Some(id) = audio.one_shot_id(&name) {
+                            dependencies.audio.insert(name.clone(), id);
+                        }
+                    }
+                    Ok(object_value(objects, audio, &name, index, text))
+                }
+                (0x13, [name]) => {
+                    let name = name.string()?;
+                    dependencies.timed_objects |= objects.get(&name).is_some_and(Object::is_timed);
+                    if let Some(id) = audio.one_shot_id(&name).filter(|_| {
+                        objects
+                            .get(&name)
+                            .is_some_and(|object| object.number(AUTOSCRAP, 0) != 0)
+                    }) {
+                        dependencies.audio.insert(name.clone(), id);
+                    }
+                    Ok(Value::Flag(objects.contains_key(&name)))
+                }
+                (0x1a, [limit]) => {
+                    let limit = limit.integer()?.max(0) as u32;
+                    // A seeded generator makes input-history replay repeatable.
+                    *random_state = random_state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    Ok(Value::Int(
+                        ((u64::from(*random_state) * u64::from(limit)) >> 32) as i32,
+                    ))
+                }
+                (0x45, [name]) => {
+                    let name = name.string()?;
+                    let exists = objects.contains_key(&name);
+                    Ok(Value::Flag(exists && on_primary(objects, &name)))
+                }
+                (0x9a, [name]) => {
+                    let name = name.string()?;
+                    Ok(Value::Flag(in_cabinet(objects, &name)))
+                }
+                (0x20, filters) => {
+                    let parent = filters.get(1).map(Value::string).transpose()?;
+                    let mut listed: Vec<_> = objects
+                        .iter()
+                        .filter(|(_, object)| {
+                            parent
+                                .as_deref()
+                                .is_none_or(|parent| parent == "ALL" || parent == object.parent())
+                        })
+                        .collect();
+                    listed.sort_unstable_by_key(|(_, object)| object.sequence);
+                    Ok(Value::Array(Arc::new(
+                        listed
+                            .into_iter()
+                            .map(|(name, _)| Value::Str(name.clone()))
+                            .collect(),
+                    )))
+                }
+                (0x21..=0x24, [name, offset]) => {
+                    let (left, top) = object_position(objects, &name.string()?, 0);
+                    let position = if opcode & 1 == 1 { left } else { top };
+                    let offset = offset.integer()?;
+                    Ok(Value::Int(if opcode <= 0x22 {
+                        offset.saturating_sub(position)
+                    } else {
+                        offset.saturating_add(position)
+                    }))
+                }
+                (0x47, [path]) => {
+                    let path = key(&path.string()?).map_err(fail)?;
+                    Ok(Value::Flag(
+                        resources.contains_key(&path) || images.contains_key(&path),
+                    ))
+                }
+                (0x48, [path]) => {
+                    let path = key(&path.string()?).map_err(fail)?;
+                    let text = resources.get(&path).cloned().unwrap_or_default();
+                    Ok(Value::Str(text))
+                }
+                (0x83 | 0x8c | 0x91, [name, choice]) => {
+                    let name = name.string()?;
+                    let menu = menus.get(&name);
+                    let index = menu.and_then(|menu| menu_choice_index(menu, choice));
+                    let choice = menu.zip(index);
+                    Ok(match opcode {
+                        0x83 => {
+                            Value::Flag(choice.is_some_and(|(menu, index)| !menu.disabled[index]))
+                        }
+                        0x8c => {
+                            Value::Flag(choice.is_some_and(|(menu, index)| !menu.hidden[index]))
+                        }
+                        _ => Value::Int(
+                            choice
+                                .and_then(|(menu, index)| menu.preview.as_ref()?.get(index))
+                                .map_or(0, |button| button.group),
+                        ),
+                    })
+                }
+                (0x84 | 0x8d | 0x93, [name, choice, flag]) => {
+                    let name = name.string()?;
+                    let flag = flag.truth()?;
+                    if let Some(menu) = menus.get_mut(&name) {
+                        if let Some(index) = menu_choice_index(menu, choice) {
+                            match opcode {
+                                0x84 => menu.disabled[index] = !flag,
+                                0x8d => menu.hidden[index] = !flag,
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(Value::Flag(flag))
+                }
+                (0xa3, [name, index]) => {
+                    let name = name.string()?;
+                    let index = index.integer()? as usize;
+                    Ok(Value::Str(
+                        menus
+                            .get(&name)
+                            .and_then(|menu| menu.choices.get(index))
+                            .cloned()
+                            .unwrap_or_default(),
+                    ))
+                }
+                (0x8e, [_]) => Ok(Value::Int(0)),
+                (0x8f, [name]) => Ok(Value::Int(
+                    history_limits.get(&name.string()?).copied().unwrap_or(0),
+                )),
+                (0x90, [name, count]) => {
+                    let count = count.integer()?.max(0);
+                    history_limits.insert(name.string()?, count);
+                    Ok(Value::Int(count))
+                }
+                _ => database.evaluate(opcode, args, resources)?.ok_or_else(|| {
+                    fail(format!(
+                        "unsupported expression function {opcode:#04x} with {} operands",
+                        args.len()
+                    ))
+                }),
+            })
+    }
+
+    fn condition(&mut self, expression: &Expression, default: bool) -> Result<bool, ScriptError> {
+        if expression.0.is_empty() {
+            return Ok(default);
+        }
+        self.eval(expression)?.truth()
+    }
+
+    fn eval_string(&mut self, expression: &Expression) -> Result<String, ScriptError> {
+        self.eval(expression)?.string()
+    }
+
+    fn execute(&mut self, instruction: &Instruction) -> Result<bool, ScriptError> {
+        match &instruction.command {
+            Command::If(expression) => {
+                let matches = self.condition(expression, false)?;
+                self.frame.branches.push((instruction.indent, matches));
+                if !matches {
+                    self.skip_block(instruction.indent)?;
+                }
+            }
+            Command::ElseIf(expression) => self.branch(instruction.indent, Some(expression))?,
+            Command::Else => self.branch(instruction.indent, None)?,
+            Command::Label(_) | Command::Comment => {}
+            Command::Jump(target, condition) => {
+                if self.condition(condition, true)? {
+                    let destination = self.destination(target)?;
+                    self.frame.path = destination.0;
+                    self.frame.pc = destination.1;
+                    self.frame.branches.clear();
+                }
+            }
+            Command::Call {
+                target,
+                result,
+                condition,
+                params,
+            } => {
+                if self.condition(condition, true)? {
+                    self.call(target, result, params)?;
+                }
+            }
+            Command::Exit(condition) => {
+                if self.condition(condition, true)? {
+                    self.return_from_script()?;
+                }
+            }
+            Command::Terminate => self.scene.finished = true,
+            Command::Wait {
+                condition,
+                time,
+                stop_event,
+            } => {
+                return self.wait(condition, time, stop_event);
+            }
+            Command::Box(props) => {
+                self.make_object(ObjectKind::Box, props)?;
+            }
+            Command::Image(props) => {
+                self.make_object(ObjectKind::Image, props)?;
+            }
+            Command::MessageBox(props) => {
+                self.make_object(ObjectKind::Message, props)?;
+            }
+            Command::Caption(props) => {
+                self.make_object(ObjectKind::Caption, props)?;
+            }
+            Command::Button(props) => {
+                self.make_object(ObjectKind::Button, props)?;
+            }
+            Command::Edit(props) => {
+                self.make_object(ObjectKind::Edit, props)?;
+            }
+            Command::Tile(props) => {
+                self.make_object(ObjectKind::Tile, props)?;
+            }
+            Command::Timer(props) => {
+                let name = self.make_object(ObjectKind::Timer, props)?;
+                let timer = &self.objects[&name];
+                let deadline = self.clock_ms + timer_delay(timer);
+                self.timers.insert(name, deadline);
+            }
+            Command::PropertyMotion {
+                name,
+                target,
+                property,
+                value,
+                time,
+                move_type,
+                paused,
+            } => {
+                let name = self.eval_string(name)?;
+                let target = self.eval_string(target)?;
+                let property = property_index(&self.eval(property)?)?;
+                let value = self.eval(value)?;
+                let duration = self.eval(time)?.integer()?.max(0) as u64;
+                self.eval(move_type)?;
+                let paused = self.condition(paused, false)?;
+                if self.objects.contains_key(&target) {
+                    self.insert_object(
+                        name.clone(),
+                        ObjectKind::Motion,
+                        BTreeMap::from([(PAUSED, Value::Flag(paused))]),
+                    )?;
+                    self.motions.insert(
+                        name,
+                        Motion {
+                            target,
+                            property,
+                            value,
+                            deadline: self.clock_ms + duration,
+                        },
+                    );
+                }
+            }
+            Command::Cinema(props) => {
+                self.make_object(ObjectKind::Cinema, props)?;
+            }
+            Command::Sound(props) => {
+                self.make_object(ObjectKind::Sound, props)?;
+            }
+            Command::Scrollbar(props) => {
+                self.make_object(ObjectKind::Scrollbar, props)?;
+            }
+            Command::MediaPlay(target) => {
+                let name = self.eval_string(target)?;
+                self.play_sound(&name);
+            }
+            Command::MovieStop {
+                target,
+                time,
+                wait,
+                stop_event,
+            } => {
+                let name = self.eval_string(target)?;
+                let fade_ms = self.eval(time)?.integer()?.max(0) as u32;
+                let wait = self.condition(wait, false)?;
+                self.eval(stop_event)?;
+                let stopped = self.audio.stop(&name, fade_ms);
+                self.remove_object(&name);
+                if stopped && wait && fade_ms > 0 {
+                    self.record_timed_frame(fade_ms, Vec::new())?;
+                }
+            }
+            Command::Flip {
+                wipe,
+                time,
+                reverse,
+                act,
+                targets,
+                delete,
+                params,
+                source,
+                stop_event,
+                difference_only,
+            } => {
+                let effect = self.eval(wipe)?.integer()?;
+                let duration_ms = self.eval(time)?.integer()?.max(0) as u32;
+                self.eval(reverse)?;
+                let action = self.condition(act, false)?;
+                let delete = self.condition(delete, false)?;
+                let targets = self.object_names(targets)?;
+                for arg in params {
+                    self.eval(arg)?;
+                }
+                self.eval(source)?;
+                self.eval(stop_event)?;
+                self.eval(difference_only)?;
+                self.flip(action, delete, &targets);
+                if effect > 0 && duration_ms > 0 {
+                    // Timed frames present the new composition for the transition interval.
+                    self.record_timed_frame(duration_ms, Vec::new())?;
+                } else {
+                    self.update_background();
+                }
+            }
+            Command::Calc(expression) => {
+                self.eval(expression)?;
+            }
+            Command::Declare {
+                name,
+                kind,
+                initial,
+                scope,
+            } => {
+                if *scope > 3 {
+                    return Err(fail(format!("unsupported variable scope {scope}")));
+                }
+                let value = self.eval(initial)?;
+                self.variables
+                    .declare_scoped(name.clone(), *kind, value, *scope)?;
+            }
+            Command::RemoveVariable(name) => self.variables.remove(name),
+            Command::GetProperty {
+                name,
+                property,
+                result,
+            } => {
+                let name = self.eval_string(name)?;
+                let property = property_index(&self.eval(property)?)?;
+                let value = object_value(
+                    &self.objects,
+                    &self.audio,
+                    &name,
+                    property,
+                    &self.scene.text,
+                );
+                self.variables.assign(result.clone(), value)?;
+            }
+            Command::SetProperty {
+                name,
+                property,
+                value,
+            } => {
+                let name = self.eval_string(name)?;
+                let property = property_index(&self.eval(property)?)?;
+                let value = self.eval(value)?;
+                if let Some(object) = self.objects.get_mut(&name) {
+                    if object.kind == ObjectKind::Sound {
+                        match property {
+                            VOLUME => self
+                                .audio
+                                .set_volume(&name, volume_percent(value.integer()?)),
+                            REPEAT => self.audio.set_repeat(&name, value.truth()?),
+                            _ => {}
+                        }
+                    }
+                    object.set_property(property, value);
+                }
+            }
+            Command::DeleteObject(expression) => {
+                let name = self.eval_string(expression)?;
+                self.remove_object(&name);
+            }
+            Command::Text {
+                text,
+                target,
+                history,
+                wait,
+                stop_event,
+            } => {
+                let target = self.eval_string(target)?;
+                self.eval(history)?;
+                let wait_at_end =
+                    self.condition(wait, false)? && self.condition(stop_event, false)?;
+                if let Some(object) = self.objects.get_mut(&target) {
+                    object.properties.insert(0x8b, Value::Flag(true));
+                }
+                let run = TextRun {
+                    command: self.frame.pc - 1,
+                    next: 0,
+                    clear_before: false,
+                    wait_at_end,
+                    target,
+                };
+                if !instruction.not_update {
+                    self.update_background();
+                }
+                return self.write(run, text);
+            }
+            Command::ClearText(target) => {
+                let target = self.eval_string(target)?;
+                self.clear_text(&target);
+            }
+            Command::Menu(properties) => {
+                self.open_menu(properties, false)?;
+            }
+            Command::PreviewMenu(properties) => {
+                self.open_menu(properties, true)?;
+            }
+            Command::CloseMenu(target) => {
+                let name = self.eval_string(target)?;
+                self.remove_object(&name);
+            }
+            Command::While(condition) => {
+                if !self.condition(condition, true)? {
+                    self.move_loop(instruction.indent, false, false)?;
+                }
+            }
+            Command::WhileLoop(step) => {
+                self.eval(step)?;
+                self.move_loop(instruction.indent, true, false)?;
+                // LiveMaker pumps input while scripts poll for an event. The
+                // click can change the condition before the next iteration.
+                if step.0.is_empty() && self.present_input() {
+                    return Ok(true);
+                }
+            }
+            Command::Break(condition) => {
+                if self.condition(condition, true)? {
+                    self.move_loop(instruction.indent, false, true)?;
+                }
+            }
+            Command::Continue(condition) => {
+                if self.condition(condition, true)? {
+                    self.move_loop(instruction.indent, true, true)?;
+                }
+            }
+            Command::ClearHistory => {}
+            Command::FormatHistory(name, target) => {
+                self.eval(name)?;
+                self.eval(target)?;
+            }
+            Command::Cabinet(props, invert, targets) => {
+                let props = self.eval_properties(props)?;
+                let name = property_string(&props, 1)?;
+                let invert = self.condition(invert, false)?;
+                let targets = self.object_names(targets)?;
+                self.cabinet(instruction.opcode == 60, name, invert, &targets)?;
+            }
+            Command::Unsupported => return Err(fail("opcode execution is outside this player")),
+        }
+        if !instruction.not_update {
+            self.update_background();
+        }
+        Ok(false)
+    }
+
+    fn branch(&mut self, indent: u32, condition: Option<&Expression>) -> Result<(), ScriptError> {
+        let Some((current, taken)) = self.frame.branches.pop() else {
+            return Err(fail("orphan Else/Elseif"));
+        };
+        if current != indent {
+            return Err(fail("orphan Else/Elseif"));
+        }
+        // A previously selected block suppresses all the remaining arms. Keep
+        // that history separate from whether this particular block will run.
+        if taken {
+            self.skip_block(indent)?;
+            self.frame.branches.push((indent, true));
+        } else {
+            let matches = match condition {
+                Some(expr) => self.condition(expr, false)?,
+                None => true,
+            };
+            self.frame.branches.push((indent, matches));
+            if !matches {
+                self.skip_block(indent)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_block(&mut self, indent: u32) -> Result<(), ScriptError> {
+        let path = self.frame.path.clone();
+        let program = self.program(&path)?;
+        while program
+            .instructions
+            .get(self.frame.pc)
+            .is_some_and(|item| item.indent > indent)
+        {
+            self.frame.pc += 1;
+        }
+        Ok(())
+    }
+
+    fn move_loop(&mut self, indent: u32, repeat: bool, from_body: bool) -> Result<(), ScriptError> {
+        let program = self.program(&self.frame.path.clone())?;
+        let current = self.frame.pc - 1;
+        let locate_end = |start: usize, level: u32| {
+            program.instructions[start + 1..]
+                .iter()
+                .position(|item| {
+                    item.indent == level && matches!(item.command, Command::WhileLoop(_))
+                })
+                .map(|offset| start + 1 + offset)
+        };
+        let (start, end) = if from_body || repeat {
+            program.instructions[..current]
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, item)| matches!(item.command, Command::While(_)))
+                .filter(|(_, item)| {
+                    if from_body {
+                        item.indent < indent
+                    } else {
+                        item.indent == indent
+                    }
+                })
+                .find_map(|(index, item)| {
+                    let end = locate_end(index, item.indent)?;
+                    (end >= current).then_some((index, end))
+                })
+        } else {
+            locate_end(current, indent).map(|end| (current, end))
+        }
+        .ok_or_else(|| fail("unmatched loop instruction"))?;
+        self.frame.pc = match (repeat, from_body) {
+            (true, true) => end,
+            (true, false) => start,
+            _ => end + 1,
+        };
+        Ok(())
+    }
+
+    fn invoke(&mut self, spec: &str, sender: &str, args: Vec<Value>) -> Result<(), ScriptError> {
+        let (script, label) = spec.rsplit_once(':').unwrap_or((spec, ""));
+        let path = script_key(script)?;
+        let line = if label.is_empty() {
+            0
+        } else {
+            self.program(&path)?
+                .instructions
+                .iter()
+                .enumerate()
+                .find_map(|(index, item)| match &item.command {
+                    Command::Label(name) if name == label => Some(index as u32),
+                    _ => None,
+                })
+                .or_else(|| label.parse().ok())
+                .ok_or_else(|| fail(format!("{path}: missing callback label {label:?}")))?
+        };
+        self.enter_call(&Target { path, line }, "", args)?;
+        self.variables
+            .assign("@Sender".into(), Value::Str(sender.to_owned()))
+    }
+
+    fn destination(&mut self, target: &Target) -> Result<(String, usize), ScriptError> {
+        let path = if target.path.is_empty() {
+            self.frame.path.clone()
+        } else {
+            script_key(&target.path)?
+        };
+        let program = self.program(&path)?;
+        let index = if target.line == 0 {
+            0
+        } else if program
+            .instructions
+            .get(target.line as usize)
+            .is_some_and(|item| matches!(item.command, Command::Label(_)))
+        {
+            target.line as usize
+        } else {
+            *program
+                .labels
+                .get(&target.line)
+                .ok_or_else(|| fail(format!("{path}: missing label at line {}", target.line)))?
+        };
+        Ok((path, index))
+    }
+
+    fn call(
+        &mut self,
+        target: &Target,
+        result: &str,
+        args: &[Expression],
+    ) -> Result<(), ScriptError> {
+        let args = args
+            .iter()
+            .map(|arg| self.eval(arg))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.enter_call(target, result, args)
+    }
+
+    fn enter_call(
+        &mut self,
+        target: &Target,
+        result: &str,
+        args: Vec<Value>,
+    ) -> Result<(), ScriptError> {
+        if self.calls.len() >= CALL_LIMIT {
+            return Err(fail("script call stack limit exceeded"));
+        }
+        let (path, pc) = self.destination(target)?;
+        let caller = std::mem::replace(
+            &mut self.frame,
+            Frame {
+                path,
+                pc,
+                result: result.to_owned(),
+                args: Arc::new(args),
+                branches: Vec::new(),
+                writing: None,
+                pending_callback: None,
+                wait_deadline: None,
+            },
+        );
+        let saved_result = self.variables.take("@Result");
+        let saved_sender = self.variables.read("@Sender").unwrap_or_default();
+        self.calls.push((caller, saved_result, saved_sender));
+        self.variables.enter_frame();
+        self.set_arguments()
+    }
+
+    fn set_arguments(&mut self) -> Result<(), ScriptError> {
+        self.variables.assign(
+            "@ParamCount".to_owned(),
+            Value::Int(self.frame.args.len() as i32),
+        )?;
+        self.variables.assign(
+            "@ParamStr".to_owned(),
+            Value::Array(Arc::clone(&self.frame.args)),
+        )?;
+        self.variables.assign(
+            "@StackCount".to_owned(),
+            Value::Int(self.calls.len() as i32),
+        )?;
+        Ok(())
+    }
+
+    fn return_from_script(&mut self) -> Result<(), ScriptError> {
+        if let Some((caller, previous_result, previous_sender)) = self.calls.pop() {
+            let result = self.variables.take("@Result");
+            self.variables.leave_frame();
+            self.variables
+                .assign("@Result".to_owned(), previous_result)?;
+            self.variables
+                .assign("@Sender".to_owned(), previous_sender)?;
+            let callee = std::mem::replace(&mut self.frame, caller);
+            if !callee.result.is_empty() {
+                self.variables.assign(callee.result, result)?;
+            }
+            self.set_arguments()?;
+        } else {
+            self.scene.finished = true;
+        }
+        Ok(())
+    }
+
+    fn open_menu(&mut self, expressions: &Properties, is_preview: bool) -> Result<(), ScriptError> {
+        let properties = self.eval_properties(expressions)?;
+        let name = property_string(&properties, 1)?;
+        if name.is_empty() {
+            return Err(fail("menu object has an empty name"));
+        }
+        let preview = if is_preview {
+            let path = key(&property_string(&properties, 3)?).map_err(fail)?;
+            Some(
+                self.previews
+                    .get(&path)
+                    .cloned()
+                    .ok_or_else(|| fail(format!("missing preview menu {path:?}")))?
+                    .map_err(fail)?,
+            )
+        } else {
+            None
+        };
+        let choices: Vec<_> = if let Some(buttons) = &preview {
+            buttons.iter().map(|button| button.name.clone()).collect()
+        } else {
+            property_string(&properties, 0x33)?
+                .lines()
+                .take(CHOICE_LIMIT + 1)
+                .map(str::to_owned)
+                .collect()
+        };
+        if choices.is_empty()
+            || choices.len() > CHOICE_LIMIT
+            || choices.iter().any(|choice| choice.is_empty())
+        {
+            return Err(fail("invalid menu choices"));
+        }
+        let on_select = property_string(&properties, 0x49)?;
+        let (callback, click) = if is_preview {
+            (property_string(&properties, 0x2c)?, on_select)
+        } else {
+            (on_select, String::new())
+        };
+        if callback.is_empty() && !is_preview {
+            return Err(fail("menu has no OnSelect callback"));
+        }
+        let auto_scrap = properties
+            .get(&0x48)
+            .map(Value::truth)
+            .transpose()?
+            .unwrap_or(false);
+        let count = choices.len();
+        let mut properties = properties;
+        properties.insert(0x2e, Value::Int(count as i32));
+        self.insert_object(name.clone(), ObjectKind::Menu, properties)?;
+        self.menus.insert(
+            name,
+            MenuInput {
+                callback,
+                auto_scrap,
+                choices,
+                preview,
+                click,
+                hidden: vec![false; count],
+                disabled: vec![false; count],
+            },
+        );
+        Ok(())
+    }
+
+    fn present_menu(&mut self) -> bool {
+        // An older menu can stay visible beneath a newly opened modal menu.
+        // A click-only toolbar is addressable by scripts but does not complete a choice.
+        let Some((name, menu)) = self
+            .menus
+            .iter()
+            .filter(|(name, menu)| {
+                !menu.callback.is_empty() && visible_on_primary(&self.objects, name)
+            })
+            .max_by_key(|(name, _)| self.objects[*name].sequence)
+        else {
+            return false;
+        };
+        let (left, top) = object_position(&self.objects, name, 0);
+        let object = &self.objects[name];
+        self.scene.choices.clear();
+        self.scene.choice_images.clear();
+        self.scene.choice_menu = menu.preview.is_none().then(|| ChoiceMenu {
+            x: (object.optional_number(4).is_some() || left != 0).then_some(left),
+            y: (object.optional_number(5).is_some() || top != 0).then_some(top),
+            width: object.optional_number(6).filter(|width| *width > 0),
+            height: object.optional_number(7).filter(|height| *height > 0),
+            style: StageTextStyle::from_object(object),
+            rows: Vec::new(),
+        });
+        for (index, choice) in menu.choices.iter().enumerate() {
+            if menu.hidden[index] {
+                continue;
+            }
+            let scene_index = self.scene.choices.len();
+            if let Some(layout) = &mut self.scene.choice_menu {
+                layout.rows.push(ChoiceMenuRow {
+                    row: layout.rows.len(),
+                    index: (!menu.disabled[index]).then_some(scene_index),
+                    text: choice.clone(),
+                });
+            }
+            if menu.disabled[index] {
+                continue;
+            }
+            self.scene.choices.push(choice.clone());
+            if let Some(button) = menu.preview.as_ref().and_then(|buttons| buttons.get(index)) {
+                if let Some(source) = &button.image {
+                    self.scene.choice_images.push(ChoiceImage {
+                        index: scene_index,
+                        source: source.clone(),
+                        left: left.saturating_add(button.x),
+                        top: top.saturating_add(button.y),
+                    });
+                }
+            }
+        }
+        let shown = !self.scene.choices.is_empty();
+        if !shown {
+            self.scene.choice_menu = None;
+        }
+        self.presented_menu = shown.then(|| name.clone());
+        shown
+    }
+
+    fn present_input(&mut self) -> bool {
+        self.present_text_input() || self.present_menu()
+    }
+
+    fn present_text_input(&mut self) -> bool {
+        let Ok(Value::Str(focus)) = self.variables.read("@ActiveCompo") else {
+            return false;
+        };
+        let Some(edit) = self.objects.get(&focus) else {
+            return false;
+        };
+        if edit.kind != ObjectKind::Edit || !visible_on_primary(&self.objects, &focus) {
+            return false;
+        }
+        let Some(root) = component_root(&self.objects, &focus) else {
+            return false;
+        };
+        let mut components: Vec<_> = self
+            .objects
+            .iter()
+            .filter(|(name, object)| {
+                matches!(
+                    object.kind,
+                    ObjectKind::Caption | ObjectKind::Button | ObjectKind::Edit
+                ) && component_root(&self.objects, name) == Some(root)
+                    && visible_on_primary(&self.objects, name)
+            })
+            .collect();
+        components.sort_unstable_by_key(|(_, object)| object.sequence);
+        let mut fields = Vec::new();
+        let mut scene_fields = Vec::new();
+        let mut buttons = Vec::new();
+        let mut prompt = None;
+        for (name, component) in components {
+            let label = property_string(&component.properties, TEXT).unwrap_or_default();
+            match component.kind {
+                ObjectKind::Edit if component.number(READ_ONLY, 0) == 0 => {
+                    fields.push(name.clone());
+                    scene_fields.push(TextField {
+                        text: label,
+                        ime_mode: component.number(IME_MODE, 0),
+                    });
+                }
+                ObjectKind::Button => {
+                    let callback =
+                        property_string(&component.properties, TIMER_CALLBACK).unwrap_or_default();
+                    if !callback.is_empty() {
+                        buttons.push((
+                            component.number(HANDLE_KEY, 0) != 0,
+                            label,
+                            (name.clone(), callback),
+                        ));
+                    }
+                }
+                ObjectKind::Caption if !label.is_empty() && prompt.is_none() => {
+                    prompt = Some(label);
+                }
+                _ => {}
+            }
+        }
+        if fields.is_empty() {
+            return false;
+        }
+        let Some(submit_index) = buttons
+            .iter()
+            .position(|(default, _, _)| *default)
+            .or_else(|| (!buttons.is_empty()).then_some(0))
+        else {
+            return false;
+        };
+        let (_, submit_label, submit) = buttons.remove(submit_index);
+        let cancel = buttons.into_iter().next();
+        self.scene.text_input = Some(TextInput {
+            prompt: prompt.unwrap_or_default(),
+            fields: scene_fields,
+            submit_label,
+            cancel_label: cancel.as_ref().map(|(_, label, _)| label.clone()),
+        });
+        self.presented_text_input = Some(PresentedTextInput {
+            root: root.to_owned(),
+            fields,
+            submit,
+            cancel: cancel.map(|(_, _, button)| button),
+        });
+        true
+    }
+
+    fn choose(&mut self, index: usize) -> Result<(), ScriptError> {
+        let name = self
+            .presented_menu
+            .take()
+            .ok_or_else(|| fail("no active menu"))?;
+        let menu = self
+            .menus
+            .get(&name)
+            .ok_or_else(|| fail("no active menu"))?;
+        let original_index = (0..menu.choices.len())
+            .filter(|index| !menu.hidden[*index] && !menu.disabled[*index])
+            .nth(index)
+            .ok_or_else(|| fail("choice is no longer available"))?;
+        let choice = Value::Str(menu.choices[original_index].clone());
+        let selected_index = Value::Int(original_index as i32);
+        self.variables
+            .assign("@SelStr".to_owned(), choice.clone())?;
+        self.variables
+            .assign("@SelIndex".to_owned(), selected_index.clone())?;
+        self.scene.choices.clear();
+        self.scene.choice_images.clear();
+        self.scene.choice_menu = None;
+        let callback = menu.callback.clone();
+        let click = menu.click.clone();
+        let args = vec![choice, selected_index];
+        if menu.auto_scrap {
+            self.remove_object(&name);
+        }
+        if click.is_empty() {
+            self.invoke(&callback, &name, args)
+        } else {
+            self.frame.pending_callback = Some((callback, name.clone(), args.clone()));
+            self.invoke(&click, &name, args)
+        }
+    }
+
+    fn remove_object(&mut self, name: &str) {
+        let mut pending = vec![name.to_owned()];
+        while let Some(name) = pending.pop() {
+            self.menus.remove(&name);
+            self.timers.remove(&name);
+            self.motions.remove(&name);
+            if self.objects.remove(&name).is_some() {
+                self.audio.stop(&name, 0);
+                let start = pending.len();
+                pending.extend(
+                    self.objects
+                        .iter()
+                        .filter(|(_, object)| object.parent() == name)
+                        .map(|(name, _)| name.clone()),
+                );
+                pending[start..].sort_unstable();
+            }
+        }
+    }
+
+    fn object_names(&mut self, args: &[Expression]) -> Result<HashSet<String>, ScriptError> {
+        let mut names = HashSet::new();
+        for arg in args {
+            names.extend(self.eval_string(arg)?.lines().map(str::to_owned));
+        }
+        Ok(names)
+    }
+
+    fn flip(&mut self, stay: bool, delete: bool, targets: &HashSet<String>) {
+        let mut hidden = Vec::new();
+        for (name, object) in &mut self.objects {
+            if matches!(
+                object.kind,
+                ObjectKind::Timer | ObjectKind::Motion | ObjectKind::Sound | ObjectKind::Cabinet
+            ) {
+                continue;
+            }
+            match object.parent() {
+                "\x01" => {
+                    object.properties.remove(&2);
+                }
+                "" if targets.contains(name) != stay => {
+                    if delete {
+                        hidden.push(name.clone());
+                    } else {
+                        object.properties.insert(2, Value::Str("\x01".into()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        hidden.sort_unstable();
+        for name in hidden {
+            self.remove_object(&name);
+        }
+    }
+
+    fn cabinet(
+        &mut self,
+        load: bool,
+        name: String,
+        invert: bool,
+        targets: &HashSet<String>,
+    ) -> Result<(), ScriptError> {
+        let source = if load { name.as_str() } else { "\x01" };
+        let destination = if load { "\x01" } else { &name };
+        for (object_name, object) in &mut self.objects {
+            if object.parent() == source && targets.contains(object_name) != invert {
+                object
+                    .properties
+                    .insert(2, Value::Str(destination.to_owned()));
+            }
+        }
+        if !load && !self.objects.contains_key(&name) {
+            self.insert_object(name, ObjectKind::Cabinet, BTreeMap::new())?;
+        }
+        Ok(())
+    }
+
+    fn eval_properties(
+        &mut self,
+        props: &Properties,
+    ) -> Result<BTreeMap<usize, Value>, ScriptError> {
+        props
+            .iter()
+            .map(|(key, expression)| Ok((*key, self.eval(expression)?)))
+            .collect()
+    }
+
+    fn make_object(
+        &mut self,
+        kind: ObjectKind,
+        properties: &Properties,
+    ) -> Result<String, ScriptError> {
+        let name = properties
+            .get(&1)
+            .map(|name| self.eval_string(name))
+            .transpose()?
+            .unwrap_or_default();
+        if name.is_empty() {
+            return Err(fail("scene object has an empty name"));
+        }
+        let mut initial = BTreeMap::new();
+        if let Some(source) = properties.get(&3) {
+            let source = self.eval(source)?;
+            if let Value::Str(path) = &source {
+                if let Some(&(width, height)) =
+                    key(path).ok().and_then(|path| self.image_sizes.get(&path))
+                {
+                    initial.insert(6, Value::Int(width));
+                    initial.insert(7, Value::Int(height));
+                }
+            }
+            initial.insert(3, source);
+        }
+        self.insert_object(name.clone(), kind, initial)?;
+        for (&index, expression) in properties {
+            if index == 1 || index == 3 {
+                continue;
+            }
+            let value = self.eval(expression)?;
+            if value != Value::Empty {
+                self.objects
+                    .get_mut(&name)
+                    .unwrap()
+                    .set_property(index, value);
+            }
+        }
+        if kind == ObjectKind::Caption && self.objects[&name].parent().is_empty() {
+            self.scene.title = self.objects[&name]
+                .properties
+                .get(&0x33)
+                .map(Value::string)
+                .transpose()?
+                .filter(|title| !title.is_empty());
+        }
+        if kind == ObjectKind::Sound && self.objects[&name].number(PAUSED, 0) == 0 {
+            self.play_sound(&name);
+        }
+        Ok(name)
+    }
+
+    fn play_sound(&mut self, name: &str) {
+        if let Some(object) = self
+            .objects
+            .get(name)
+            .filter(|object| object.kind == ObjectKind::Sound)
+        {
+            if let Some(source) = object.source().filter(|path| key(path).is_ok()) {
+                self.audio.play(
+                    name,
+                    source,
+                    object.number(REPEAT, 0) != 0,
+                    volume_percent(object.number(VOLUME, 1000)),
+                );
+            }
+        }
+    }
+
+    fn insert_object(
+        &mut self,
+        name: String,
+        kind: ObjectKind,
+        properties: BTreeMap<usize, Value>,
+    ) -> Result<(), ScriptError> {
+        if !self.objects.contains_key(&name) && self.objects.len() >= OBJECT_LIMIT {
+            return Err(fail("scene object limit exceeded"));
+        }
+        self.sequence += 1;
+        self.audio.stop(&name, 0);
+        self.menus.remove(&name);
+        self.timers.remove(&name);
+        self.motions.remove(&name);
+        let message_text = if kind == ObjectKind::Message {
+            self.scene.message_layers.get_or_insert_with(Vec::new);
+            property_string(&properties, TEXT).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.objects.insert(
+            name,
+            Object {
+                kind,
+                sequence: self.sequence,
+                properties,
+                message_text,
+            },
+        );
+        Ok(())
+    }
+
+    fn update_background(&mut self) {
+        let mut layers: Vec<_> = self
+            .objects
+            .iter()
+            .filter_map(|(name, object)| {
+                if self.presented_text_input.as_ref().is_some_and(|input| {
+                    component_root(&self.objects, name) == Some(input.root.as_str())
+                }) {
+                    return None;
+                }
+                let content = object.layer_content()?;
+                visible_on_primary(&self.objects, name).then_some((name, object, content))
+            })
+            .collect();
+        layers.sort_unstable_by_key(|(_, object, _)| (object.number(0x0d, 0), object.sequence));
+        self.scene.background = None;
+        self.scene.image_layers.clear();
+        for (index, (name, object, content)) in layers.into_iter().enumerate() {
+            let (left, top) = object_position(&self.objects, name, 0);
+            let opacity = object.number(0x0c, 255).clamp(0, 255) as u8;
+            if index == 0
+                && opacity == 255
+                && left == 0
+                && top == 0
+                && object.parent().is_empty()
+                && !self.objects.values().any(|child| {
+                    child.kind == ObjectKind::Message && child.parent() == name.as_str()
+                })
+            {
+                if let LayerContent::Image { source } = content {
+                    self.scene.background = Some(source);
+                    continue;
+                }
+            }
+            self.scene.image_layers.push(ImageLayer {
+                left,
+                top,
+                opacity,
+                content,
+            });
+        }
+    }
+
+    fn update_messages(&mut self) {
+        let Some(messages) = &mut self.scene.message_layers else {
+            return;
+        };
+        let mut objects: Vec<_> = self
+            .objects
+            .iter()
+            .filter(|(_, object)| object.kind == ObjectKind::Message)
+            .collect();
+        objects.sort_unstable_by_key(|(_, object)| (object.number(0x0d, 0), object.sequence));
+        messages.clear();
+        for (name, object) in objects {
+            let (x, y) = object_position(&self.objects, name, 0);
+            let parent = self.objects.get(object.parent());
+            let parent_width = parent.map_or(self.scene.canvas_width, |parent| {
+                parent.number(6, self.scene.canvas_width)
+            });
+            let parent_height = parent.map_or(self.scene.canvas_height, |parent| {
+                parent.number(7, self.scene.canvas_height)
+            });
+            let width = object.number(6, parent_width.saturating_sub(object.number(4, 0)));
+            let height = object.number(7, parent_height.saturating_sub(object.number(5, 0)));
+            messages.push(MessageLayer {
+                name: name.clone(),
+                text: object.message_text.clone(),
+                x,
+                y,
+                width,
+                height,
+                visible: visible_on_primary(&self.objects, name),
+                style: StageTextStyle::from_object(object),
+            });
+        }
+    }
+
+    fn wait(
+        &mut self,
+        condition: &Expression,
+        time: &Expression,
+        stop_event: &Expression,
+    ) -> Result<bool, ScriptError> {
+        let mut dependencies = WaitDependencies::default();
+        if !condition.0.is_empty() && !self.eval_for_wait(condition, &mut dependencies)?.truth()? {
+            self.frame.wait_deadline = None;
+            return Ok(false);
+        }
+        let stop_event = self.condition(stop_event, false)?;
+        let milliseconds = self.eval(time)?.integer()?;
+        let wait_audio = dependencies.audio;
+        if !stop_event && wait_audio.is_empty() && (milliseconds > 0 || dependencies.timed_objects)
+        {
+            let deadline = if milliseconds > 0 {
+                Some(
+                    *self
+                        .frame
+                        .wait_deadline
+                        .get_or_insert(self.clock_ms + milliseconds as u64),
+                )
+            } else {
+                None
+            };
+            if self.process_next_event(deadline, dependencies.timed_objects)? {
+                return Ok(false);
+            }
+        }
+        if milliseconds > 0 {
+            let remaining = self
+                .frame
+                .wait_deadline
+                .take()
+                .map_or(milliseconds as u64, |deadline| {
+                    deadline.saturating_sub(self.clock_ms)
+                });
+            if remaining > 0 {
+                self.record_timed_frame(remaining as u32, Vec::new())?;
+            }
+            return Ok(false);
+        }
+        if !wait_audio.is_empty() {
+            // The frontend waits for completion. The subsequent script starts
+            // from the state it will see when those clips have ended.
+            self.record_timed_frame(0, wait_audio.values().copied().collect())?;
+            for channel in wait_audio.keys() {
+                self.audio.complete(channel);
+                if self
+                    .objects
+                    .get(channel)
+                    .is_some_and(|object| object.number(AUTOSCRAP, 0) != 0)
+                {
+                    self.remove_object(channel);
+                }
+            }
+            return Ok(false);
+        }
+        if self.present_input() {
+            // The handler can change the wait predicate before it is rechecked.
+            self.frame.pc -= 1;
+        }
+        Ok(true)
+    }
+
+    fn process_next_event(
+        &mut self,
+        until: Option<u64>,
+        pump_idle: bool,
+    ) -> Result<bool, ScriptError> {
+        let active = |name: &str| self.objects[name].number(PAUSED, 0) == 0;
+        let timer_active = |timer: &Object| {
+            timer.number(PAUSED, 0) == 0
+                && (pump_idle
+                    || timer.number(TIMER_DELAY, 0) > 0
+                    || timer.number(AUTOSCRAP, 0) != 0)
+        };
+        let next = self
+            .timers
+            .iter()
+            .filter(|(name, _)| timer_active(&self.objects[*name]))
+            .map(|(_, &deadline)| deadline)
+            .chain(
+                self.motions
+                    .iter()
+                    .filter(|(name, _)| active(name))
+                    .map(|(_, motion)| motion.deadline),
+            )
+            .min();
+        let Some(next) = next.filter(|&next| until.is_none_or(|until| next <= until)) else {
+            return Ok(false);
+        };
+        if next > self.clock_ms {
+            let delay = u32::try_from(next - self.clock_ms)
+                .map_err(|_| fail("timer delay exceeds supported range"))?;
+            self.record_timed_frame(delay, Vec::new())?;
+        }
+        let mut finished: Vec<_> = self
+            .motions
+            .iter()
+            .filter(|(name, motion)| {
+                motion.deadline <= self.clock_ms && self.objects[*name].number(PAUSED, 0) == 0
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        finished.sort_unstable_by_key(|name| self.objects[name].sequence);
+        for name in finished {
+            let motion = self.motions.remove(&name).unwrap();
+            self.remove_object(&name);
+            if let Some(target) = self.objects.get_mut(&motion.target) {
+                target.set_property(motion.property, motion.value);
+            }
+        }
+        let timer = self
+            .timers
+            .iter()
+            .filter(|(name, deadline)| {
+                **deadline <= self.clock_ms && timer_active(&self.objects[*name])
+            })
+            .min_by_key(|(name, deadline)| (**deadline, self.objects[*name].sequence));
+        self.frame.pc -= 1;
+        if let Some((name, _)) = timer {
+            let name = name.clone();
+            let timer = &self.objects[&name];
+            let callback = property_string(&timer.properties, TIMER_CALLBACK)?;
+            if timer.number(AUTOSCRAP, 0) != 0 {
+                self.remove_object(&name);
+            } else {
+                self.timers
+                    .insert(name.clone(), self.clock_ms + timer_delay(timer));
+            }
+            if !callback.is_empty() {
+                self.invoke(&callback, &name, Vec::new())?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn record_timed_frame(
+        &mut self,
+        duration_ms: u32,
+        wait_audio: Vec<u64>,
+    ) -> Result<(), ScriptError> {
+        let total_ms: u64 = self
+            .scene
+            .timed_frames
+            .iter()
+            .map(|frame| u64::from(frame.duration_ms))
+            .sum();
+        if total_ms + u64::from(duration_ms) > TIMED_DURATION_LIMIT_MS {
+            return Err(fail(
+                "timed frames exceed five minutes between interactive scenes",
+            ));
+        }
+        self.clock_ms += u64::from(duration_ms);
+        self.variables
+            .assign("@TickCount".into(), Value::Int(self.clock_ms as i32))?;
+        self.update_background();
+        self.update_messages();
+        if let Some(previous) = self.scene.timed_frames.last_mut() {
+            if self.audio.events.is_empty()
+                && wait_audio.is_empty()
+                && previous.wait_audio.is_empty()
+                && previous.background == self.scene.background
+                && previous.image_layers == self.scene.image_layers
+                && previous.text == self.scene.text
+                && previous.message_layers == self.scene.message_layers
+            {
+                previous.duration_ms += duration_ms;
+                return Ok(());
+            }
+        }
+        if self.scene.timed_frames.len() >= TIMED_FRAME_LIMIT {
+            return Err(fail(
+                "too many distinct timed frames between interactive scenes",
+            ));
+        }
+        self.scene.timed_frames.push(TimedFrame {
+            duration_ms,
+            background: self.scene.background.clone(),
+            image_layers: self.scene.image_layers.clone(),
+            text: self.scene.text.clone(),
+            message_layers: self.scene.message_layers.clone(),
+            audio: self.audio.loops(),
+            audio_events: std::mem::take(&mut self.audio.events),
+            audio_sequence: self.audio.sequence,
+            wait_audio,
+        });
+        Ok(())
+    }
+
+    fn write(&mut self, mut run: TextRun, text: &[Word]) -> Result<bool, ScriptError> {
+        if run.clear_before {
+            self.clear_text(&run.target);
+            run.clear_before = false;
+        }
+        while let Some(word) = text.get(run.next) {
+            run.next += 1;
+            let word = match word {
+                Word::Conditional(target, word) if target.as_ref() == run.target => word.as_ref(),
+                Word::Conditional(_, _) => continue,
+                word => word,
+            };
+            match word {
+                Word::Text(value) => self.append_text(&run.target, value)?,
+                Word::Variable(name) => {
+                    let value = self.variables.read(name)?.string()?;
+                    self.append_text(&run.target, &value)?;
+                }
+                Word::Line => self.append_text(&run.target, "\n")?,
+                Word::Clear => self.clear_text(&run.target),
+                Word::Page if self.scene.text.is_empty() => {}
+                Word::Page | Word::Pause => {
+                    run.clear_before = matches!(word, Word::Page);
+                    if run.next == text.len() {
+                        run.wait_at_end = false;
+                    }
+                    self.frame.writing = Some(run);
+                    return Ok(true);
+                }
+                Word::Event(event) if !event.is_empty() => {
+                    let spec = self
+                        .objects
+                        .get(&run.target)
+                        .map(|object| property_string(&object.properties, 0x22))
+                        .transpose()?
+                        .unwrap_or_default();
+                    if !spec.is_empty() {
+                        let sender = run.target.clone();
+                        let args = event
+                            .trim_start_matches('\x01')
+                            .split_terminator("\r\n")
+                            .map(|arg| Value::Str(arg.to_owned()))
+                            .collect();
+                        self.frame.writing = Some(run);
+                        self.invoke(&spec, &sender, args)?;
+                        return Ok(false);
+                    }
+                }
+                Word::Event(_) => {}
+                Word::Conditional(_, _) => {
+                    return Err(fail("targeted text is outside this player"))
+                }
+                Word::Unsupported(feature) => {
+                    return Err(fail(format!("TpWord {feature} is outside this player")))
+                }
+            }
+        }
+        if run.wait_at_end {
+            run.wait_at_end = false;
+            run.clear_before = true;
+            self.frame.writing = Some(run);
+            return Ok(true);
+        }
+        if let Some(object) = self.objects.get_mut(&run.target) {
+            object.properties.insert(0x8b, Value::Flag(false));
+        }
+        Ok(false)
+    }
+
+    fn clear_text(&mut self, target: &str) {
+        self.scene.text.clear();
+        if let Some(object) = self.objects.get_mut(target) {
+            object.message_text.clear();
+        }
+    }
+
+    fn append_text(&mut self, target: &str, value: &str) -> Result<(), ScriptError> {
+        // The original flattened text drives the checkpoint signature and replay pauses.
+        append(&mut self.scene.text, value)?;
+        if let Some(object) = self
+            .objects
+            .get_mut(target)
+            .filter(|object| object.kind == ObjectKind::Message)
+        {
+            append(&mut object.message_text, value)?;
+        }
+        Ok(())
+    }
+}
+
+fn script_key(path: &str) -> Result<String, ScriptError> {
+    let mut path = key(path).map_err(fail)?;
+    if path.ends_with(".lsc") {
+        path.replace_range(path.len() - 1.., "b");
+    }
+    Ok(path)
+}
+
+fn property_index(value: &Value) -> Result<usize, ScriptError> {
+    if let Value::Str(name) = value {
+        if name.trim().parse::<i32>().is_ok() {
+            return property_index(&Value::Int(value.integer()?));
+        }
+        let name = name.to_ascii_uppercase();
+        let name = name.strip_prefix("PR_").unwrap_or(&name);
+        return match name {
+            "NAME" => Ok(1),
+            "SOURCE" => Ok(3),
+            "LEFT" => Ok(4),
+            "TOP" => Ok(5),
+            "WIDTH" => Ok(6),
+            "HEIGHT" => Ok(7),
+            "ALPHA" => Ok(0x0c),
+            "PRIORITY" => Ok(0x0d),
+            "FONTNAME" => Ok(FONT_NAME),
+            "FONTHEIGHT" => Ok(FONT_HEIGHT),
+            "LINESPACE" => Ok(LINE_SPACE),
+            "FONTCOLOR" => Ok(FONT_COLOR),
+            "MARGINX" => Ok(MARGIN_X),
+            "MARGINY" => Ok(MARGIN_Y),
+            "HALIGN" => Ok(H_ALIGN),
+            "FONTSHADOWCOLOR" => Ok(FONT_SHADOW_COLOR),
+            "FONTSHADOW" => Ok(FONT_SHADOW),
+            "PADDINGLEFT" => Ok(PADDING_LEFT),
+            "PADDINGRIGHT" | "PADDING_RIGHT" => Ok(PADDING_RIGHT),
+            "PAUSED" => Ok(PAUSED),
+            "VOLUME" => Ok(VOLUME),
+            "REPEAT" => Ok(REPEAT),
+            "VISIBLE" => Ok(0x30),
+            "TEXT" => Ok(0x33),
+            "AUTOSCRAP" => Ok(AUTOSCRAP),
+            "PLAYING" => Ok(PLAYING),
+            _ => Err(fail(format!("unsupported scene property {name:?}"))),
+        };
+    }
+    // The command flags encode one-based fields. Compiled GetProp/SetProp
+    // arguments address the same fields with zero-based indices.
+    usize::try_from(value.integer()?)
+        .map(|index| index + 1)
+        .map_err(|_| fail("invalid scene property index"))
+}
+
+fn timer_delay(timer: &Object) -> u64 {
+    let delay = timer.number(TIMER_DELAY, 0);
+    if delay <= 0 {
+        TIMER_QUANTUM_MS
+    } else {
+        delay as u64
+    }
+}
+
+fn object_value(
+    objects: &HashMap<String, Object>,
+    audio: &Audio,
+    name: &str,
+    index: usize,
+    text: &str,
+) -> Value {
+    let Some(object) = objects.get(name) else {
+        return Value::Empty;
+    };
+    match index {
+        1 => Value::Str(name.to_owned()),
+        0x33 if object.kind == ObjectKind::Message => Value::Str(text.to_owned()),
+        PLAYING if object.kind == ObjectKind::Sound => Value::Flag(audio.is_playing(name)),
+        _ => object.properties.get(&index).cloned().unwrap_or_default(),
+    }
+}
+
+fn object_position(objects: &HashMap<String, Object>, name: &str, depth: usize) -> (i32, i32) {
+    let Some(object) = objects.get(name).filter(|_| depth < 16) else {
+        return (0, 0);
+    };
+    let (left, top) = match object.properties.get(&2) {
+        Some(Value::Str(parent)) => object_position(objects, parent, depth + 1),
+        _ => (0, 0),
+    };
+    (
+        left.saturating_add(object.number(4, 0))
+            .saturating_add(object.number(0xa0, 0)),
+        top.saturating_add(object.number(5, 0))
+            .saturating_add(object.number(0xa1, 0)),
+    )
+}
+
+fn component_root<'a>(objects: &'a HashMap<String, Object>, mut name: &'a str) -> Option<&'a str> {
+    for _ in 0..16 {
+        let parent = objects.get(name)?.parent();
+        if parent.is_empty() {
+            return Some(name);
+        }
+        name = parent;
+    }
+    None
+}
+
+fn on_primary<'a>(objects: &'a HashMap<String, Object>, mut name: &'a str) -> bool {
+    for _ in 0..16 {
+        let Some(object) = objects.get(name) else {
+            return false;
+        };
+        if object.kind == ObjectKind::Cabinet {
+            return false;
+        }
+        match object.parent() {
+            "" => return true,
+            "\x01" => return false,
+            parent => name = parent,
+        }
+    }
+    false
+}
+
+fn in_cabinet<'a>(objects: &'a HashMap<String, Object>, mut name: &'a str) -> bool {
+    for _ in 0..16 {
+        let Some(object) = objects.get(name) else {
+            return false;
+        };
+        if object.kind == ObjectKind::Cabinet {
+            return true;
+        }
+        name = object.parent();
+        if name.is_empty() || name == "\x01" {
+            return false;
+        }
+    }
+    false
+}
+
+fn visible_on_primary<'a>(objects: &'a HashMap<String, Object>, mut name: &'a str) -> bool {
+    for _ in 0..16 {
+        let Some(object) = objects.get(name) else {
+            return false;
+        };
+        if object.kind == ObjectKind::Cabinet
+            || object.number(0x30, 1) == 0
+            || object.number(0x0c, 255) == 0
+        {
+            return false;
+        }
+        match object.parent() {
+            "" => return true,
+            "\x01" => return false,
+            parent => name = parent,
+        }
+    }
+    false
+}
+
+fn menu_choice_index(menu: &MenuInput, choice: &Value) -> Option<usize> {
+    match choice {
+        Value::Str(name) => menu.choices.iter().position(|choice| choice == name),
+        _ => choice
+            .integer()
+            .ok()
+            .map(|index| index as usize)
+            .filter(|index| *index < menu.choices.len()),
+    }
+}
+
+fn instruction_error(path: &str, instruction: &Instruction, error: ScriptError) -> ScriptError {
+    fail(format!(
+        "{path}:{} opcode {:#04x}: {error}",
+        instruction.line, instruction.opcode
+    ))
+}
+
+fn property_string(
+    properties: &BTreeMap<usize, Value>,
+    index: usize,
+) -> Result<String, ScriptError> {
+    Ok(properties
+        .get(&index)
+        .map(Value::string)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use expression::{Operand, Operation};
+    use serde_json::json;
+
+    fn literal(value: Value) -> Expression {
+        Expression(vec![Operation {
+            opcode: 1,
+            destination: String::new(),
+            function: None,
+            args: vec![Operand::Literal(value)],
+        }])
+    }
+
+    fn string(value: &str) -> Expression {
+        literal(Value::Str(value.into()))
+    }
+
+    fn number(value: i32) -> Expression {
+        literal(Value::Int(value))
+    }
+
+    fn function(opcode: u8, args: Vec<Value>) -> Expression {
+        Expression(vec![Operation {
+            opcode: 0x0b,
+            destination: String::new(),
+            function: Some(opcode),
+            args: args.into_iter().map(Operand::Literal).collect(),
+        }])
+    }
+
+    fn wait_for(condition: Expression, duration: i32) -> Command {
+        Command::Wait {
+            condition,
+            time: number(duration),
+            stop_event: number(0),
+        }
+    }
+
+    #[test]
+    fn each_message_box_keeps_its_own_page_and_timed_layout() {
+        let text = |target, words| Command::Text {
+            text: words,
+            target: string(target),
+            history: number(0),
+            wait: number(0),
+            stop_event: number(0),
+        };
+        let mut vm = Vm::new("start.lsb").unwrap();
+        vm.set_screen_size(640, 480).unwrap();
+        let commands = [
+            Command::Box(BTreeMap::from([
+                (1, string("panel")),
+                (4, number(80)),
+                (5, number(285)),
+                (6, number(540)),
+                (7, number(150)),
+            ])),
+            Command::MessageBox(BTreeMap::from([
+                (1, string("name")),
+                (2, string("panel")),
+                (4, number(14)),
+                (5, number(9)),
+                (6, number(120)),
+                (7, number(30)),
+                (TEXT, string("Narrator")),
+            ])),
+            Command::MessageBox(BTreeMap::from([
+                (1, string("dialogue")),
+                (2, string("panel")),
+                (4, number(14)),
+                (5, number(42)),
+                (0x0d, number(1)),
+                (FONT_HEIGHT, number(18)),
+                (FONT_COLOR, number(0xa75921)),
+                (MARGIN_X, number(4)),
+                (MARGIN_Y, number(6)),
+                (H_ALIGN, number(1)),
+                (PADDING_LEFT, number(3)),
+            ])),
+            text(
+                "dialogue",
+                vec![
+                    Word::Text("First page".into()),
+                    Word::Page,
+                    Word::Text("Second page".into()),
+                ],
+            ),
+            wait_for(number(1), 100),
+            Command::ClearText(string("dialogue")),
+            wait_for(number(1), 100),
+            Command::SetProperty {
+                name: string("panel"),
+                property: string("VISIBLE"),
+                value: number(0),
+            },
+            wait_for(number(1), 0),
+            Command::DeleteObject(string("panel")),
+            Command::Terminate,
+        ];
+        vm.scripts.insert(
+            "start.lsb".into(),
+            Script::Loaded(Arc::new(Program {
+                version: 117,
+                flags: 0,
+                labels: HashMap::new(),
+                instructions: commands
+                    .into_iter()
+                    .enumerate()
+                    .map(|(line, command)| Instruction {
+                        opcode: 0,
+                        line: line as u32,
+                        indent: 0,
+                        muted: false,
+                        not_update: false,
+                        command,
+                    })
+                    .collect(),
+            })),
+        );
+        let scene = vm.advance(None).unwrap();
+        let messages = scene.message_layers.as_deref().unwrap();
+        assert_eq!(scene.text, "First page");
+        assert_eq!(messages[0].text, "Narrator");
+        assert_eq!(messages[1].text, "First page");
+        let dialogue = &messages[1];
+        assert_eq!(
+            (dialogue.x, dialogue.y, dialogue.width, dialogue.height),
+            (94, 327, 526, 108)
+        );
+        assert_eq!(dialogue.style.color, "#2159A7");
+        assert_eq!(dialogue.style.align, "center");
+        assert_eq!(dialogue.style.margin_left, 7);
+        assert_eq!(dialogue.style.margin_right, 4);
+
+        let scene = vm.advance(None).unwrap();
+        let first = scene.timed_frames[0].message_layers.as_deref().unwrap();
+        let second = scene.timed_frames[1].message_layers.as_deref().unwrap();
+        assert_eq!(first[0].text, "Narrator");
+        assert_eq!(first[1].text, "Second page");
+        assert_eq!(second[0].text, "Narrator");
+        assert_eq!(second[1].text, "");
+        assert!(first.iter().all(|layer| layer.visible));
+        assert!(scene.text.is_empty());
+        assert!(scene
+            .message_layers
+            .as_deref()
+            .unwrap()
+            .iter()
+            .all(|layer| !layer.visible));
+
+        let scene = vm.advance(None).unwrap();
+        assert!(scene.finished);
+        assert_eq!(
+            serde_json::to_value(scene).unwrap()["message_layers"],
+            json!([])
+        );
+    }
+
+    fn audio_program() -> Vm {
+        let sound = |channel, source, paused, repeat| {
+            Command::Sound(BTreeMap::from([
+                (1, string(channel)),
+                (3, string(source)),
+                (PAUSED, number(paused)),
+                (VOLUME, number(920)),
+                (REPEAT, number(repeat)),
+            ]))
+        };
+        let playing = || {
+            Expression(vec![Operation {
+                opcode: 0,
+                destination: String::new(),
+                function: Some(0x02),
+                args: vec![
+                    Operand::Literal(Value::Str("click".into())),
+                    Operand::Literal(Value::Int((PLAYING - 1) as i32)),
+                ],
+            }])
+        };
+        let commands = [
+            sound("music", "sound/loop.ogg", 0, 1),
+            sound("click", "sound/menu.wav", 1, 0),
+            wait_for(number(1), 0),
+            Command::MediaPlay(string("click")),
+            wait_for(playing(), 0),
+            Command::MediaPlay(string("click")),
+            wait_for(playing(), 0),
+            Command::DeleteObject(string("click")),
+            Command::SetProperty {
+                name: string("music"),
+                property: number((VOLUME - 1) as i32),
+                value: number(500),
+            },
+            wait_for(number(1), 25),
+            Command::SetProperty {
+                name: string("music"),
+                property: string("PR_REPEAT"),
+                value: number(0),
+            },
+            wait_for(number(1), 50),
+            Command::MovieStop {
+                target: string("music"),
+                time: number(300),
+                wait: number(1),
+                stop_event: number(0),
+            },
+            wait_for(number(1), 0),
+        ];
+        let program = Program {
+            version: 117,
+            flags: 0,
+            instructions: commands
+                .into_iter()
+                .enumerate()
+                .map(|(line, command)| Instruction {
+                    opcode: 0,
+                    indent: 0,
+                    muted: false,
+                    not_update: false,
+                    line: line as u32,
+                    command,
+                })
+                .collect(),
+            labels: HashMap::new(),
+        };
+        let mut vm = Vm::new("start.lsb").unwrap();
+        vm.scripts
+            .insert("start.lsb".into(), Script::Loaded(Arc::new(program)));
+        vm
+    }
+
+    #[test]
+    fn audio_events_repeat_at_script_positions_and_replay_deterministically() {
+        let mut vm = audio_program();
+        let initial = serde_json::to_value(vm.advance(None).unwrap()).unwrap();
+        assert_eq!(
+            initial["audio_events"],
+            json!([{
+                "op": "play", "sequence": 1, "id": 1, "channel": "music",
+                "source": "sound/loop.ogg", "volume": 92, "repeat": true
+            }])
+        );
+        assert_eq!(initial["audio"][0]["id"], 1);
+
+        let scene = serde_json::to_value(vm.advance(None).unwrap()).unwrap();
+        let frames = scene["timed_frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 5);
+        for (index, id) in [2, 3].into_iter().enumerate() {
+            let frame = &frames[index];
+            assert_eq!(frame["duration_ms"], 0);
+            assert_eq!(frame["wait_audio"], json!([id]));
+            assert_eq!(frame["audio"][0]["id"], 1);
+            assert_eq!(frame["audio_events"][0]["source"], "sound/menu.wav");
+            assert_eq!(frame["audio_events"][0]["id"], id);
+        }
+        assert_eq!(frames[2]["duration_ms"], 25);
+        assert_eq!(frames[2]["audio"][0]["volume"], 50);
+        assert_eq!(
+            frames[2]["audio_events"],
+            json!([{"op": "volume", "sequence": 4, "channel": "music", "volume": 50}])
+        );
+        assert_eq!(frames[3]["duration_ms"], 50);
+        assert!(frames[3].get("audio").is_none());
+        assert_eq!(
+            frames[3]["audio_events"],
+            json!([{"op": "repeat", "sequence": 5, "channel": "music", "repeat": false}])
+        );
+        assert_eq!(frames[4]["duration_ms"], 300);
+        assert_eq!(
+            frames[4]["audio_events"],
+            json!([{"op": "stop", "sequence": 6, "channel": "music", "fade_ms": 300}])
+        );
+        assert_eq!(scene["audio_sequence"], 6);
+        assert!(scene.get("audio_events").is_none());
+
+        let mut replay = audio_program();
+        replay.advance(None).unwrap();
+        assert_eq!(
+            serde_json::to_value(replay.advance(None).unwrap()).unwrap(),
+            scene
+        );
+    }
+
+    #[test]
+    fn ordinary_menu_passes_selected_text_and_original_row_to_its_handler() {
+        let mut vm = Vm::new("start.lsb").unwrap();
+        let callback = "selected.lsb".to_owned();
+        let program = Program {
+            version: 117,
+            flags: 0,
+            instructions: Vec::new(),
+            labels: HashMap::new(),
+        };
+        vm.scripts
+            .insert(callback.clone(), Script::Loaded(Arc::new(program)));
+        let name = "route".to_owned();
+        vm.insert_object(name.clone(), ObjectKind::Menu, BTreeMap::new())
+            .unwrap();
+        vm.menus.insert(
+            name,
+            MenuInput {
+                callback,
+                auto_scrap: false,
+                choices: ["Hidden", "Leave", "Browse"].map(String::from).to_vec(),
+                hidden: vec![true, false, false],
+                disabled: vec![false; 3],
+                preview: None,
+                click: String::new(),
+            },
+        );
+        assert!(vm.present_menu());
+        vm.choose(1).unwrap();
+        assert_eq!(vm.variables.read("@ParamCount").unwrap(), Value::Int(2));
+        assert_eq!(
+            vm.variables.read("@ParamStr[0]").unwrap(),
+            Value::Str("Browse".into())
+        );
+        assert_eq!(vm.variables.read("@ParamStr[1]").unwrap(), Value::Int(2));
+    }
+
+    #[test]
+    fn menu_functions_use_named_objects_and_keep_compiled_indices() {
+        let mut vm = Vm::new("start.lsb").unwrap();
+        for (name, rows) in [
+            ("toolbar", "Settings\nSave"),
+            ("route", "Home\nPier\nBeach"),
+        ] {
+            vm.open_menu(
+                &BTreeMap::from([
+                    (1, string(name)),
+                    (0x33, string(rows)),
+                    (0x49, string("selected.lsb")),
+                ]),
+                false,
+            )
+            .unwrap();
+        }
+        let row = |menu: &str, index| vec![Value::Str(menu.into()), Value::Int(index)];
+        for (opcode, index) in [(0x84, 0), (0x8d, 1)] {
+            let mut args = row("route", index);
+            args.push(Value::Flag(false));
+            vm.eval(&function(opcode, args)).unwrap();
+        }
+        assert!(vm.present_menu());
+        assert_eq!(vm.scene.choices, ["Beach"]);
+        let layout = vm.scene.choice_menu.as_ref().unwrap();
+        assert_eq!(layout.rows.len(), 2);
+        assert_eq!(layout.rows[0].text, "Home");
+        assert_eq!(layout.rows[0].index, None);
+        assert_eq!(layout.rows[1].text, "Beach");
+        assert_eq!(layout.rows[1].index, Some(0));
+        for (menu, index, expected) in [
+            ("toolbar", 0, "Settings"),
+            ("route", 0, "Home"),
+            ("route", 1, "Pier"),
+            ("route", -1, ""),
+            ("missing", 0, ""),
+        ] {
+            assert_eq!(
+                vm.eval(&function(0xa3, row(menu, index))).unwrap(),
+                Value::Str(expected.into())
+            );
+        }
+    }
+
+    #[test]
+    fn timed_flip_preserves_artwork_before_it_is_removed() {
+        let mut vm = Vm::new("start.lsb").unwrap();
+        let mut execute = |command| {
+            vm.execute(&Instruction {
+                opcode: 0,
+                indent: 0,
+                muted: false,
+                not_update: false,
+                line: 0,
+                command,
+            })
+            .unwrap();
+        };
+        execute(Command::Image(BTreeMap::from([
+            (1, string("card")),
+            (2, string("\x01")),
+            (3, string("card.gal")),
+            (4, number(45)),
+            (5, number(54)),
+        ])));
+        execute(Command::Flip {
+            wipe: number(1),
+            time: number(700),
+            reverse: number(0),
+            act: number(0),
+            targets: Vec::new(),
+            delete: number(0),
+            params: [number(0), number(0)],
+            source: string(""),
+            stop_event: number(1),
+            difference_only: number(1),
+        });
+        execute(Command::DeleteObject(string("card")));
+
+        assert!(vm.scene.image_layers.is_empty());
+        let [frame] = vm.scene.timed_frames.as_slice() else {
+            panic!("expected one transition frame");
+        };
+        assert_eq!(frame.duration_ms, 700);
+        assert_eq!(
+            serde_json::to_value(&frame.image_layers).unwrap(),
+            json!([{"source": "card.gal", "left": 45, "top": 54}])
+        );
+    }
+
+    #[test]
+    fn event_wait_advances_timers_and_resolves_property_motion() {
+        let mut vm = Vm::new("start.lsb").unwrap();
+        let add_program = |vm: &mut Vm, path: &str, commands: Vec<Command>| {
+            let instructions = commands
+                .into_iter()
+                .enumerate()
+                .map(|(line, command)| Instruction {
+                    opcode: 0,
+                    indent: 0,
+                    muted: false,
+                    not_update: false,
+                    line: line as u32,
+                    command,
+                })
+                .collect();
+            vm.scripts.insert(
+                path.into(),
+                Script::Loaded(Arc::new(Program {
+                    version: 117,
+                    flags: 0,
+                    instructions,
+                    labels: HashMap::new(),
+                })),
+            );
+        };
+        add_program(
+            &mut vm,
+            "start.lsb",
+            vec![
+                Command::Box(BTreeMap::from([
+                    (1, string("panel")),
+                    (6, number(100)),
+                    (7, number(50)),
+                    (9, string("$332211")),
+                    (0x0c, number(120)),
+                ])),
+                Command::Timer(BTreeMap::from([
+                    (1, string("timer")),
+                    (TIMER_DELAY, number(30)),
+                    (TIMER_CALLBACK, string("callback.lsb")),
+                ])),
+                wait_for(function(0x13, vec![Value::Str("timer".into())]), 0),
+                wait_for(number(1), 0),
+            ],
+        );
+        add_program(
+            &mut vm,
+            "callback.lsb",
+            vec![
+                Command::PropertyMotion {
+                    name: string("move"),
+                    target: string("panel"),
+                    property: number(3),
+                    value: number(50),
+                    time: number(10),
+                    move_type: number(0),
+                    paused: number(0),
+                },
+                wait_for(function(0x13, vec![Value::Str("move".into())]), 0),
+                Command::DeleteObject(string("timer")),
+            ],
+        );
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(
+            scene
+                .timed_frames
+                .iter()
+                .map(|frame| frame.duration_ms)
+                .sum::<u32>(),
+            40
+        );
+        assert_eq!(
+            serde_json::to_value(&scene.image_layers).unwrap(),
+            json!([
+                {"fill_rgb": 0x112233, "width": 100, "height": 50, "left": 50, "top": 0, "opacity": 120}
+            ])
+        );
+        assert_eq!(vm.variables.read("@TickCount").unwrap(), Value::Int(40));
+    }
+}

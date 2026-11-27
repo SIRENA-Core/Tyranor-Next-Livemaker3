@@ -1,0 +1,15 @@
+{
+  "protocol": 1,
+  "label": "LiveMaker Runtime",
+  "scan": {
+    "match": "all",
+    "markers": [
+      "game.dat",
+      "livemaker.runtime"
+    ]
+  },
+  "saves": {
+    "version": 1,
+    "directory": "livemaker-saves"
+  }
+}

@@ -1,0 +1,71 @@
+# LiveMaker 3 for Tyranor Next
+
+当前外测版本为 0.6.0，使用独立 APK 接入 Tyranor Next。这个 Android 运行时模块已验证 kmt 的《タマシイ横丁》Ver.1.02 双结局、《彼のおもいで》Ver.1.01，以及官方样例《GTE・SP》的学校和商店街路线。Tyranor Next 扫描和管理游戏，模块里的 Rust 解释器直接从 VF 封包读取 LiveMaker 编译后的剧情脚本。附带的原创短篇 **Tidal Signals** 有一张港口背景、一次选择和两个不同结局。
+
+游玩时以黑色留边保持游戏画布比例，对白和选项绘制在游戏画面中。轻触对白翻页，图像式选项可以直接点。右上角游戏菜单或安卓返回键可调出存档、读档、退出。文字输入时会出现系统输入框。
+
+## 在手机上试玩
+
+1. 安装 Tyranor Next 和收到的外测包 `LiveMakerRuntime-0.6.0.apk`。如需自行构建，可按下方构建说明生成调试 APK `build/LiveMakerRuntime.apk`。模块支持 ARM64 和 x86-64，最低 Android 8。外测包使用专用分发签名。从 0.5.0 或更早的调试包升级到外测包时，先备份游戏目录的 `livemaker-saves`，再卸载旧模块、安装新版，并在宿主重新启用。
+2. 将样例 `TidalSignals.zip` 解压到手机本地存储。也可以从仓库的 `demo/` 目录复制两个样例文件到 `Games/Tidal Signals/` 目录。[game.dat](demo/game.dat) · [livemaker.runtime](demo/livemaker.runtime)
+3. 在 Tyranor Next 的「工具 → 引擎模块管理」启用 **LiveMaker Runtime**。在扫描目录中添加上例的父目录 `Games`，然后重新扫描。
+4. 从游戏库打开新出现的 Plugin 条目。首次打开时按提示授予模块游戏文件访问权限。轻触游戏画面翻页，再直接点选去灯塔或留在码头。
+
+模块通过 Tyranor Next 的第三方 APK 协议 v1 接入。该协议按文件名匹配，所以模块同时要求 `game.dat` 和 `livemaker.runtime` 标记，避免把其他引擎常见的同名 DAT 归入 LiveMaker。标记只参与发现。运行时会检查封包内容，并从 `live.lpb` 读取标题和实际入口脚本。[上游第三方 APK 接入文档](https://github.com/Weiss-UltimateSavior/Tyranor-Next/blob/31fd2716ee6480db4a576dc760b67ff6adaaf858/docs/第三方APK运行时模块接入指南.md)
+
+## 试玩《GTE・SP》
+
+从 Human Balance 下载 LiveMaker 3 样例工程，用官方编辑器导出后运行生成的安装程序。将安装生成的 `game.ext` 和 `game.dat` 放在手机上的同一个游戏目录，加入 `livemaker.runtime` 扫描标记，再添加或重扫它的父目录。从游戏库打开后，点标题画面里的「はじめから」，再轻触游戏画面推进对白。首次开始后推进 27 次会出现地点地图，可以直接点击图中的地点。[官方工具与样例](https://livemaker.net/) · [扫描标记](demo/livemaker.runtime) · [验证记录](GTE-SP.md)
+
+## 试玩《彼のおもいで》
+
+从作者的 Freem! 页面下载 Windows Ver.1.01，解压后把游戏 EXE 原样复制到手机的一个新游戏目录，副本命名为 `game.dat`，再放入扫描标记。启用模块并扫描该游戏的父目录，打开条目后点击标题图上的「はじめから」。[作者发布页](https://www.freem.ne.jp/win/game/17905) · [扫描标记](demo/livemaker.runtime) · [兼容记录](KARE-NO-OMOIDE.md)
+
+## 试玩《タマシイ横丁》
+
+使用作者发布的 Windows Ver.1.02，把原 EXE 逐字节复制为游戏目录中的 `game.dat`，再加入扫描标记。在 Tyranor Next 启动游戏后点「初めから」。完成开场对白与三页教程后，点咖啡店椅子上的书包或桌上的玻璃杯，可以触发各自的特写和对白。[作者发布页](https://www.freem.ne.jp/win/game/18882) · [扫描标记](demo/livemaker.runtime) · [兼容记录](TAMASHII-YOKOCHOU.md)
+
+## 音频和存档
+
+音乐和音效从游戏包读取。脚本可以设置循环、音量和淡出，或等待一个音效播放完成再继续。切到后台会暂停声音，回到前台后继续。
+
+到达对白或可点击的探索场景时，打开右上角游戏菜单，点「存档」并选择槽位。下次从 Tyranor Next 重新打开游戏，可以直接在标题页从游戏菜单选择「读档」恢复。每款游戏有三个槽，覆盖旧档时会再次确认。文件保存在游戏目录的 `livemaker-saves/`，模块向 Tyranor Next 声明了这个存档目录。存档绑定游戏数据并记录输入顺序，恢复时会核对场景。读档会从头播放该处的循环音乐，并跳过已经播放的短音效。
+
+模块存档采用自己的格式，每份存档最多支持 4096 次输入（序列化后最多 128 KiB）。旧版本的数字输入存档仍可读取。与 Windows 原版存档互通、原作自带存档界面的完整兼容仍待实现。[实测记录](KARE-NO-OMOIDE.md)
+
+## 当前兼容范围
+
+- 可读取内嵌目录的单文件 VF，以及独立 EXT 索引配一个 DAT 数据文件的布局。命令行工具也可读取尾部附加 VF 的 EXE。已验证的编译脚本版本为 LSB 117。
+- GAL 支持本次验证的 Gale105、Gale106 和 GaleX200 图片首帧，包括 JPEG 颜色面与 zlib 透明通道。Android 按场景坐标叠加背景、头像和窗口素材，图像式菜单可读取二进制 LPM 和 XML v200 LPM，按原始坐标显示可点击的按钮与探索热点。
+- 支持剧本中的定时静止画面及连续片尾卡。LiveCinema 过场目前显示静态帧。支持音乐、音效和模块内存读档，完整动态演出仍待实现。运行时支持游戏初始化和结束时使用的建表、TSV 导入、表枚举和删除操作。
+- 正常翻页复用当前 VM。读入较早存档、切换游戏文件，或进程重建时，模块按保存的输入重放恢复进度。文本提交和取消与点击一样进入历史，旧版点击存档保留兼容。
+
+## 在电脑上验证或构建
+
+以下命令从本目录执行。桌面运行需要 Rust 和 Cargo。构建 APK 还需要 Python 3、JDK、Android SDK Platform 36、Build Tools 36.0.0、Android NDK 以及 Rust 的 `aarch64-linux-android` 和 `x86_64-linux-android` 标准库。APK 构建脚本使用 Linux x86-64 版 Android 工具链，Cargo 缓存、构建产物及调试签名默认保存在 `build/` 下。`tools/package-demo` 使用 Python 3 生成 `build/TidalSignals.zip`。
+
+```sh
+tools/cargo-local test --locked
+tools/cargo-local run --locked -- list demo
+tools/cargo-local run --locked -- eval demo
+tools/cargo-local run --locked -- eval demo next
+tools/cargo-local run --locked -- eval demo next 0
+tools/cargo-local run --locked -- eval demo next 1
+tools/build-native
+android/build-apk.sh
+tools/package-demo
+```
+
+对外测试包使用 `android/build-apk.sh --release`。将 `LIVEMAKER_KEYSTORE` 和 `LIVEMAKER_KEYSTORE_PASSWORD_FILE` 设为签名文件和口令文件路径，`LIVEMAKER_KEY_ALIAS` 默认为 `livemaker`。分发构建会校验签名和 ZIP 对齐，结果位于 `build/release/`。常规开发构建使用本地调试签名。
+
+Android 构建读取 `ANDROID_SDK_ROOT`（也接受 `ANDROID_HOME`）和 `ANDROID_NDK_HOME`，可通过 `JAVA_HOME` 选择 JDK。桌面运行已随源码提供的 `demo/game.dat` 无需安装 Python 或下载原版制作软件。[样例生成与校验](demo/README.md)
+
+Rust 的封包、脚本和安卓桥接代码在 [src](src)，模块描述、Android 启动入口与界面在 [android](android)。SDK、游戏制作工具和上游播放器均不包含在发布的 APK 与样例 ZIP 中。
+
+## 验证记录
+
+0.3.0 的通关记录和 0.4.0 的音频及存档验证见 [KARE-NO-OMOIDE.md](KARE-NO-OMOIDE.md)。0.5.0 的《タマシイ横丁》路线记录见 [TAMASHII-YOKOCHOU.md](TAMASHII-YOKOCHOU.md)。0.2.0 的开场验证和 0.2.1 的地点地图验证见 [GTE-SP.md](GTE-SP.md)。以下是 0.1.0 原创短篇的历史验证结果。
+
+已在 Android 11 模拟器使用 Tyranor Next beta 1.72 完成模块发现、样例扫描、启动和两个结局的交互测试。ARM64 库另经模拟器的 ARM 转译运行。
+
+官方 Windows LivePlayer 在隔离的 Wine 环境中打开同一份游戏，读到项目与入口脚本。游戏窗口显示黑屏，因此原版对白、选项和结局的对照仍待完成。[原版播放器验证记录](demo/WINDOWS-VERIFICATION.md)

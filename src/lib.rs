@@ -1,0 +1,194 @@
+#[cfg(target_os = "android")]
+mod android;
+pub mod archive;
+mod cinema;
+pub mod gal;
+pub mod menu;
+pub mod project;
+#[cfg(any(target_os = "android", test))]
+mod replay;
+pub mod script;
+
+use archive::{key, Archive, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const MAX_INPUTS: usize = 4096;
+const MAX_SCRIPTS_BYTES: usize = 32 * 1024 * 1024;
+
+/// The runtime module's directory contract is a single file named game.dat.
+/// CLI inspection additionally accepts an explicit standalone DAT or appended EXE.
+pub fn find_game(dir: &Path) -> Result<PathBuf> {
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| format!("Game folder: {e}"))?;
+    let mut matches = Vec::new();
+    for item in std::fs::read_dir(&dir).map_err(|e| format!("Reading game folder: {e}"))? {
+        let item = item.map_err(|e| e.to_string())?;
+        if item.file_name().eq_ignore_ascii_case("game.dat") {
+            if !item.file_type().map_err(|e| e.to_string())?.is_file() {
+                return Err("game.dat must be a regular file".into());
+            }
+            matches.push(item.path());
+        }
+    }
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => Err("No game.dat in the game folder".into()),
+        _ => Err("Ambiguous game.dat filename".into()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Input {
+    Button(i32),
+    Text { text: Vec<String> },
+    Cancel { cancel: bool },
+}
+
+pub struct GameSession {
+    vm: script::Vm,
+    scene: script::Scene,
+    project_title: String,
+    width: i32,
+    height: i32,
+}
+
+impl GameSession {
+    pub fn open(archive: &mut Archive) -> Result<Self> {
+        let project = project::Project::parse(&archive.read("live.lpb")?)?;
+        let mut vm = script::Vm::new(&project.entry).map_err(|e| e.to_string())?;
+        let width = project.width;
+        let height = project.height;
+        vm.set_screen_size(width, height)
+            .map_err(|e| e.to_string())?;
+        for (name, value) in project.settings {
+            vm.set_project_value(&name, value)
+                .map_err(|e| e.to_string())?;
+        }
+        let paths: Vec<_> = archive.entries().map(|e| e.name.clone()).collect();
+        let mut total = 0;
+        for path in paths {
+            let canonical = key(&path)?;
+            let Some((_, ext)) = canonical.rsplit_once('.') else {
+                continue;
+            };
+            if ext == "gal" {
+                if let Ok((width, height)) = image_dimensions(archive, &path) {
+                    vm.insert_image_size(&path, width as i32, height as i32)
+                        .map_err(|e| e.to_string())?;
+                }
+                continue;
+            }
+            if !matches!(ext, "lsb" | "lpm" | "txt" | "tsv") {
+                continue;
+            }
+            let bytes = archive.read(&path)?;
+            total += bytes.len();
+            if total > MAX_SCRIPTS_BYTES {
+                return Err("Script and resource tables exceed the memory budget".into());
+            }
+            let result = match ext {
+                "lsb" => vm.insert_script(&path, &bytes),
+                "lpm" => vm.insert_preview_menu(
+                    &path,
+                    menu::parse(&path, &bytes).map_err(|e| format!("{path}: {e}")),
+                ),
+                _ => vm.insert_text_resource(&path, &bytes),
+            };
+            result.map_err(|e| format!("{path}: {e}"))?;
+        }
+        let scene = vm.advance(None).map_err(|e| e.to_string())?.clone();
+        let mut session = Self {
+            vm,
+            scene,
+            project_title: project.title,
+            width,
+            height,
+        };
+        session.set_project_metadata();
+        Ok(session)
+    }
+
+    fn set_project_metadata(&mut self) {
+        self.scene.canvas_width = self.width;
+        self.scene.canvas_height = self.height;
+        if self.scene.title.is_none() {
+            self.scene.title = Some(self.project_title.clone());
+        }
+    }
+
+    pub fn scene(&self) -> &script::Scene {
+        &self.scene
+    }
+
+    pub fn step(&mut self, input: &Input) -> Result<&script::Scene> {
+        if self.scene.finished {
+            return Err("Scene has already finished".into());
+        }
+        let scene = match input {
+            Input::Button(-1)
+                if self.scene.choices.is_empty() && self.scene.text_input.is_none() =>
+            {
+                self.vm.advance(None)
+            }
+            Input::Button(choice)
+                if *choice >= 0
+                    && (*choice as usize) < self.scene.choices.len()
+                    && self.scene.text_input.is_none() =>
+            {
+                self.vm.advance(Some(*choice as usize))
+            }
+            Input::Text { text }
+                if self.scene.text_input.is_some()
+                    && text.len() <= 32
+                    && text.iter().all(|s| s.len() <= 4096) =>
+            {
+                self.vm.submit_text(Some(text))
+            }
+            Input::Cancel { cancel: true } if self.scene.text_input.is_some() => {
+                self.vm.submit_text(None)
+            }
+            _ => return Err("Unexpected input for the current scene".into()),
+        }
+        .map_err(|e| e.to_string())?;
+        self.scene = scene.clone();
+        self.set_project_metadata();
+        Ok(&self.scene)
+    }
+}
+
+pub fn evaluate(archive: &mut Archive, inputs: &[i32]) -> Result<script::Scene> {
+    if inputs.len() > MAX_INPUTS {
+        return Err("Input history exceeds limit".into());
+    }
+    let mut session = GameSession::open(archive)?;
+    for &button in inputs {
+        session.step(&Input::Button(button))?;
+    }
+    Ok(session.scene)
+}
+
+// Image dimensions are used to place anchored components before any pixels are decoded.
+fn image_dimensions(archive: &mut Archive, path: &str) -> Result<(u32, u32)> {
+    let mut header = archive.prefix(path, 23)?;
+    if header.starts_with(b"GaleX200") {
+        let length = header.get(8..12).ok_or("Truncated GAL/X header")?;
+        let length = u32::from_le_bytes(length.try_into().unwrap()) as usize;
+        if length > 2 * 1024 * 1024 {
+            return Err("Oversized GAL/X header".into());
+        }
+        header = archive.prefix(path, length + 12)?;
+    }
+    gal::dimensions(&header)
+}
+
+pub fn artwork(archive: &mut Archive, path: &str) -> Result<gal::GalImage> {
+    let raw = archive.read(path)?;
+    if raw.starts_with(b"LiveCinema") {
+        cinema::poster(archive, path, &raw)
+    } else {
+        gal::decode(&raw)
+    }
+}

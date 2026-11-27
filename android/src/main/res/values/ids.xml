@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item type="id" name="input_field" />
+    <item type="id" name="input_submit" />
+    <item type="id" name="input_cancel" />
+    <item type="id" name="game_menu" />
+</resources>

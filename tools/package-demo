@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Build the two-file game folder for the Android scanner."""
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+root = Path(__file__).resolve().parent.parent
+out = root / "build" / "TidalSignals.zip"
+out.parent.mkdir(exist_ok=True)
+with ZipFile(out, "w") as archive:
+    for name in ("game.dat", "livemaker.runtime"):
+        info = ZipInfo(f"Tidal Signals/{name}")
+        info.compress_type = ZIP_DEFLATED
+        info.external_attr = 0o100644 << 16
+        archive.writestr(info, (root / "demo" / name).read_bytes())
+print(out)

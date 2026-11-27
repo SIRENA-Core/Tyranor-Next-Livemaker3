@@ -1,0 +1,975 @@
+package com.tyranor.runtime.livemaker;
+
+import android.Manifest.permission;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ActivityInfo;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.media.AudioManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.text.TextUtils;
+import android.text.InputFilter;
+import android.text.InputType;
+import android.util.Log;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.ImageButton;
+import android.widget.PopupMenu;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Date;
+import java.util.Objects;
+import java.text.DateFormat;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+public final class LaunchActivity extends Activity {
+    private static final String ACTION = "com.tyranor.runtime.action.LAUNCH";
+    private static final String EXTRA = "com.tyranor.runtime.extra.";
+    private static final String LEGACY_HISTORY = "history";
+    private static final String HISTORY = "input_history";
+    private static final String DRAFT = "input_draft";
+    private static final String TIMED_INDEX = "timed_index";
+    private static final String TIMED_REMAINING = "timed_remaining";
+    private static final String TAG = "LiveMakerRuntime";
+    private static final int REQUEST_STORAGE = 1;
+    private static final int REQUEST_SAVE_STORAGE = 2;
+    private static final int PANEL = Color.rgb(27, 36, 43);
+    private static final int INK = Color.rgb(252, 243, 224);
+
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final SceneAudio audio = new SceneAudio();
+    private final Runnable finishTimedFrame = this::nextTimedFrame;
+    private Future<?> pending;
+    private int generation;
+    private boolean waitingForStorage;
+    private File folder;
+    private String launchTitle;
+    private InputHistory history = InputHistory.EMPTY;
+    private SceneAssets sceneAssets;
+    private Scene playing;
+    private int timedIndex;
+    private long timedRemaining = -1;
+    private long timedDeadline = -1;
+    private boolean waitingForTimedAudio;
+    private boolean resumed;
+
+    private Scene currentScene;
+    private EditText[] inputEditors;
+    private Bundle restoredDraft;
+    private ImageButton menuButton;
+    private PopupMenu openMenu;
+    private String missingArtwork;
+    private boolean checkpointBusy;
+    private StageView artwork;
+    private ScrollView scroll;
+    private LinearLayout panel;
+    private boolean loading;
+
+    @Override
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+        setVolumeControlStream(AudioManager.STREAM_MUSIC);
+        createView();
+        openLaunch(getIntent(), state);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        openLaunch(intent, null);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        state.putByteArray(HISTORY, history.bytes());
+        Bundle draft = inputEditors == null ? restoredDraft : saveTextDraft();
+        if (draft != null) state.putBundle(DRAFT, draft);
+        state.putInt(TIMED_INDEX, timedIndex);
+        state.putLong(TIMED_REMAINING, timeLeft());
+        super.onSaveInstanceState(state);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        resumed = true;
+        audio.setResumed(openMenu == null);
+        hideSystemBars();
+        if (waitingForStorage && hasStorageAccess()) {
+            openFolder();
+        }
+        scheduleTimedFrame();
+    }
+
+    @Override
+    protected void onPause() {
+        resumed = false;
+        audio.setResumed(false);
+        timedRemaining = timeLeft();
+        stopTimedClock();
+        super.onPause();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == REQUEST_SAVE_STORAGE && Build.VERSION.SDK_INT < 30
+                && checkSelfPermission(permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) {
+            chooseSlot(true);
+        }
+        if (requestCode == REQUEST_STORAGE && waitingForStorage && hasStorageAccess()) {
+            openFolder();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        cancelPending();
+        if (openMenu != null) openMenu.dismiss();
+        audio.close();
+        if (!isChangingConfigurations()) {
+            worker.execute(() -> {
+                try {
+                    NativeScene.clearSession();
+                } catch (LinkageError error) {
+                    Log.w(TAG, "Unable to release native runtime", error);
+                }
+            });
+        }
+        worker.shutdown();
+        super.onDestroy();
+    }
+
+    private void openLaunch(Intent intent, Bundle state) {
+        cancelPending();
+        clearTextInput();
+        resetSceneAudio(state != null);
+        checkpointBusy = false;
+        currentScene = null;
+        missingArtwork = null;
+        folder = null;
+        sceneAssets = new SceneAssets();
+        history = InputHistory.EMPTY;
+        if (state != null) {
+            try {
+                byte[] restored = state.getByteArray(HISTORY);
+                int[] legacy = state.getIntArray(LEGACY_HISTORY);
+                if (restored != null) history = InputHistory.restore(restored);
+                else if (legacy != null) history = InputHistory.fromLegacy(legacy);
+                restoredDraft = state.getBundle(DRAFT);
+            } catch (JSONException error) {
+                Log.w(TAG, "Unable to restore previous activity state", error);
+            }
+        }
+        timedIndex = state == null ? 0 : Math.max(0, state.getInt(TIMED_INDEX));
+        timedRemaining = state == null ? -1 : state.getLong(TIMED_REMAINING, -1);
+        waitingForStorage = false;
+        launchTitle = getString(R.string.app_name);
+        setHeader(launchTitle);
+        if (intent == null || !ACTION.equals(intent.getAction())) {
+            showMessage(getString(R.string.invalid_launch));
+            return;
+        }
+        try {
+            if (intent.getIntExtra(EXTRA + "PROTOCOL_VERSION", 1) != 1) {
+                showMessage(getString(R.string.invalid_protocol));
+                return;
+            }
+            String path = intent.getStringExtra(EXTRA + "FOLDER_PATH");
+            if (path == null || !new File(path).isAbsolute()) {
+                showMessage(getString(R.string.invalid_launch));
+                return;
+            }
+            File supplied = new File(path).getCanonicalFile();
+            String primary = Environment.getExternalStorageDirectory().getCanonicalPath();
+            if (!supplied.getPath().startsWith(primary + "/")
+                    && !supplied.getPath().startsWith("/storage/")) {
+                showMessage(getString(R.string.unsupported_location));
+                return;
+            }
+            folder = supplied;
+            String title = intent.getStringExtra(EXTRA + "GAME_TITLE");
+            if (!TextUtils.isEmpty(title)) {
+                launchTitle = title;
+                setHeader(title);
+            }
+        } catch (IOException | RuntimeException failure) {
+            showMessage(getString(R.string.invalid_launch));
+            return;
+        }
+        openFolder();
+    }
+
+    private void openFolder() {
+        if (!hasStorageAccess()) {
+            showMessage(getString(R.string.permission_message));
+            addAction(getString(R.string.grant_access), this::requestStorageAccess);
+            waitingForStorage = true;
+            return;
+        }
+        waitingForStorage = false;
+        if (!folder.isDirectory() || !folder.canRead()) {
+            showMessage(getString(R.string.unreadable_folder));
+            return;
+        }
+        showMessage(getString(R.string.loading));
+        loadScene();
+    }
+
+    private boolean hasStorageAccess() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            return Environment.isExternalStorageManager();
+        }
+        return checkSelfPermission(permission.READ_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestStorageAccess() {
+        if (Build.VERSION.SDK_INT < 30) {
+            requestPermissions(new String[]{permission.READ_EXTERNAL_STORAGE}, REQUEST_STORAGE);
+            return;
+        }
+        Uri application = Uri.fromParts("package", getPackageName(), null);
+        try {
+            startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, application));
+        } catch (ActivityNotFoundException | SecurityException failure) {
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            } catch (ActivityNotFoundException | SecurityException unavailable) {
+                showMessage(getString(R.string.permission_settings_unavailable));
+            }
+        }
+    }
+
+    private void cancelPending() {
+        generation++;
+        stopTimedClock();
+        waitingForTimedAudio = false;
+        playing = null;
+        if (pending != null) {
+            pending.cancel(true);
+            pending = null;
+        }
+        loading = false;
+    }
+
+    private void loadScene() {
+        int request = ++generation;
+        byte[] path = folder.getPath().getBytes(StandardCharsets.UTF_8);
+        InputHistory actions = history;
+        loading = true;
+        artwork.setEnabled(false);
+        for (int i = 0; i < panel.getChildCount(); i++) {
+            View child = panel.getChildAt(i);
+            if (child instanceof Button || child instanceof EditText) {
+                child.setEnabled(false);
+            }
+        }
+        pending = worker.submit(() -> {
+            Scene scene;
+            try {
+                scene = Scene.load(path, actions);
+            } catch (LinkageError error) {
+                Log.w(TAG, "Unable to load native runtime", error);
+                scene = Scene.error(getString(R.string.runtime_unavailable));
+            } catch (RuntimeException | JSONException error) {
+                Log.w(TAG, "Unable to load scene", error);
+                scene = Scene.error(getString(R.string.scene_unavailable));
+            }
+            Scene result = scene;
+            runOnUiThread(() -> {
+                if (request != generation || isFinishing()) {
+                    return;
+                }
+                pending = null;
+                if (result.error != null) {
+                    showScene(result, null);
+                } else {
+                    orientForCanvas(result.width, result.height);
+                    playing = result;
+                    timedIndex = Math.min(timedIndex, result.timedFrames.length);
+                    setHeader(result.title.isEmpty() ? launchTitle : result.title);
+                    loadFrame(request, path);
+                }
+            });
+        });
+    }
+
+    private void loadFrame(int request, byte[] path) {
+        Scene scene = playing;
+        int frameIndex = timedIndex;
+        boolean timed = frameIndex < scene.timedFrames.length;
+        Frame frame = timed ? scene.timedFrames[frameIndex] : scene.finalFrame;
+        int options = timed ? 0 : scene.stageOptions();
+        SceneAssets assets = sceneAssets;
+        pending = worker.submit(() -> {
+            StageView.Content stage;
+            try {
+                stage = StageView.Content.load(path, frame.properties, frame.backgroundPath,
+                        scene.width, scene.height, options, assets.forRevision(scene.archiveRevision));
+            } catch (RuntimeException | LinkageError error) {
+                Log.w(TAG, "Unable to load scene artwork", error);
+                stage = null;
+            }
+            StageView.Content result = stage;
+            runOnUiThread(() -> {
+                if (request != generation || isFinishing()) {
+                    return;
+                }
+                pending = null;
+                if (result == null) {
+                    showScene(Scene.error(getString(R.string.scene_unavailable)), null);
+                } else if (timed) {
+                    showFrame(frame, result, false);
+                    timedRemaining = timedRemaining < 0 ? frame.durationMs
+                            : Math.min(timedRemaining, frame.durationMs);
+                    JSONArray waitAudio = frame.properties.optJSONArray("wait_audio");
+                    waitingForTimedAudio = waitAudio != null && waitAudio.length() > 0;
+                    audio.show(path, frame.properties, waitingForTimedAudio
+                            ? () -> main.post(() -> completeTimedAudio(request, frameIndex)) : null);
+                    scheduleTimedFrame();
+                } else {
+                    showScene(scene, result);
+                }
+            });
+        });
+    }
+
+    private long timeLeft() {
+        return timedDeadline < 0 ? timedRemaining
+                : Math.max(0, timedDeadline - SystemClock.uptimeMillis());
+    }
+
+    private void stopTimedClock() {
+        main.removeCallbacks(finishTimedFrame);
+        timedDeadline = -1;
+    }
+
+    private void scheduleTimedFrame() {
+        if (resumed && openMenu == null && playing != null && pending == null && timedRemaining >= 0
+                && (!waitingForTimedAudio || timedRemaining > 0)
+                && timedDeadline < 0 && !isFinishing()) {
+            timedDeadline = SystemClock.uptimeMillis() + timedRemaining;
+            main.postAtTime(finishTimedFrame, timedDeadline);
+        }
+    }
+
+    private void nextTimedFrame() {
+        timedDeadline = -1;
+        timedRemaining = 0;
+        if (!resumed || openMenu != null || playing == null || isFinishing()) {
+            return;
+        }
+        if (waitingForTimedAudio) {
+            return;
+        }
+        timedIndex++;
+        timedRemaining = -1;
+        loadFrame(generation, folder.getPath().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void completeTimedAudio(int request, int frameIndex) {
+        if (request == generation && frameIndex == timedIndex) {
+            waitingForTimedAudio = false;
+            scheduleTimedFrame();
+        }
+    }
+
+    private void resetSceneAudio(boolean restore) {
+        audio.reset(restore);
+    }
+
+    private void advance(int action) {
+        if (loading || checkpointBusy || currentScene == null || currentScene.textInput != null) return;
+        try {
+            acceptInput(history.append(action));
+        } catch (JSONException tooLong) {
+            showHistoryLimit();
+        }
+    }
+
+    private void acceptInput(InputHistory updated) {
+        clearTextInput();
+        history = updated;
+        timedIndex = 0;
+        timedRemaining = -1;
+        loadScene();
+    }
+
+    private void showHistoryLimit() {
+        Toast.makeText(this, R.string.input_history_limit, Toast.LENGTH_LONG).show();
+    }
+
+    private void restart() {
+        if (loading || checkpointBusy) {
+            return;
+        }
+        resetSceneAudio(false);
+        acceptInput(InputHistory.EMPTY);
+    }
+
+    private void showScene(Scene scene, StageView.Content stage) {
+        loading = false;
+        playing = null;
+        timedRemaining = -1;
+        waitingForTimedAudio = false;
+        if (scene.error != null) {
+            clearTextInput();
+            resetSceneAudio(false);
+            showMessage(scene.error);
+            if (history.size > 0) {
+                addAction(getString(R.string.restart), this::restart);
+            }
+            return;
+        }
+        currentScene = scene;
+        boolean canAdvance = !scene.finished && scene.textInput == null && scene.choices.length == 0;
+        showFrame(scene.finalFrame, stage, canAdvance);
+        audio.show(folder.getPath().getBytes(StandardCharsets.UTF_8), scene.finalFrame.properties, null);
+        if (scene.textInput == null || scene.finished) clearTextInput();
+        if (scene.finished) {
+            scroll.setVisibility(View.VISIBLE);
+            addAction(getString(R.string.restart), this::restart);
+        } else if (scene.textInput != null) {
+            scroll.setVisibility(View.VISIBLE);
+            showTextInput(scene);
+        }
+    }
+
+    private void showFrame(Frame frame, StageView.Content stage, boolean canAdvance) {
+        panel.removeAllViews();
+        scroll.setVisibility(View.GONE);
+        artwork.show(stage, canAdvance);
+        if (stage.missingBackground && !Objects.equals(missingArtwork, frame.backgroundPath)) {
+            missingArtwork = frame.backgroundPath;
+            Toast.makeText(this, getString(R.string.background_unavailable, frame.backgroundPath),
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void showMessage(String message) {
+        currentScene = null;
+        artwork.show(null, false);
+        panel.removeAllViews();
+        addText(message, 18, INK);
+        scroll.setVisibility(View.VISIBLE);
+        scroll.scrollTo(0, 0);
+    }
+
+    private void showTextInput(Scene scene) {
+        TextInput form = scene.textInput;
+        addText(form.prompt, 20, INK);
+        Bundle draft = restoredDraft != null && scene.draftIdentity().equals(restoredDraft.getString("scene"))
+                ? restoredDraft : null;
+        restoredDraft = null;
+        String[] values = draft == null ? null : draft.getStringArray("values");
+        int[] selection = draft == null ? null : draft.getIntArray("selection");
+        EditText[] editors = new EditText[form.fields.length];
+        inputEditors = editors;
+        for (int position = 0; position < editors.length; position++) {
+            int index = position;
+            boolean last = index == editors.length - 1;
+            EditText editor = new EditText(this);
+            editors[index] = editor;
+            editor.setId(index == 0 ? R.id.input_field : View.generateViewId());
+            editor.setSaveEnabled(false);
+            editor.setSingleLine();
+            editor.setTextColor(INK);
+            editor.setContentDescription(editors.length == 1 && !form.prompt.isEmpty() ? form.prompt
+                    : getString(R.string.input_field_number, index + 1));
+            boolean ascii = form.fields[index].imeMode == 3;
+            editor.setRawInputType(InputType.TYPE_CLASS_TEXT | (ascii ? InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS : 0));
+            editor.setImeOptions((last ? EditorInfo.IME_ACTION_DONE : EditorInfo.IME_ACTION_NEXT)
+                    | (ascii ? EditorInfo.IME_FLAG_FORCE_ASCII : 0));
+            editor.setFilters(new InputFilter[]{new InputFilter.LengthFilter(InputHistory.MAX_FIELD_BYTES)});
+            editor.setText(values != null && values.length == editors.length ? values[index] : form.fields[index].text);
+            editor.setOnEditorActionListener((view, action, event) -> {
+                if (last && action == EditorInfo.IME_ACTION_DONE) {
+                    submitTextInput(scene, editors, false);
+                    return true;
+                }
+                if (!last && action == EditorInfo.IME_ACTION_NEXT) {
+                    return editors[index + 1].requestFocus();
+                }
+                return false;
+            });
+            panel.addView(editor, new LinearLayout.LayoutParams(-1, -2));
+        }
+        int focused = draft == null ? -1 : draft.getInt("focus", -1);
+        if (focused >= 0 && focused < editors.length) editors[focused].requestFocus();
+        for (int index = 0; index < editors.length; index++) {
+            EditText editor = editors[index];
+            int end = editor.length();
+            if (selection == null || selection.length != editors.length * 2) {
+                editor.setSelection(end);
+            } else {
+                int start = Math.max(0, Math.min(end, selection[index * 2]));
+                int finish = Math.max(0, Math.min(end, selection[index * 2 + 1]));
+                editor.setSelection(start, finish);
+            }
+        }
+        addAction(form.submitLabel.isEmpty() ? getString(android.R.string.ok) : form.submitLabel,
+                () -> submitTextInput(scene, editors, false)).setId(R.id.input_submit);
+        if (form.cancelLabel != null) {
+            addAction(form.cancelLabel.isEmpty() ? getString(android.R.string.cancel) : form.cancelLabel,
+                    () -> submitTextInput(scene, editors, true)).setId(R.id.input_cancel);
+        }
+    }
+
+    private Bundle saveTextDraft() {
+        Bundle draft = new Bundle();
+        draft.putString("scene", currentScene.draftIdentity());
+        draft.putStringArray("values", readInputFields(inputEditors));
+        int[] selection = new int[inputEditors.length * 2];
+        for (int i = 0; i < inputEditors.length; i++) {
+            EditText editor = inputEditors[i];
+            selection[i * 2] = editor.getSelectionStart();
+            selection[i * 2 + 1] = editor.getSelectionEnd();
+            if (editor.hasFocus()) draft.putInt("focus", i);
+        }
+        draft.putIntArray("selection", selection);
+        return draft;
+    }
+
+    private static String[] readInputFields(EditText[] editors) {
+        String[] fields = new String[editors.length];
+        for (int i = 0; i < editors.length; i++) fields[i] = editors[i].getText().toString();
+        return fields;
+    }
+
+    private void submitTextInput(Scene scene, EditText[] editors, boolean cancel) {
+        if (loading || checkpointBusy || currentScene != scene || inputEditors != editors) return;
+        String[] values = cancel ? null : readInputFields(editors);
+        if (values != null) {
+            for (int i = 0; i < values.length; i++) {
+                if (!InputHistory.validField(values[i])) {
+                    editors[i].setError(getString(R.string.input_field_limit));
+                    editors[i].requestFocus();
+                    return;
+                }
+            }
+        }
+        try {
+            acceptInput(cancel ? history.cancel() : history.submit(values));
+        } catch (JSONException tooLong) {
+            showHistoryLimit();
+        }
+    }
+
+    private void clearTextInput() {
+        if (inputEditors != null && getCurrentFocus() instanceof EditText) {
+            View editor = getCurrentFocus();
+            InputMethodManager keyboard = getSystemService(InputMethodManager.class);
+            if (keyboard != null) keyboard.hideSoftInputFromWindow(editor.getWindowToken(), 0);
+            editor.clearFocus();
+        }
+        inputEditors = null;
+        restoredDraft = null;
+    }
+
+    private void createView() {
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+        artwork = new StageView(this, this::advance);
+        root.addView(artwork, new FrameLayout.LayoutParams(-1, -1));
+
+        // Permissions, errors and script input are transient overlays.
+        scroll = new ScrollView(this);
+        scroll.setVisibility(View.GONE);
+        scroll.setFillViewport(false);
+        GradientDrawable card = new GradientDrawable();
+        card.setColor(PANEL);
+        card.setCornerRadius(dp(12));
+        scroll.setBackground(card);
+        panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(20), dp(16), dp(20), dp(12));
+        scroll.addView(panel, new ScrollView.LayoutParams(-1, -2));
+        root.addView(scroll, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+        root.addOnLayoutChangeListener((view, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            int width = Math.max(dp(120), Math.min(dp(460), r - l - dp(32)));
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) scroll.getLayoutParams();
+            if (lp.width != width) {
+                lp.width = width;
+                scroll.setLayoutParams(lp);
+            }
+        });
+
+        menuButton = new ImageButton(this);
+        menuButton.setId(R.id.game_menu);
+        menuButton.setContentDescription(getString(R.string.game_menu));
+        menuButton.setImageResource(R.drawable.game_menu);
+        menuButton.setBackgroundResource(R.drawable.game_menu_background);
+        menuButton.setPadding(dp(12), dp(12), dp(12), dp(12));
+        menuButton.setOnClickListener(view -> showGameMenu());
+        FrameLayout.LayoutParams corner = new FrameLayout.LayoutParams(dp(48), dp(48),
+                Gravity.END | Gravity.TOP);
+        corner.setMargins(dp(4), dp(4), dp(4), 0);
+        root.addView(menuButton, corner);
+        setContentView(root);
+        root.post(this::hideSystemBars);
+    }
+
+    private void orientForCanvas(int width, int height) {
+        if (width <= 0 || height <= 0) return;
+        int orientation = width == height ? ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                : width > height ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                : ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT;
+        if (getRequestedOrientation() != orientation) setRequestedOrientation(orientation);
+    }
+
+    private void hideSystemBars() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller != null) {
+                controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                controller.hide(WindowInsets.Type.systemBars());
+            }
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused) hideSystemBars();
+    }
+
+    @Override
+    public void onBackPressed() {
+        showGameMenu();
+    }
+
+    private void showGameMenu() {
+        if (openMenu != null || isFinishing()) return;
+        PopupMenu popup = new PopupMenu(this, menuButton, Gravity.END);
+        boolean ready = folder != null && !waitingForStorage && !loading && !checkpointBusy;
+        popup.getMenu().add(0, R.string.save_progress, 0, R.string.save_progress)
+                .setEnabled(ready && currentScene != null);
+        popup.getMenu().add(0, R.string.load_progress, 1, R.string.load_progress)
+                .setEnabled(ready && hasStorageAccess());
+        popup.getMenu().add(0, R.string.close_game, 2, R.string.close_game);
+        popup.setOnMenuItemClickListener(item -> {
+            int id = item.getItemId();
+            if (id == R.string.save_progress) chooseSlot(true);
+            else if (id == R.string.load_progress) chooseSlot(false);
+            else if (id == R.string.close_game) finish();
+            return true;
+        });
+        timedRemaining = timeLeft();
+        stopTimedClock();
+        audio.setResumed(false);
+        openMenu = popup;
+        popup.setOnDismissListener(closed -> {
+            openMenu = null;
+            if (resumed && !isFinishing() && !isDestroyed()) {
+                audio.setResumed(true);
+                scheduleTimedFrame();
+                hideSystemBars();
+            }
+        });
+        popup.show();
+    }
+
+    private void chooseSlot(boolean writing) {
+        if (folder == null || loading || checkpointBusy || (writing && currentScene == null)) return;
+        if (writing && Build.VERSION.SDK_INT < 30
+                && checkSelfPermission(permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{permission.WRITE_EXTERNAL_STORAGE}, REQUEST_SAVE_STORAGE);
+            return;
+        }
+        CheckpointStore store = new CheckpointStore(folder);
+        checkpointTask(() -> {
+            long[] dates = store.slots();
+            return () -> showSlots(store, dates, writing);
+        });
+    }
+
+    private void showSlots(CheckpointStore store, long[] dates, boolean writing) {
+        int session = generation;
+        String[] labels = new String[dates.length];
+        for (int i = 0; i < dates.length; i++) {
+            String info = dates[i] == 0 ? getString(R.string.empty_slot)
+                    : DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(new Date(dates[i]));
+            labels[i] = getString(R.string.slot_label, i + 1, info);
+        }
+        new AlertDialog.Builder(this).setTitle(writing ? R.string.save_progress : R.string.load_progress)
+                .setItems(labels, (dialog, index) -> {
+                    if (session != generation) return;
+                    int slot = index + 1;
+                    if (!writing) {
+                        if (dates[index] != 0) loadSlot(store, slot);
+                        else Toast.makeText(this, R.string.empty_slot, Toast.LENGTH_SHORT).show();
+                    } else if (dates[index] == 0) {
+                        saveSlot(store, slot);
+                    } else {
+                        new AlertDialog.Builder(this).setMessage(getString(R.string.replace_slot, slot))
+                                .setPositiveButton(R.string.save_progress, (d, w) -> {
+                                    if (session == generation) saveSlot(store, slot);
+                                })
+                                .setNegativeButton(android.R.string.cancel, null).show();
+                    }
+                }).setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    private void saveSlot(CheckpointStore store, int slot) {
+        if (currentScene == null) return;
+        InputHistory actions = history;
+        Scene scene = currentScene;
+        checkpointTask(() -> {
+            store.save(slot, actions, scene.checkpointIdentity(false));
+            return () -> Toast.makeText(this, getString(R.string.slot_saved, slot), Toast.LENGTH_SHORT).show();
+        });
+    }
+
+    private void loadSlot(CheckpointStore store, int slot) {
+        byte[] path = folder.getPath().getBytes(StandardCharsets.UTF_8);
+        SceneAssets assets = sceneAssets;
+        checkpointTask(() -> {
+            CheckpointStore.Checkpoint cp = store.read(slot);
+            Scene result = Scene.load(path, cp.inputs);
+            if (result.error != null || !result.checkpointIdentity(cp.legacy).equals(cp.sceneHash)) {
+                throw new IOException("Stored position could not be replayed");
+            }
+            // Decode the destination before changing the live scene or its input history.
+            StageView.Content stage = StageView.Content.load(path, result.finalFrame.properties,
+                    result.finalFrame.backgroundPath, result.width, result.height,
+                    result.stageOptions(), assets.forRevision(result.archiveRevision));
+            return () -> {
+                cancelPending();
+                clearTextInput();
+                resetSceneAudio(true);
+                history = cp.inputs;
+                timedIndex = result.timedFrames.length;
+                timedRemaining = -1;
+                setHeader(result.title.isEmpty() ? launchTitle : result.title);
+                showScene(result, stage);
+            };
+        });
+    }
+
+    private void checkpointTask(Callable<Runnable> work) {
+        if (checkpointBusy || loading || isFinishing()) return;
+        checkpointBusy = true;
+        int session = generation;
+        worker.execute(() -> {
+            Runnable deliver;
+            try {
+                deliver = work.call();
+            } catch (Exception | LinkageError problem) {
+                Log.w(TAG, "Checkpoint operation failed", problem);
+                deliver = () -> Toast.makeText(this, R.string.checkpoint_failed, Toast.LENGTH_LONG).show();
+            }
+            Runnable result = deliver;
+            runOnUiThread(() -> {
+                if (session != generation || isFinishing() || isDestroyed()) return;
+                checkpointBusy = false;
+                result.run();
+            });
+        });
+    }
+
+    private void setHeader(String title) {
+        setTitle(title);
+    }
+
+    private void addText(String text, int size, int color) {
+        if (text.isEmpty()) {
+            return;
+        }
+        TextView view = new TextView(this);
+        view.setText(text);
+        view.setTextColor(color);
+        view.setTextSize(size);
+        view.setLineSpacing(dp(4), 1);
+        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
+        layout.bottomMargin = dp(10);
+        panel.addView(view, layout);
+    }
+
+    private Button addAction(String text, Runnable action) {
+        Button button = new Button(this);
+        button.setText(text);
+        button.setAllCaps(false);
+        button.setTextColor(INK);
+        button.setBackgroundTintList(ColorStateList.valueOf(Color.rgb(55, 69, 77)));
+        button.setOnClickListener(view -> action.run());
+        panel.addView(button, new LinearLayout.LayoutParams(-1, -2));
+        return button;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private static final class SceneAssets {
+        private String revision;
+        private final StageView.AssetCache cache = new StageView.AssetCache();
+
+        StageView.AssetCache forRevision(String revision) {
+            if (!Objects.equals(this.revision, revision)) {
+                cache.evictAll();
+                this.revision = revision;
+            }
+            return cache;
+        }
+    }
+
+    private static final class Scene {
+        final String title;
+        final String[] choices;
+        final boolean finished;
+        final int width;
+        final int height;
+        final Frame finalFrame;
+        final Frame[] timedFrames;
+        final TextInput textInput;
+        final String archiveRevision;
+        final String error;
+
+        Scene(String title, String[] choices, boolean finished, int width, int height,
+                Frame finalFrame, Frame[] timedFrames, TextInput textInput, String archiveRevision, String error) {
+            this.title = title;
+            this.choices = choices;
+            this.finished = finished;
+            this.width = width;
+            this.height = height;
+            this.finalFrame = finalFrame;
+            this.timedFrames = timedFrames;
+            this.textInput = textInput;
+            this.archiveRevision = archiveRevision;
+            this.error = error;
+        }
+
+        int stageOptions() {
+            return finished || textInput != null ? 0 : choices.length;
+        }
+
+        String checkpointIdentity(boolean legacy) {
+            JSONArray labels = new JSONArray();
+            for (String choice : choices) labels.put(choice);
+            JSONArray signature = new JSONArray().put(title).put(finished).put(finalFrame.text)
+                    .put(finalFrame.backgroundPath == null ? "" : finalFrame.backgroundPath).put(labels);
+            if (!legacy && textInput != null) signature.put(textInput.properties);
+            return CheckpointStore.hash(signature.toString());
+        }
+
+        String draftIdentity() {
+            return archiveRevision + ":" + checkpointIdentity(false);
+        }
+
+        static Scene error(String message) {
+            return new Scene("", new String[0], true, 0, 0, null, new Frame[0], null, "", message);
+        }
+
+        static Scene load(byte[] folder, InputHistory history) throws JSONException {
+            byte[] payload = NativeScene.evaluate(folder, history.bytes());
+            if (payload == null) {
+                throw new JSONException("Missing native scene response");
+            }
+            JSONObject json = new JSONObject(new String(payload, StandardCharsets.UTF_8));
+            if (json.has("error")) {
+                return error(json.getString("error"));
+            }
+            String title = json.isNull("title") ? "" : json.getString("title");
+            JSONArray options = json.getJSONArray("choices");
+            String[] choices = new String[options.length()];
+            for (int index = 0; index < choices.length; index++) {
+                choices[index] = options.getString(index);
+            }
+            boolean finished = json.getBoolean("finished");
+            JSONArray sequence = json.optJSONArray("timed_frames");
+            Frame[] timedFrames = new Frame[sequence == null ? 0 : sequence.length()];
+            for (int i = 0; i < timedFrames.length; i++) {
+                JSONObject properties = sequence.getJSONObject(i);
+                timedFrames[i] = new Frame(properties, properties.getLong("duration_ms"));
+            }
+            TextInput form = json.isNull("text_input") ? null : new TextInput(json.getJSONObject("text_input"));
+            return new Scene(title, choices, finished, json.optInt("canvas_width"),
+                    json.optInt("canvas_height"), new Frame(json, 0), timedFrames, form,
+                    json.optString("archive_revision", ""), null);
+        }
+    }
+
+    private static final class TextInput {
+        final JSONObject properties;
+        final String prompt;
+        final TextField[] fields;
+        final String submitLabel;
+        final String cancelLabel;
+
+        TextInput(JSONObject properties) throws JSONException {
+            this.properties = properties;
+            prompt = properties.getString("prompt");
+            submitLabel = properties.getString("submit_label");
+            cancelLabel = properties.isNull("cancel_label") ? null : properties.getString("cancel_label");
+            JSONArray definitions = properties.getJSONArray("fields");
+            if (definitions.length() == 0 || definitions.length() > InputHistory.MAX_FIELDS) {
+                throw new JSONException("Invalid text input form");
+            }
+            fields = new TextField[definitions.length()];
+            for (int i = 0; i < fields.length; i++) fields[i] = new TextField(definitions.getJSONObject(i));
+        }
+    }
+
+    private static final class TextField {
+        final String text;
+        final int imeMode;
+
+        TextField(JSONObject properties) throws JSONException {
+            text = properties.getString("text");
+            imeMode = properties.getInt("ime_mode");
+        }
+    }
+
+    private static final class Frame {
+        final JSONObject properties;
+        final String text;
+        final String backgroundPath;
+        final long durationMs;
+
+        Frame(JSONObject properties, long durationMs) throws JSONException {
+            this.properties = properties;
+            this.text = properties.getString("text");
+            this.backgroundPath = properties.isNull("background")
+                    ? null : properties.getString("background");
+            this.durationMs = durationMs;
+        }
+    }
+}

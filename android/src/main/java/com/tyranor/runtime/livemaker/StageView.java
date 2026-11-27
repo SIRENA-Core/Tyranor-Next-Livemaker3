@@ -1,0 +1,743 @@
+package com.tyranor.runtime.livemaker;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.os.Bundle;
+import android.util.Log;
+import android.util.LruCache;
+import android.view.GestureDetector;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.ViewParent;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityManager;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityNodeProvider;
+import android.widget.ImageView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.function.IntConsumer;
+
+final class StageView extends ImageView {
+    private static final int ART_MAX_EDGE = 1920;
+    private static final String TAG = "LiveMakerRuntime";
+    private static final int NO_NODE = 0;
+    private static final int DIALOGUE = 1;
+    private static final int FIRST_CHOICE = 2;
+
+    private final GestureDetector taps;
+    private final IntConsumer choose;
+    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final AccessibilityManager accessibilityManager;
+    private final StageNodes nodes = new StageNodes();
+    private Content content;
+    private boolean canAdvance;
+    private int contentVersion;
+    private int keyVersion = -1;
+    private int keyNode = NO_NODE;
+    private int keyboardFocus = NO_NODE;
+    private int accessibilityFocus = NO_NODE;
+    private int hovered = NO_NODE;
+    private float scroll;
+    private float scale;
+    private float originX;
+    private float originY;
+
+    StageView(Context context, IntConsumer choose) {
+        super(context);
+        this.choose = choose;
+        accessibilityManager = context.getSystemService(AccessibilityManager.class);
+        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+        setBackgroundColor(Color.BLACK);
+        taps = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
+            private int pressed = NO_NODE;
+            private int pressedVersion;
+            private boolean menuDrag;
+
+            @Override
+            public boolean onDown(MotionEvent event) {
+                pressed = nodeAt(event.getX(), event.getY());
+                pressedVersion = contentVersion;
+                menuDrag = content != null && content.menu != null && content.menu.maxScroll > 0
+                        && scale > 0 && content.menu.contains((event.getX() - originX) / scale,
+                                (event.getY() - originY) / scale);
+                return actionable(pressed) || menuDrag;
+            }
+
+            @Override
+            public boolean onScroll(MotionEvent down, MotionEvent event, float dx, float dy) {
+                return menuDrag && pressedVersion == contentVersion && scale > 0 && scrollTo(scroll + dy / scale);
+            }
+
+            @Override
+            public boolean onSingleTapUp(MotionEvent event) {
+                return pressedVersion == contentVersion
+                        && pressed == nodeAt(event.getX(), event.getY()) && activate(pressed);
+            }
+        });
+        taps.setIsLongpressEnabled(false);
+    }
+
+    void show(Content content, boolean canAdvance) {
+        String oldDialogue = this.content == null ? "" : this.content.dialogue;
+        boolean preserveDialogue = accessibilityFocus == DIALOGUE && content != null
+                && (canAdvance || !content.dialogue.isEmpty());
+        if (!preserveDialogue && accessibilityFocus != NO_NODE) {
+            sendNodeEvent(accessibilityFocus, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
+            accessibilityFocus = NO_NODE;
+        }
+        if (hovered != NO_NODE) sendNodeEvent(hovered, AccessibilityEvent.TYPE_VIEW_HOVER_EXIT);
+        hovered = NO_NODE;
+        this.content = content;
+        this.canAdvance = content != null && canAdvance && content.choices.length == 0;
+        contentVersion++;
+        scroll = 0;
+        setVisibility(content == null ? GONE : VISIBLE);
+        setEnabled(content != null);
+        boolean hasChoices = content != null && content.choices.length > 0;
+        setFocusable(content != null && (hasFocus() || this.canAdvance || hasChoices));
+        if (!hasFocus()) keyboardFocus = NO_NODE;
+        else if (this.canAdvance) keyboardFocus = DIALOGUE;
+        else keyboardFocus = hasChoices ? FIRST_CHOICE : NO_NODE;
+        updateTransform();
+        invalidate();
+        notifyContentChanged(AccessibilityNodeProvider.HOST_VIEW_ID, AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+        if (preserveDialogue && !oldDialogue.equals(content.dialogue)) {
+            notifyContentChanged(DIALOGUE, AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT);
+        }
+    }
+
+    @Override
+    protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+        super.onSizeChanged(width, height, oldWidth, oldHeight);
+        updateTransform();
+    }
+
+    private void updateTransform() {
+        if (content == null) {
+            scale = 0;
+            return;
+        }
+        scale = Math.min((float) getWidth() / content.width, (float) getHeight() / content.height);
+        originX = (getWidth() - content.width * scale) / 2;
+        originY = (getHeight() - content.height * scale) / 2;
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        if (content == null || scale <= 0) return;
+        int save = canvas.save();
+        canvas.translate(originX, originY);
+        canvas.scale(scale, scale);
+        canvas.clipRect(0, 0, content.width, content.height);
+        if (content.bitmap != null) {
+            paint.setColor(Color.WHITE);
+            canvas.drawBitmap(content.bitmap, null, content.area, paint);
+        }
+        for (StageText message : content.messages) message.draw(canvas, paint);
+        if (content.menu != null) content.menu.draw(canvas, paint, scroll);
+        canvas.restoreToCount(save);
+        if (hasFocus() && !isInTouchMode() && actionable(keyboardFocus)) {
+            Rect bounds = nodeBounds(keyboardFocus);
+            if (!bounds.isEmpty()) {
+                paint.setColor(Color.WHITE);
+                paint.setStrokeWidth(2 * getResources().getDisplayMetrics().density);
+                paint.setStyle(Paint.Style.STROKE);
+                bounds.inset(2, 2);
+                canvas.drawRect(bounds, paint);
+                paint.setStyle(Paint.Style.FILL);
+            }
+        }
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        return isEnabled() && taps.onTouchEvent(event);
+    }
+
+    private int nodeAt(float x, float y) {
+        if (content == null || scale <= 0) return NO_NODE;
+        float logicalX = (x - originX) / scale;
+        float logicalY = (y - originY) / scale;
+        if (content.area.contains(logicalX, logicalY)) {
+            for (int index = content.choices.length - 1; index >= 0; index--) {
+                RectF bounds = content.choiceBounds(index, scroll, true);
+                if (bounds != null && bounds.contains(logicalX, logicalY)) return FIRST_CHOICE + index;
+            }
+            if (!canAdvance && content.dialogueBounds.contains(logicalX, logicalY)) return DIALOGUE;
+        }
+        return canAdvance && x >= 0 && y >= 0 && x < getWidth() && y < getHeight() ? DIALOGUE : NO_NODE;
+    }
+
+    private boolean actionable(int id) {
+        return isEnabled() && content != null && (id == DIALOGUE && canAdvance
+                || id >= FIRST_CHOICE && id - FIRST_CHOICE < content.choices.length);
+    }
+
+    private boolean activate(int id) {
+        if (!actionable(id)) return false;
+        sendNodeEvent(id, AccessibilityEvent.TYPE_VIEW_CLICKED);
+        choose.accept(id == DIALOGUE ? -1 : id - FIRST_CHOICE);
+        return true;
+    }
+
+    private boolean scrollTo(float requested) {
+        if (content == null || content.menu == null) return false;
+        float next = Math.max(0, Math.min(content.menu.maxScroll, requested));
+        if (next == scroll) return false;
+        scroll = next;
+        invalidate();
+        sendNodeEvent(AccessibilityNodeProvider.HOST_VIEW_ID, AccessibilityEvent.TYPE_VIEW_SCROLLED);
+        notifyContentChanged(AccessibilityNodeProvider.HOST_VIEW_ID, AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+        return true;
+    }
+
+    private boolean reveal(int id) {
+        return content != null && content.menu != null && id >= FIRST_CHOICE
+                && scrollTo(content.menu.reveal(id - FIRST_CHOICE, scroll));
+    }
+
+    @Override
+    protected void onFocusChanged(boolean gainFocus, int direction, Rect previous) {
+        super.onFocusChanged(gainFocus, direction, previous);
+        if (!gainFocus || content == null) {
+            focusKeyboard(NO_NODE);
+        } else if (canAdvance) {
+            focusKeyboard(DIALOGUE);
+        } else if (content.choices.length > 0) {
+            focusKeyboard(FIRST_CHOICE + (direction == FOCUS_BACKWARD ? content.choices.length - 1 : 0));
+        }
+    }
+
+    private boolean focusKeyboard(int id) {
+        if (keyboardFocus == id) return false;
+        keyboardFocus = id;
+        if (id != NO_NODE) {
+            reveal(id);
+            sendNodeEvent(id, AccessibilityEvent.TYPE_VIEW_FOCUSED);
+        }
+        invalidate();
+        return true;
+    }
+
+    private static boolean confirmKey(int code) {
+        return code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER
+                || code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_SPACE;
+    }
+
+    @Override
+    public boolean onKeyDown(int code, KeyEvent event) {
+        if (!isEnabled() || content == null) return super.onKeyDown(code, event);
+        if (confirmKey(code) && actionable(keyboardFocus)) {
+            if (event.getRepeatCount() == 0) {
+                keyVersion = contentVersion;
+                keyNode = keyboardFocus;
+            }
+            return true;
+        }
+        if (content.choices.length > 0) {
+            int next = nextChoice(code, event);
+            if (next != NO_NODE && focusKeyboard(next)) return true;
+        }
+        return super.onKeyDown(code, event);
+    }
+
+    @Override
+    public boolean onKeyUp(int code, KeyEvent event) {
+        if (confirmKey(code) && keyNode != NO_NODE) {
+            int node = keyNode;
+            keyNode = NO_NODE;
+            if (keyVersion == contentVersion && node == keyboardFocus && !event.isCanceled()) activate(node);
+            return true;
+        }
+        return super.onKeyUp(code, event);
+    }
+
+    private int nextChoice(int code, KeyEvent event) {
+        int current = keyboardFocus - FIRST_CHOICE;
+        if (code == KeyEvent.KEYCODE_TAB && (event.hasNoModifiers() || event.hasModifiers(KeyEvent.META_SHIFT_ON))) {
+            int next = current + (event.isShiftPressed() ? -1 : 1);
+            return next >= 0 && next < content.choices.length ? FIRST_CHOICE + next : NO_NODE;
+        }
+        RectF start = content.choiceBounds(current, scroll, false);
+        if (start == null) return NO_NODE;
+
+        int selected = NO_NODE;
+        double best = Double.POSITIVE_INFINITY;
+        for (int index = 0; index < content.choices.length; index++) {
+            if (index == current) continue;
+            RectF candidate = content.choiceBounds(index, scroll, false);
+            if (candidate == null) continue;
+            float dx = candidate.centerX() - start.centerX();
+            float dy = candidate.centerY() - start.centerY();
+            float primary;
+            float cross;
+            switch (code) {
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                    primary = -dx;
+                    cross = dy;
+                    break;
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    primary = dx;
+                    cross = dy;
+                    break;
+                case KeyEvent.KEYCODE_DPAD_UP:
+                    primary = -dy;
+                    cross = dx;
+                    break;
+                case KeyEvent.KEYCODE_DPAD_DOWN:
+                    primary = dy;
+                    cross = dx;
+                    break;
+                default:
+                    return NO_NODE;
+            }
+            if (primary <= 0) continue;
+            double score = primary * primary + 9.0 * cross * cross;
+            if (score < best) {
+                best = score;
+                selected = FIRST_CHOICE + index;
+            }
+        }
+        return selected;
+    }
+
+    @Override
+    public AccessibilityNodeProvider getAccessibilityNodeProvider() {
+        return nodes;
+    }
+
+    @Override
+    public boolean dispatchHoverEvent(MotionEvent event) {
+        if (!accessibilityManager.isEnabled() || !accessibilityManager.isTouchExplorationEnabled()) {
+            return super.dispatchHoverEvent(event);
+        }
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_HOVER_ENTER:
+            case MotionEvent.ACTION_HOVER_MOVE:
+                int previous = hovered;
+                hovered = nodeAt(event.getX(), event.getY());
+                if (hovered == DIALOGUE && !nodeBounds(DIALOGUE).contains((int) event.getX(), (int) event.getY())) {
+                    hovered = NO_NODE;
+                }
+                if (hovered != previous) {
+                    if (hovered != NO_NODE) sendNodeEvent(hovered, AccessibilityEvent.TYPE_VIEW_HOVER_ENTER);
+                    if (previous != NO_NODE) sendNodeEvent(previous, AccessibilityEvent.TYPE_VIEW_HOVER_EXIT);
+                }
+                return hovered != NO_NODE;
+            case MotionEvent.ACTION_HOVER_EXIT:
+                if (hovered == NO_NODE) return false;
+                sendNodeEvent(hovered, AccessibilityEvent.TYPE_VIEW_HOVER_EXIT);
+                hovered = NO_NODE;
+                return true;
+            default:
+                return super.dispatchHoverEvent(event);
+        }
+    }
+
+    private Rect nodeBounds(int id) {
+        if (content == null || scale <= 0) return new Rect();
+        RectF logical = id == DIALOGUE ? new RectF(content.dialogueBounds)
+                : content.choiceBounds(id - FIRST_CHOICE, scroll, true);
+        if (id == DIALOGUE && canAdvance && logical.isEmpty()) logical.set(content.area);
+        if (logical == null || !logical.intersect(content.area)) return new Rect();
+        return new Rect((int) Math.floor(originX + logical.left * scale),
+                (int) Math.floor(originY + logical.top * scale),
+                (int) Math.ceil(originX + logical.right * scale),
+                (int) Math.ceil(originY + logical.bottom * scale));
+    }
+
+    private boolean nodeExists(int id) {
+        return content != null && (id == DIALOGUE && (canAdvance || !content.dialogue.isEmpty())
+                || id >= FIRST_CHOICE && id - FIRST_CHOICE < content.choices.length);
+    }
+
+    private CharSequence nodeLabel(int id) {
+        if (id == DIALOGUE) {
+            return content.dialogue.isEmpty() ? getContext().getText(R.string.continue_game) : content.dialogue;
+        }
+        return content.choices[id - FIRST_CHOICE];
+    }
+
+    private String nodeClass(int id) {
+        return id == DIALOGUE && !canAdvance ? "android.widget.TextView" : "android.widget.Button";
+    }
+
+    private void notifyContentChanged(int id, int change) {
+        if (!accessibilityManager.isEnabled() || getParent() == null) return;
+        AccessibilityEvent event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+        event.setContentChangeTypes(change);
+        dispatchNodeEvent(id, event);
+    }
+
+    private void sendNodeEvent(int id, int type) {
+        if (!accessibilityManager.isEnabled() || getParent() == null) return;
+        dispatchNodeEvent(id, AccessibilityEvent.obtain(type));
+    }
+
+    private void dispatchNodeEvent(int id, AccessibilityEvent event) {
+        ViewParent parent = getParent();
+        event.setSource(this, id);
+        event.setPackageName(getContext().getPackageName());
+        event.setEnabled(isEnabled());
+        if (nodeExists(id)) {
+            event.setClassName(nodeClass(id));
+            event.getText().add(nodeLabel(id));
+        } else {
+            event.setClassName(getAccessibilityClassName());
+            if (content != null && content.menu != null) {
+                event.setScrollable(content.menu.maxScroll > 0);
+                event.setScrollY(Math.round(scroll));
+                event.setMaxScrollY(Math.round(content.menu.maxScroll));
+            }
+        }
+        parent.requestSendAccessibilityEvent(this, event);
+    }
+
+    private final class StageNodes extends AccessibilityNodeProvider {
+        @Override
+        public AccessibilityNodeInfo createAccessibilityNodeInfo(int id) {
+            if (id == HOST_VIEW_ID) {
+                AccessibilityNodeInfo root = AccessibilityNodeInfo.obtain(StageView.this);
+                onInitializeAccessibilityNodeInfo(root);
+                root.setFocusable(false);
+                if (content != null) {
+                    if (nodeExists(DIALOGUE)) root.addChild(StageView.this, DIALOGUE);
+                    for (int index = 0; index < content.choices.length; index++) {
+                        root.addChild(StageView.this, FIRST_CHOICE + index);
+                    }
+                    if (isEnabled() && content.menu != null && content.menu.maxScroll > 0) {
+                        root.setScrollable(true);
+                        if (scroll > 0) root.addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
+                        if (scroll < content.menu.maxScroll) root.addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+                    }
+                }
+                return root;
+            }
+            if (!nodeExists(id)) return null;
+            AccessibilityNodeInfo node = AccessibilityNodeInfo.obtain(StageView.this, id);
+            node.setParent(StageView.this);
+            node.setPackageName(getContext().getPackageName());
+            node.setClassName(nodeClass(id));
+            node.setText(nodeLabel(id));
+            node.setEnabled(id == DIALOGUE && !canAdvance || StageView.this.isEnabled());
+            boolean active = actionable(id);
+            node.setClickable(active);
+            node.setFocusable(active);
+            node.setFocused(keyboardFocus == id);
+            node.setAccessibilityFocused(accessibilityFocus == id);
+            node.addAction(accessibilityFocus == id ? AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS
+                    : AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
+            if (active) {
+                node.addAction(keyboardFocus == id ? AccessibilityNodeInfo.ACTION_CLEAR_FOCUS
+                        : AccessibilityNodeInfo.ACTION_FOCUS);
+                if (id == DIALOGUE) {
+                    node.addAction(new AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK,
+                            getContext().getText(R.string.continue_game)));
+                } else {
+                    node.addAction(AccessibilityNodeInfo.ACTION_CLICK);
+                }
+            }
+            Rect bounds = nodeBounds(id);
+            node.setBoundsInParent(bounds);
+            Rect visible = new Rect();
+            boolean shown = getLocalVisibleRect(visible) && visible.intersect(bounds);
+            node.setVisibleToUser(shown && isShown());
+            int[] location = new int[2];
+            getLocationOnScreen(location);
+            if (shown) bounds.set(visible);
+            bounds.offset(location[0], location[1]);
+            node.setBoundsInScreen(bounds);
+            if (id >= FIRST_CHOICE && content.menu != null) {
+                node.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN);
+            }
+            return node;
+        }
+
+        @Override
+        public boolean performAction(int id, int action, Bundle arguments) {
+            if (id == HOST_VIEW_ID) {
+                if (isEnabled() && content != null && content.menu != null) {
+                    float page = content.menu.pageHeight();
+                    if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) return scrollTo(scroll + page);
+                    if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) return scrollTo(scroll - page);
+                }
+                return StageView.this.performAccessibilityAction(action, arguments);
+            }
+            if (!nodeExists(id)) return false;
+            if (action == AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId()) return reveal(id);
+            switch (action) {
+                case AccessibilityNodeInfo.ACTION_CLICK:
+                    return activate(id);
+                case AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS:
+                    if (accessibilityFocus == id || !accessibilityManager.isEnabled()) return false;
+                    if (accessibilityFocus != NO_NODE) {
+                        sendNodeEvent(accessibilityFocus, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
+                    }
+                    reveal(id);
+                    accessibilityFocus = id;
+                    sendNodeEvent(id, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED);
+                    return true;
+                case AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS:
+                    if (accessibilityFocus != id) return false;
+                    accessibilityFocus = NO_NODE;
+                    sendNodeEvent(id, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
+                    return true;
+                case AccessibilityNodeInfo.ACTION_FOCUS:
+                    if (!actionable(id) || keyboardFocus == id) return false;
+                    if (!hasFocus() && !requestFocus()) return false;
+                    focusKeyboard(id);
+                    return true;
+                case AccessibilityNodeInfo.ACTION_CLEAR_FOCUS:
+                    return keyboardFocus == id && focusKeyboard(NO_NODE);
+                default:
+                    return false;
+            }
+        }
+
+        @Override
+        public AccessibilityNodeInfo findFocus(int focus) {
+            int id = focus == AccessibilityNodeInfo.FOCUS_ACCESSIBILITY ? accessibilityFocus : keyboardFocus;
+            return id == NO_NODE ? null : createAccessibilityNodeInfo(id);
+        }
+    }
+
+    static final class Content {
+        final Bitmap bitmap;
+        final int width;
+        final int height;
+        final boolean missingBackground;
+        final RectF area;
+        final List<StageText> messages;
+        final String dialogue;
+        final RectF dialogueBounds;
+        final String[] choices;
+        final RectF[] imageBounds;
+        final StageText.Menu menu;
+
+        Content(Bitmap bitmap, int width, int height, boolean missingBackground, JSONObject scene,
+                String[] choices, RectF[] imageBounds) {
+            this.bitmap = bitmap;
+            this.width = width;
+            this.height = height;
+            this.missingBackground = missingBackground;
+            this.choices = choices;
+            this.imageBounds = imageBounds;
+            area = new RectF(0, 0, width, height);
+            messages = StageText.messages(scene, width, height);
+            dialogueBounds = StageText.messageBounds(messages);
+            StringBuilder text = new StringBuilder();
+            for (StageText message : messages) {
+                if (message.text.isEmpty()) continue;
+                if (text.length() != 0) text.append('\n');
+                text.append(message.text);
+            }
+            dialogue = text.toString();
+            menu = StageText.Menu.load(scene.optJSONObject("choice_menu"), choices, imageBounds, dialogueBounds,
+                    width, height);
+        }
+
+        RectF choiceBounds(int index, float scroll, boolean visibleOnly) {
+            if (index < 0 || index >= choices.length) return null;
+            if (imageBounds[index] != null) return new RectF(imageBounds[index]);
+            return menu == null ? null : menu.bounds(index, scroll, visibleOnly);
+        }
+
+        static Content load(byte[] folder, JSONObject scene, String background, int canvasWidth,
+                int canvasHeight, int options, AssetCache cache) {
+            List<Picture> images = new ArrayList<>();
+            Artwork base = background == null ? null : loadArtwork(folder, background, cache);
+            if (base != null) images.add(Picture.image(base, 0, 0, -1, 255));
+            boolean missingBackground = background != null && base == null;
+            addPictures(folder, scene.optJSONArray("image_layers"), images, cache, 0);
+            int layers = images.size();
+            addPictures(folder, options == 0 ? null : scene.optJSONArray("choice_images"), images, cache, options);
+            Picture first = layers == 0 ? null : images.get(0);
+            int width = canvasWidth > 0 ? canvasWidth : first == null ? 640 : (int) first.area.width();
+            int height = canvasHeight > 0 ? canvasHeight : first == null ? 480 : (int) first.area.height();
+            RectF[] bounds = new RectF[options];
+            String[] labels = new String[options];
+            JSONArray items = scene.optJSONArray("choices");
+            for (int index = 0; index < options; index++) {
+                labels[index] = items == null ? "" : items.optString(index);
+            }
+            if (images.isEmpty() || (base != null && images.size() == 1 && width == base.width && height == base.height)) {
+                return new Content(base == null ? null : base.bitmap, width, height, missingBackground,
+                        scene, labels, bounds);
+            }
+            float scale = Math.min(1f, (float) ART_MAX_EDGE / Math.max(width, height));
+            Bitmap bitmap = Bitmap.createBitmap(Math.max(1, Math.round(width * scale)),
+                    Math.max(1, Math.round(height * scale)), Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bitmap);
+            canvas.drawColor(Color.BLACK);
+            canvas.scale((float) bitmap.getWidth() / width, (float) bitmap.getHeight() / height);
+            Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+            for (Picture picture : images) {
+                paint.setColor(picture.color);
+                paint.setAlpha(picture.opacity);
+                if (picture.bitmap != null) {
+                    canvas.drawBitmap(picture.bitmap, null, picture.area, paint);
+                } else {
+                    canvas.drawRect(picture.area, paint);
+                }
+                if (picture.index >= 0) {
+                    RectF visible = new RectF(picture.area);
+                    if (visible.intersect(0, 0, width, height)) bounds[picture.index] = visible;
+                }
+            }
+            return new Content(bitmap, width, height, missingBackground, scene, labels, bounds);
+        }
+
+        private static void addPictures(byte[] folder, JSONArray items, List<Picture> images,
+                AssetCache cache, int options) {
+            if (items == null) {
+                return;
+            }
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item == null) continue;
+                int left = item.optInt("left", 0);
+                int top = item.optInt("top", 0);
+                int opacity = Math.max(0, Math.min(255, item.optInt("opacity", 255)));
+                if (item.has("fill_rgb")) {
+                    int width = item.optInt("width"), height = item.optInt("height");
+                    if (width > 0 && height > 0 && opacity > 0) {
+                        int color = Color.BLACK | (item.optInt("fill_rgb") & 0x00ffffff);
+                        images.add(new Picture(null, left, top, width, height, -1, color, opacity));
+                    }
+                } else if (!item.isNull("source")) {
+                    Artwork art = loadArtwork(folder, item.optString("source"), cache);
+                    if (art != null && opacity > 0) {
+                        int index = item.optInt("index", -1);
+                        images.add(Picture.image(art, left, top, index >= 0 && index < options ? index : -1, opacity));
+                    }
+                }
+            }
+        }
+    }
+
+    private static final class Picture {
+        final Bitmap bitmap;
+        final RectF area;
+        final int index;
+        final int color;
+        final int opacity;
+
+        Picture(Bitmap bitmap, int left, int top, int width, int height, int index, int color, int opacity) {
+            this.bitmap = bitmap;
+            this.area = new RectF(left, top, (float) left + width, (float) top + height);
+            this.index = index;
+            this.color = color;
+            this.opacity = opacity;
+        }
+
+        static Picture image(Artwork art, int left, int top, int index, int opacity) {
+            return new Picture(art.bitmap, left, top, art.width, art.height, index, Color.WHITE, opacity);
+        }
+    }
+
+    // Scenes from the same archive revision reuse decoded images.
+    static final class AssetCache extends LruCache<String, Artwork> {
+        AssetCache() {
+            super(12 * 1024 * 1024);
+        }
+        @Override protected int sizeOf(String path, Artwork art) {
+            return art.bitmap.getAllocationByteCount();
+        }
+    }
+
+    private static final class Artwork {
+        final Bitmap bitmap;
+        final int width;
+        final int height;
+
+        Artwork(Bitmap bitmap, int width, int height) {
+            this.bitmap = bitmap;
+            this.width = width;
+            this.height = height;
+        }
+    }
+
+    private static Artwork loadArtwork(byte[] folder, String member, AssetCache cache) {
+        Artwork cached = cache.get(member);
+        if (cached != null) return cached;
+        byte[] path = member.getBytes(StandardCharsets.UTF_8);
+        String key = member.toLowerCase(Locale.ROOT);
+        Artwork artwork = null;
+        try {
+            artwork = key.endsWith(".gal") || key.endsWith(".lcm")
+                    ? decodePixels(NativeScene.pixels(folder, path))
+                    : decodeImage(NativeScene.asset(folder, path));
+        } catch (IllegalArgumentException error) {
+            Log.w(TAG, "Unable to decode artwork " + member, error);
+        }
+        if (artwork != null) cache.put(member, artwork);
+        return artwork;
+    }
+
+    private static int sampleSize(int width, int height) {
+        int sample = 1;
+        int edge = Math.max(width, height);
+        while (edge / sample > ART_MAX_EDGE) {
+            sample *= 2;
+        }
+        return sample;
+    }
+
+    private static Artwork decodePixels(int[] data) {
+        if (data == null || data.length < 2) {
+            return null;
+        }
+        int width = data[0];
+        int height = data[1];
+        if (width <= 0 || height <= 0 || (long) width * height != data.length - 2L) {
+            return null;
+        }
+        int sample = sampleSize(width, height);
+        Bitmap bitmap;
+        if (sample == 1) {
+            bitmap = Bitmap.createBitmap(data, 2, width, width, height, Bitmap.Config.ARGB_8888);
+        } else {
+            int sampledWidth = (width - 1) / sample + 1;
+            int sampledHeight = (height - 1) / sample + 1;
+            int[] pixels = new int[sampledWidth * sampledHeight];
+            for (int y = 0; y < sampledHeight; y++) {
+                for (int x = 0; x < sampledWidth; x++) {
+                    pixels[y * sampledWidth + x] = data[2 + y * sample * width + x * sample];
+                }
+            }
+            bitmap = Bitmap.createBitmap(pixels, sampledWidth, sampledHeight, Bitmap.Config.ARGB_8888);
+        }
+        return new Artwork(bitmap, width, height);
+    }
+
+    private static Artwork decodeImage(byte[] encoded) {
+        if (encoded == null || encoded.length == 0) {
+            return null;
+        }
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(encoded, 0, encoded.length, options);
+        int width = options.outWidth;
+        int height = options.outHeight;
+        if (width <= 0 || height <= 0) {
+            return null;
+        }
+        options.inSampleSize = sampleSize(width, height);
+        options.inJustDecodeBounds = false;
+        Bitmap bitmap = BitmapFactory.decodeByteArray(encoded, 0, encoded.length, options);
+        return bitmap == null ? null : new Artwork(bitmap, width, height);
+    }
+}

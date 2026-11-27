@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${ANDROID_NDK_HOME:?Provide the path to a Linux x86-64 Android NDK}"
+ccdir="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+for pair in "aarch64-linux-android arm64-v8a" "x86_64-linux-android x86_64"; do
+    read -r target abi <<< "$pair"
+    cargo_var="${target^^}"
+    cargo_var="${cargo_var//-/_}"
+    env "CARGO_TARGET_${cargo_var}_LINKER=$ccdir/${target}26-clang" \
+        "CARGO_TARGET_${cargo_var}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384" \
+        tools/cargo-local build --locked --release --lib --target "$target"
+    mkdir -p "build/jniLibs/$abi"
+    "$ccdir/llvm-strip" --strip-unneeded -o "build/jniLibs/$abi/liblivemaker_android.so" \
+        "${CARGO_TARGET_DIR:-build/target}/$target/release/liblivemaker_android.so"
+done

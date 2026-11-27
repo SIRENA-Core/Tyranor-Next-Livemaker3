@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+state="${LIVEMAKER_BUILD_STATE:-$PWD/build/state}"
+mkdir -p "$state"/{cargo,tmp,cache}
+export CARGO_HOME="$state/cargo" TMPDIR="$state/tmp" XDG_CACHE_HOME="$state/cache"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/build/target}"
+exec cargo "$@"
