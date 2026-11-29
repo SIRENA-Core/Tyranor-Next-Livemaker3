@@ -1,12 +1,14 @@
 # LiveMaker 3 for Tyranor Next
 
-当前外测版本为 0.6.0，使用独立 APK 接入 Tyranor Next。这个 Android 运行时模块已验证 kmt 的《タマシイ横丁》Ver.1.02 双结局、《彼のおもいで》Ver.1.01，以及官方样例《GTE・SP》的学校和商店街路线。Tyranor Next 扫描和管理游戏，模块里的 Rust 解释器直接从 VF 封包读取 LiveMaker 编译后的剧情脚本。附带的原创短篇 **Tidal Signals** 有一张港口背景、一次选择和两个不同结局。
+当前外测版本为 0.7.0，使用独立 APK 接入 Tyranor Next。这个 Android 运行时模块已验证 kmt 的《タマシイ横丁》Ver.1.02 双结局、《彼のおもいで》Ver.1.01，以及官方样例《GTE・SP》的学校和商店街路线。Tyranor Next 扫描和管理游戏，模块里的 Rust 解释器直接从 VF 封包读取 LiveMaker 编译后的剧情脚本。附带的原创短篇 **Tidal Signals** 有一张港口背景、一次选择和两个不同结局。
+
+0.7.0 的主要变化：构建脚本不再要求 Linux x86-64 工具链，macOS 与 Linux 都可直接生成 APK；场景切换支持淡入淡出过渡，多帧 GAL 的帧选择与自动播放可用；Tile、滑条、量表、滚动条、字幕和备忘录等组件开始参与渲染；遇到尚未实现的指令或文字修饰时改为记录警告并继续，不再中断整个场景；存档格式升到 v3，并修复了失败输入会污染重放缓存的问题。
 
 游玩时以黑色留边保持游戏画布比例，对白和选项绘制在游戏画面中。轻触对白翻页，图像式选项可以直接点。右上角游戏菜单或安卓返回键可调出存档、读档、退出。文字输入时会出现系统输入框。
 
 ## 在手机上试玩
 
-1. 安装 Tyranor Next 和收到的外测包 `LiveMakerRuntime-0.6.0.apk`。如需自行构建，可按下方构建说明生成调试 APK `build/LiveMakerRuntime.apk`。模块支持 ARM64 和 x86-64，最低 Android 8。外测包使用专用分发签名。从 0.5.0 或更早的调试包升级到外测包时，先备份游戏目录的 `livemaker-saves`，再卸载旧模块、安装新版，并在宿主重新启用。
+1. 安装 Tyranor Next 和收到的外测包 `LiveMakerRuntime-0.7.0.apk`。如需自行构建，可按下方构建说明生成调试 APK `build/LiveMakerRuntime.apk`。模块支持 ARM64 和 x86-64，最低 Android 8。外测包使用专用分发签名。从 0.5.0 或更早的调试包升级到外测包时，先备份游戏目录的 `livemaker-saves`，再卸载旧模块、安装新版，并在宿主重新启用。
 2. 将样例 `TidalSignals.zip` 解压到手机本地存储。也可以从仓库的 `demo/` 目录复制两个样例文件到 `Games/Tidal Signals/` 目录。[game.dat](demo/game.dat) · [livemaker.runtime](demo/livemaker.runtime)
 3. 在 Tyranor Next 的「工具 → 引擎模块管理」启用 **LiveMaker Runtime**。在扫描目录中添加上例的父目录 `Games`，然后重新扫描。
 4. 从游戏库打开新出现的 Plugin 条目。首次打开时按提示授予模块游戏文件访问权限。轻触游戏画面翻页，再直接点选去灯塔或留在码头。
@@ -31,18 +33,28 @@
 
 到达对白或可点击的探索场景时，打开右上角游戏菜单，点「存档」并选择槽位。下次从 Tyranor Next 重新打开游戏，可以直接在标题页从游戏菜单选择「读档」恢复。每款游戏有三个槽，覆盖旧档时会再次确认。文件保存在游戏目录的 `livemaker-saves/`，模块向 Tyranor Next 声明了这个存档目录。存档绑定游戏数据并记录输入顺序，恢复时会核对场景。读档会从头播放该处的循环音乐，并跳过已经播放的短音效。
 
-模块存档采用自己的格式，每份存档最多支持 4096 次输入（序列化后最多 128 KiB）。旧版本的数字输入存档仍可读取。与 Windows 原版存档互通、原作自带存档界面的完整兼容仍待实现。[实测记录](KARE-NO-OMOIDE.md)
+模块存档采用自己的格式（v3 起记录定时帧索引并使用完整场景摘要校验），每份存档最多支持 4096 次输入（序列化后最多 128 KiB）。旧版本的数字输入存档仍可读取。封包较大时按文件大小、修改时间和 inode 缓存摘要，避免每次存档都重新哈希整个游戏。与 Windows 原版存档互通、原作自带存档界面的完整兼容仍待实现；剧本中的原始存档/读档指令会记录警告后跳过，不影响模块菜单的存档与读档。[实测记录](KARE-NO-OMOIDE.md)
 
 ## 当前兼容范围
 
 - 可读取内嵌目录的单文件 VF，以及独立 EXT 索引配一个 DAT 数据文件的布局。命令行工具也可读取尾部附加 VF 的 EXE。已验证的编译脚本版本为 LSB 117。
-- GAL 支持本次验证的 Gale105、Gale106 和 GaleX200 图片首帧，包括 JPEG 颜色面与 zlib 透明通道。Android 按场景坐标叠加背景、头像和窗口素材，图像式菜单可读取二进制 LPM 和 XML v200 LPM，按原始坐标显示可点击的按钮与探索热点。
-- 支持剧本中的定时静止画面及连续片尾卡。LiveCinema 过场目前显示静态帧。支持音乐、音效和模块内存读档，完整动态演出仍待实现。运行时支持游戏初始化和结束时使用的建表、TSV 导入、表枚举和删除操作。
+- GAL 支持 Gale105、Gale106 和 GaleX200 图片，包括 JPEG 颜色面与 zlib 透明通道、多帧图像与跨帧图块。剧本通过 `Index` 属性选帧；未显式控制的多帧图像按约 100 ms/帧自动播放。Android 按场景坐标叠加背景、头像和窗口素材，图像式菜单可读取二进制 LPM 和 XML v200 LPM，按原始坐标显示可点击的按钮与探索热点。
+- 场景 `Flip` 的淡入淡出会生成渐变定时帧，不再整段黑屏后直接切到目标画面。LiveCinema 106/108 可解析多图轨与尾部非图像轨并合成初始帧；关键帧时间轴仍未公开，动态 LiveCinema 仍待实现。
+- Tile、滑条、量表、滚动条、字幕、CG 字幕和备忘录会按场景属性渲染；角色/背景等对象继续使用原始坐标与透明度。
+- 尚未实现的 Movie、粒子/火焰、Map/Wave 表面、CallHist 历史回放、原始存档 UI 等指令会记录警告并跳过，不再让场景中止。未知 TpWord 修饰、内联图片和可点击文字同样降级为警告。
+- 支持剧本中的定时静止画面及连续片尾卡。支持音乐、音效和模块内存读档。运行时支持游戏初始化和结束时使用的建表、TSV 导入、表枚举和删除操作。
 - 正常翻页复用当前 VM。读入较早存档、切换游戏文件，或进程重建时，模块按保存的输入重放恢复进度。文本提交和取消与点击一样进入历史，旧版点击存档保留兼容。
+
+### 明确不支持
+
+- 视频/电影播放、粒子与火焰特效、Map/Wave 表面。
+- 原作自带存档/读档界面与 Windows 原版存档互通；请使用模块右上角菜单的存档。
+- `CallHist` 历史回放界面与内联图片/可点击文字排版、ruby 注音。
+- LiveCinema 关键帧时间轴和复杂几何擦除（当前 `Flip` 统一使用淡入淡出）。
 
 ## 在电脑上验证或构建
 
-以下命令从本目录执行。桌面运行需要 Rust 和 Cargo。构建 APK 还需要 Python 3、JDK、Android SDK Platform 36、Build Tools 36.0.0、Android NDK 以及 Rust 的 `aarch64-linux-android` 和 `x86_64-linux-android` 标准库。APK 构建脚本使用 Linux x86-64 版 Android 工具链，Cargo 缓存、构建产物及调试签名默认保存在 `build/` 下。`tools/package-demo` 使用 Python 3 生成 `build/TidalSignals.zip`。
+以下命令从本目录执行。桌面运行需要 Rust 和 Cargo。构建 APK 还需要 Python 3、JDK、Android SDK Platform 36、Build Tools 36.0.0、Android NDK 以及 Rust 的 `aarch64-linux-android` 和 `x86_64-linux-android` 标准库。`tools/build-native` 会自动识别 Linux 或 macOS 的 NDK 预编译工具链，可通过 `ANDROID_NDK_HOME`、`ANDROID_NDK_ROOT` 或 `LIVEMAKER_NDK_VERSION` 选择 NDK；Cargo 缓存、构建产物及调试签名默认保存在 `build/` 下。`tools/package-demo` 使用 Python 3 生成 `build/TidalSignals.zip`。
 
 ```sh
 tools/cargo-local test --locked
@@ -56,7 +68,7 @@ android/build-apk.sh
 tools/package-demo
 ```
 
-对外测试包使用 `android/build-apk.sh --release`。将 `LIVEMAKER_KEYSTORE` 和 `LIVEMAKER_KEYSTORE_PASSWORD_FILE` 设为签名文件和口令文件路径，`LIVEMAKER_KEY_ALIAS` 默认为 `livemaker`。分发构建会校验签名和 ZIP 对齐，结果位于 `build/release/`。常规开发构建使用本地调试签名。
+对外测试包使用 `android/build-apk.sh --release`。将 `LIVEMAKER_KEYSTORE` 和 `LIVEMAKER_KEYSTORE_PASSWORD_FILE` 设为签名文件和口令文件路径，`LIVEMAKER_KEY_ALIAS` 默认为 `livemaker`。`LIVEMAKER_VERSION_NAME` 和 `LIVEMAKER_VERSION_CODE` 可覆盖版本名与版本号（默认 0.7.0 / 9）。分发构建会校验签名和 ZIP 对齐，结果位于 `build/release/`。常规开发构建使用本地调试签名。
 
 Android 构建读取 `ANDROID_SDK_ROOT`（也接受 `ANDROID_HOME`）和 `ANDROID_NDK_HOME`，可通过 `JAVA_HOME` 选择 JDK。桌面运行已随源码提供的 `demo/game.dat` 无需安装 Python 或下载原版制作软件。[样例生成与校验](demo/README.md)
 

@@ -1086,6 +1086,12 @@ public final class LaunchActivity extends Activity {
             if (json.has("error")) {
                 return error(json.getString("error"));
             }
+            JSONArray warnings = json.optJSONArray("warnings");
+            if (warnings != null) {
+                for (int index = 0; index < warnings.length(); index++) {
+                    Log.w(TAG, "Runtime warning: " + warnings.optString(index));
+                }
+            }
             String title = json.isNull("title") ? "" : json.getString("title");
             JSONArray options = json.getJSONArray("choices");
             String[] choices = new String[options.length()];
