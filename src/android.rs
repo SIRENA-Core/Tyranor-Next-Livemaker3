@@ -87,11 +87,12 @@ pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_pixels(
     _class: JClass,
     folder: JByteArray,
     member: JByteArray,
+    frame: jni::sys::jint,
 ) -> jni::sys::jintArray {
     let result = (|| {
         let path = utf8(&env, &member)?;
         let mut archive = game(&env, &folder)?;
-        let image = crate::artwork(&mut archive, &path)?;
+        let image = crate::artwork(&mut archive, &path, frame.max(0) as u32)?;
         let count = image.rgba.len() / 4;
         let array = env
             .new_int_array((count + 2) as i32)

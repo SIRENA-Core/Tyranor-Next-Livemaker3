@@ -31,6 +31,11 @@ const OBJECT_LIMIT: usize = 256;
 const TIMED_FRAME_LIMIT: usize = 64;
 const WARNING_LIMIT: usize = 64;
 const TIMED_DURATION_LIMIT_MS: u64 = 300_000;
+/// Flip crossfade frames are ~50 ms long, bounded by the timed frame budget.
+const TRANSITION_FRAME_MS: u32 = 50;
+const TRANSITION_FRAME_LIMIT: u32 = 16;
+/// Object property holding the displayed frame of a multi-frame image.
+const PR_INDEX: usize = 0x2d;
 const TIMER_QUANTUM_MS: u64 = 15;
 const TIMER_DELAY: usize = 0x1b;
 const TIMER_CALLBACK: usize = 0x22;
@@ -126,6 +131,102 @@ pub struct ImageLayer {
     pub content: LayerContent,
 }
 
+/// Flip crossfades are only generated for a non-zero effect and duration; wipe 0
+/// keeps the previous instant behavior.
+fn crossfade_requested(effect: i32, duration_ms: u32) -> bool {
+    effect > 0 && duration_ms > 0
+}
+
+/// Clip rectangle object for a crossfade frame: the old/new background is drawn
+/// full-canvas, faded layers keep their own clip.
+fn background_layer(source: &str, opacity: u8) -> ImageLayer {
+    ImageLayer {
+        left: 0,
+        top: 0,
+        opacity,
+        clip: None,
+        content: LayerContent::Image {
+            source: source.to_owned(),
+            frame: None,
+            frames: None,
+        },
+    }
+}
+
+fn faded(opacity: u8, weight: u32) -> u8 {
+    ((u32::from(opacity) * weight + 127) / 255).min(255) as u8
+}
+
+struct TransitionFrame {
+    duration_ms: u32,
+    image_layers: Vec<ImageLayer>,
+}
+
+/// Crossfade frames from the old composited scene to the new one.
+///
+/// Every frame keeps `background = None` but draws the old background at full
+/// opacity, so a player never shows an empty (black) canvas between frames.
+/// `t = i / (count - 1)` drives the fade: the old background stays opaque, the
+/// new background fades in, old layers fade out and new layers fade in.
+fn transition_frames(
+    old_background: Option<&str>,
+    old_layers: &[ImageLayer],
+    new_background: Option<&str>,
+    new_layers: &[ImageLayer],
+    duration_ms: u32,
+) -> Vec<TransitionFrame> {
+    let count = (duration_ms / TRANSITION_FRAME_MS).clamp(2, TRANSITION_FRAME_LIMIT);
+    let base = duration_ms / count;
+    let mut frames = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let fade_in = (255 * index + (count - 1) / 2) / (count - 1);
+        let fade_out = 255 - fade_in;
+        let mut image_layers = Vec::new();
+        if let Some(source) = old_background {
+            image_layers.push(background_layer(source, 255));
+        }
+        if let Some(source) = new_background {
+            image_layers.push(background_layer(source, fade_in as u8));
+        }
+        for layer in old_layers {
+            let mut layer = layer.clone();
+            layer.opacity = faded(layer.opacity, fade_out);
+            image_layers.push(layer);
+        }
+        for layer in new_layers {
+            let mut layer = layer.clone();
+            layer.opacity = faded(layer.opacity, fade_in);
+            image_layers.push(layer);
+        }
+        let duration_ms = if index + 1 == count {
+            duration_ms - base * (count - 1)
+        } else {
+            base
+        };
+        frames.push(TransitionFrame {
+            duration_ms,
+            image_layers,
+        });
+    }
+    frames
+}
+
+/// One entry of a Flip crossfade in the public timed-frame list.
+fn transition_scene_frames(
+    old_background: Option<&str>,
+    old_layers: &[ImageLayer],
+    scene: &Scene,
+    duration_ms: u32,
+) -> Vec<TransitionFrame> {
+    transition_frames(
+        old_background,
+        old_layers,
+        scene.background.as_deref(),
+        &scene.image_layers,
+        duration_ms,
+    )
+}
+
 fn opaque(opacity: &u8) -> bool {
     *opacity == 255
 }
@@ -135,6 +236,12 @@ fn opaque(opacity: &u8) -> bool {
 pub enum LayerContent {
     Image {
         source: String,
+        /// Selected display frame, only present for animated (multi-frame) GALs.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        frame: Option<u32>,
+        /// Display frame count, only present for animated (multi-frame) GALs.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        frames: Option<u32>,
     },
     Fill {
         fill_rgb: u32,
@@ -383,13 +490,20 @@ impl Object {
         }
     }
 
-    fn layer_content(&self) -> Option<LayerContent> {
+    fn layer_content(&self, image_frames: &HashMap<String, u32>) -> Option<LayerContent> {
         match self.kind {
-            ObjectKind::Image | ObjectKind::Cinema => {
-                self.source().map(|source| LayerContent::Image {
+            ObjectKind::Image | ObjectKind::Cinema => self.source().map(|source| {
+                let frames = key(source)
+                    .ok()
+                    .and_then(|path| image_frames.get(&path).copied())
+                    .unwrap_or(1);
+                let selected = self.number(PR_INDEX, 0);
+                LayerContent::Image {
                     source: source.to_owned(),
-                })
-            }
+                    frame: (frames > 1 && selected > 0).then(|| (selected as u32).min(frames - 1)),
+                    frames: (frames > 1).then_some(frames),
+                }
+            }),
             ObjectKind::Box => {
                 let color = self.number(9, -1) as u32;
                 let width = self.number(6, 0);
@@ -449,6 +563,7 @@ pub struct Vm {
     scripts: HashMap<String, Script>,
     previews: HashMap<String, Result<Arc<Vec<MenuButton>>, String>>,
     image_sizes: HashMap<String, (i32, i32)>,
+    image_frames: HashMap<String, u32>,
     text_resources: HashMap<String, String>,
     database: Database,
     history_limits: HashMap<String, i32>,
@@ -484,6 +599,7 @@ impl Vm {
             scripts: HashMap::new(),
             previews: HashMap::new(),
             image_sizes: HashMap::new(),
+            image_frames: HashMap::new(),
             text_resources: HashMap::new(),
             database: Database::default(),
             history_limits: HashMap::new(),
@@ -543,6 +659,15 @@ impl Vm {
         }
         self.image_sizes
             .insert(key(path).map_err(fail)?, (width, height));
+        Ok(())
+    }
+
+    /// Register the display frame count of an image member (1 = static).
+    pub fn insert_image_frames(&mut self, path: &str, frames: u32) -> Result<(), ScriptError> {
+        if frames == 0 {
+            return Err(fail("invalid image frame count"));
+        }
+        self.image_frames.insert(key(path).map_err(fail)?, frames);
         Ok(())
     }
 
@@ -789,223 +914,224 @@ impl Vm {
         let random_state = &mut self.random_state;
         let history_count = self.history_count;
         let mut notes: Vec<&'static str> = Vec::new();
-        let result = self.variables.evaluate(
-            expression,
-            &mut |opcode, args| match (opcode, args) {
-                (0x02, [name, property]) => {
-                    let name = name.string()?;
-                    let index = property_index(property)?;
-                    dependencies.timed_objects |= objects.get(&name).is_some_and(Object::is_timed);
-                    if index == PLAYING {
-                        if let Some(id) = audio.one_shot_id(&name) {
+        let result =
+            self.variables
+                .evaluate(expression, &mut |opcode, args| match (opcode, args) {
+                    (0x02, [name, property]) => {
+                        let name = name.string()?;
+                        let index = property_index(property)?;
+                        dependencies.timed_objects |=
+                            objects.get(&name).is_some_and(Object::is_timed);
+                        if index == PLAYING {
+                            if let Some(id) = audio.one_shot_id(&name) {
+                                dependencies.audio.insert(name.clone(), id);
+                            }
+                        }
+                        Ok(object_value(objects, audio, &name, index, text))
+                    }
+                    (0x13, [name]) => {
+                        let name = name.string()?;
+                        dependencies.timed_objects |=
+                            objects.get(&name).is_some_and(Object::is_timed);
+                        if let Some(id) = audio.one_shot_id(&name).filter(|_| {
+                            objects
+                                .get(&name)
+                                .is_some_and(|object| object.number(AUTOSCRAP, 0) != 0)
+                        }) {
                             dependencies.audio.insert(name.clone(), id);
                         }
+                        Ok(Value::Flag(objects.contains_key(&name)))
                     }
-                    Ok(object_value(objects, audio, &name, index, text))
-                }
-                (0x13, [name]) => {
-                    let name = name.string()?;
-                    dependencies.timed_objects |= objects.get(&name).is_some_and(Object::is_timed);
-                    if let Some(id) = audio.one_shot_id(&name).filter(|_| {
-                        objects
-                            .get(&name)
-                            .is_some_and(|object| object.number(AUTOSCRAP, 0) != 0)
-                    }) {
-                        dependencies.audio.insert(name.clone(), id);
+                    (0x1a, [limit]) => {
+                        let limit = limit.integer()?.max(0) as u32;
+                        // A seeded generator makes input-history replay repeatable.
+                        *random_state = random_state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        Ok(Value::Int(
+                            ((u64::from(*random_state) * u64::from(limit)) >> 32) as i32,
+                        ))
                     }
-                    Ok(Value::Flag(objects.contains_key(&name)))
-                }
-                (0x1a, [limit]) => {
-                    let limit = limit.integer()?.max(0) as u32;
-                    // A seeded generator makes input-history replay repeatable.
-                    *random_state = random_state.wrapping_mul(1664525).wrapping_add(1013904223);
-                    Ok(Value::Int(
-                        ((u64::from(*random_state) * u64::from(limit)) >> 32) as i32,
-                    ))
-                }
-                (0x45, [name]) => {
-                    let name = name.string()?;
-                    let exists = objects.contains_key(&name);
-                    Ok(Value::Flag(exists && on_primary(objects, &name)))
-                }
-                (0x9a, [name]) => {
-                    let name = name.string()?;
-                    Ok(Value::Flag(in_cabinet(objects, &name)))
-                }
-                (0x20, filters) => {
-                    let parent = filters.get(1).map(Value::string).transpose()?;
-                    let mut listed: Vec<_> = objects
-                        .iter()
-                        .filter(|(_, object)| {
-                            parent
-                                .as_deref()
-                                .is_none_or(|parent| parent == "ALL" || parent == object.parent())
+                    (0x45, [name]) => {
+                        let name = name.string()?;
+                        let exists = objects.contains_key(&name);
+                        Ok(Value::Flag(exists && on_primary(objects, &name)))
+                    }
+                    (0x9a, [name]) => {
+                        let name = name.string()?;
+                        Ok(Value::Flag(in_cabinet(objects, &name)))
+                    }
+                    (0x20, filters) => {
+                        let parent = filters.get(1).map(Value::string).transpose()?;
+                        let mut listed: Vec<_> = objects
+                            .iter()
+                            .filter(|(_, object)| {
+                                parent.as_deref().is_none_or(|parent| {
+                                    parent == "ALL" || parent == object.parent()
+                                })
+                            })
+                            .collect();
+                        listed.sort_unstable_by_key(|(_, object)| object.sequence);
+                        Ok(Value::Array(Arc::new(
+                            listed
+                                .into_iter()
+                                .map(|(name, _)| Value::Str(name.clone()))
+                                .collect(),
+                        )))
+                    }
+                    (0x21..=0x24, [name, offset]) => {
+                        let (left, top) = object_position(objects, &name.string()?, 0);
+                        let position = if opcode & 1 == 1 { left } else { top };
+                        let offset = offset.integer()?;
+                        Ok(Value::Int(if opcode <= 0x22 {
+                            offset.saturating_sub(position)
+                        } else {
+                            offset.saturating_add(position)
+                        }))
+                    }
+                    (0x47, [path]) => {
+                        let path = key(&path.string()?).map_err(fail)?;
+                        Ok(Value::Flag(
+                            resources.contains_key(&path) || images.contains_key(&path),
+                        ))
+                    }
+                    (0x48, [path]) => {
+                        let path = key(&path.string()?).map_err(fail)?;
+                        let text = resources.get(&path).cloned().unwrap_or_default();
+                        Ok(Value::Str(text))
+                    }
+                    (0x83 | 0x8c | 0x91, [name, choice]) => {
+                        let name = name.string()?;
+                        let menu = menus.get(&name);
+                        let index = menu.and_then(|menu| menu_choice_index(menu, choice));
+                        let choice = menu.zip(index);
+                        Ok(match opcode {
+                            0x83 => Value::Flag(
+                                choice.is_some_and(|(menu, index)| !menu.disabled[index]),
+                            ),
+                            0x8c => {
+                                Value::Flag(choice.is_some_and(|(menu, index)| !menu.hidden[index]))
+                            }
+                            _ => Value::Int(
+                                choice
+                                    .and_then(|(menu, index)| menu.preview.as_ref()?.get(index))
+                                    .map_or(0, |button| button.group),
+                            ),
                         })
-                        .collect();
-                    listed.sort_unstable_by_key(|(_, object)| object.sequence);
-                    Ok(Value::Array(Arc::new(
-                        listed
-                            .into_iter()
-                            .map(|(name, _)| Value::Str(name.clone()))
-                            .collect(),
-                    )))
-                }
-                (0x21..=0x24, [name, offset]) => {
-                    let (left, top) = object_position(objects, &name.string()?, 0);
-                    let position = if opcode & 1 == 1 { left } else { top };
-                    let offset = offset.integer()?;
-                    Ok(Value::Int(if opcode <= 0x22 {
-                        offset.saturating_sub(position)
-                    } else {
-                        offset.saturating_add(position)
-                    }))
-                }
-                (0x47, [path]) => {
-                    let path = key(&path.string()?).map_err(fail)?;
-                    Ok(Value::Flag(
-                        resources.contains_key(&path) || images.contains_key(&path),
-                    ))
-                }
-                (0x48, [path]) => {
-                    let path = key(&path.string()?).map_err(fail)?;
-                    let text = resources.get(&path).cloned().unwrap_or_default();
-                    Ok(Value::Str(text))
-                }
-                (0x83 | 0x8c | 0x91, [name, choice]) => {
-                    let name = name.string()?;
-                    let menu = menus.get(&name);
-                    let index = menu.and_then(|menu| menu_choice_index(menu, choice));
-                    let choice = menu.zip(index);
-                    Ok(match opcode {
-                        0x83 => {
-                            Value::Flag(choice.is_some_and(|(menu, index)| !menu.disabled[index]))
+                    }
+                    (0x84 | 0x8d | 0x93, [name, choice, flag]) => {
+                        let name = name.string()?;
+                        let flag = flag.truth()?;
+                        if let Some(menu) = menus.get_mut(&name) {
+                            if let Some(index) = menu_choice_index(menu, choice) {
+                                match opcode {
+                                    0x84 => menu.disabled[index] = !flag,
+                                    0x8d => menu.hidden[index] = !flag,
+                                    _ => {}
+                                }
+                            }
                         }
-                        0x8c => {
-                            Value::Flag(choice.is_some_and(|(menu, index)| !menu.hidden[index]))
-                        }
-                        _ => Value::Int(
-                            choice
-                                .and_then(|(menu, index)| menu.preview.as_ref()?.get(index))
-                                .map_or(0, |button| button.group),
-                        ),
-                    })
-                }
-                (0x84 | 0x8d | 0x93, [name, choice, flag]) => {
-                    let name = name.string()?;
-                    let flag = flag.truth()?;
-                    if let Some(menu) = menus.get_mut(&name) {
-                        if let Some(index) = menu_choice_index(menu, choice) {
-                            match opcode {
-                                0x84 => menu.disabled[index] = !flag,
-                                0x8d => menu.hidden[index] = !flag,
+                        Ok(Value::Flag(flag))
+                    }
+                    (0xa3, [name, index]) => {
+                        let name = name.string()?;
+                        let index = index.integer()? as usize;
+                        Ok(Value::Str(
+                            menus
+                                .get(&name)
+                                .and_then(|menu| menu.choices.get(index))
+                                .cloned()
+                                .unwrap_or_default(),
+                        ))
+                    }
+                    // SetProp: same semantics as the 0x12 command, reports success.
+                    (0x03, [name, property, value]) => {
+                        let name = name.string()?;
+                        let property = property_index(property)?;
+                        let integer = value.integer()?;
+                        let truth = value.truth()?;
+                        let Some(object) = objects.get_mut(&name) else {
+                            return Ok(Value::Flag(false));
+                        };
+                        if object.kind == ObjectKind::Sound {
+                            match property {
+                                VOLUME => audio.set_volume(&name, volume_percent(integer)),
+                                REPEAT => audio.set_repeat(&name, truth),
                                 _ => {}
                             }
                         }
+                        object.set_property(property, value.clone());
+                        Ok(Value::Flag(true))
                     }
-                    Ok(Value::Flag(flag))
-                }
-                (0xa3, [name, index]) => {
-                    let name = name.string()?;
-                    let index = index.integer()? as usize;
-                    Ok(Value::Str(
-                        menus
+                    // Menu check state (0x18 GetCheck / 0x19 SetCheck).
+                    (0x18, [name, choice]) => {
+                        let name = name.string()?;
+                        let checked = menus
                             .get(&name)
-                            .and_then(|menu| menu.choices.get(index))
-                            .cloned()
-                            .unwrap_or_default(),
-                    ))
-                }
-                // SetProp: same semantics as the 0x12 command, reports success.
-                (0x03, [name, property, value]) => {
-                    let name = name.string()?;
-                    let property = property_index(property)?;
-                    let integer = value.integer()?;
-                    let truth = value.truth()?;
-                    let Some(object) = objects.get_mut(&name) else {
-                        return Ok(Value::Flag(false));
-                    };
-                    if object.kind == ObjectKind::Sound {
-                        match property {
-                            VOLUME => audio.set_volume(&name, volume_percent(integer)),
-                            REPEAT => audio.set_repeat(&name, truth),
-                            _ => {}
-                        }
+                            .and_then(|menu| menu_choice_index(menu, choice))
+                            .and_then(|index| menus.get(&name).map(|menu| menu.checked[index]))
+                            .unwrap_or(false);
+                        Ok(Value::Flag(checked))
                     }
-                    object.set_property(property, value.clone());
-                    Ok(Value::Flag(true))
-                }
-                // Menu check state (0x18 GetCheck / 0x19 SetCheck).
-                (0x18, [name, choice]) => {
-                    let name = name.string()?;
-                    let checked = menus
-                        .get(&name)
-                        .and_then(|menu| menu_choice_index(menu, choice))
-                        .and_then(|index| menus.get(&name).map(|menu| menu.checked[index]))
-                        .unwrap_or(false);
-                    Ok(Value::Flag(checked))
-                }
-                (0x19, [name, choice, flag]) => {
-                    let name = name.string()?;
-                    let flag = flag.truth()?;
-                    if let Some(menu) = menus.get_mut(&name) {
-                        if let Some(index) = menu_choice_index(menu, choice) {
-                            menu.checked[index] = flag;
+                    (0x19, [name, choice, flag]) => {
+                        let name = name.string()?;
+                        let flag = flag.truth()?;
+                        if let Some(menu) = menus.get_mut(&name) {
+                            if let Some(index) = menu_choice_index(menu, choice) {
+                                menu.checked[index] = flag;
+                            }
                         }
+                        Ok(Value::Flag(flag))
                     }
-                    Ok(Value::Flag(flag))
-                }
-                (0x2f, [name, choice]) => {
-                    let name = name.string()?;
-                    let index = menus
-                        .get(&name)
-                        .and_then(|menu| menu_choice_index(menu, choice));
-                    Ok(Value::Int(index.map_or(-1, |index| index as i32)))
-                }
-                // GetHistoryCount: number of message pages committed so far.
-                (0x8e, [] | [_]) => Ok(Value::Int(history_count)),
-                (0x8f, [name]) => Ok(Value::Int(
-                    history_limits.get(&name.string()?).copied().unwrap_or(0),
-                )),
-                (0x90, [name, count]) => {
-                    let count = count.integer()?.max(0);
-                    history_limits.insert(name.string()?, count);
-                    Ok(Value::Int(count))
-                }
-                // Desktop/system functions that cannot work in this runtime degrade
-                // to a warning plus a safe return value instead of killing the scene.
-                (0x89, _) => {
-                    notes.push("SaveScreen (0x89) is not supported; screenshot skipped");
-                    Ok(Value::Flag(false))
-                }
-                (0x87, _) => {
-                    notes.push("OpenUrl (0x87) is not supported; URL ignored");
-                    Ok(Value::Empty)
-                }
-                (0x7d, _) => {
-                    notes.push("SetWallPaper (0x7D) is not supported; ignored");
-                    Ok(Value::Flag(false))
-                }
-                // Original save-slot UI is unavailable; report an empty caption list.
-                (0x1b, _) => {
-                    notes.push("GetSaveCaption (0x1B) needs the original save UI; ignored");
-                    Ok(Value::Str(String::new()))
-                }
-                (0x86, _) => {
-                    notes.push("ListSaveCaption (0x86) needs the original save UI; ignored");
-                    Ok(Value::Array(Arc::new(Vec::new())))
-                }
-                (0x94..=0x96, _) => {
-                    notes.push("File dialogs (0x94-0x96) are not supported; ignored");
-                    Ok(Value::Flag(false))
-                }
-                _ => database.evaluate(opcode, args, resources)?.ok_or_else(|| {
-                    fail(format!(
-                        "unsupported expression function {opcode:#04x} with {} operands",
-                        args.len()
-                    ))
-                }),
-            },
-        );
+                    (0x2f, [name, choice]) => {
+                        let name = name.string()?;
+                        let index = menus
+                            .get(&name)
+                            .and_then(|menu| menu_choice_index(menu, choice));
+                        Ok(Value::Int(index.map_or(-1, |index| index as i32)))
+                    }
+                    // GetHistoryCount: number of message pages committed so far.
+                    (0x8e, [] | [_]) => Ok(Value::Int(history_count)),
+                    (0x8f, [name]) => Ok(Value::Int(
+                        history_limits.get(&name.string()?).copied().unwrap_or(0),
+                    )),
+                    (0x90, [name, count]) => {
+                        let count = count.integer()?.max(0);
+                        history_limits.insert(name.string()?, count);
+                        Ok(Value::Int(count))
+                    }
+                    // Desktop/system functions that cannot work in this runtime degrade
+                    // to a warning plus a safe return value instead of killing the scene.
+                    (0x89, _) => {
+                        notes.push("SaveScreen (0x89) is not supported; screenshot skipped");
+                        Ok(Value::Flag(false))
+                    }
+                    (0x87, _) => {
+                        notes.push("OpenUrl (0x87) is not supported; URL ignored");
+                        Ok(Value::Empty)
+                    }
+                    (0x7d, _) => {
+                        notes.push("SetWallPaper (0x7D) is not supported; ignored");
+                        Ok(Value::Flag(false))
+                    }
+                    // Original save-slot UI is unavailable; report an empty caption list.
+                    (0x1b, _) => {
+                        notes.push("GetSaveCaption (0x1B) needs the original save UI; ignored");
+                        Ok(Value::Str(String::new()))
+                    }
+                    (0x86, _) => {
+                        notes.push("ListSaveCaption (0x86) needs the original save UI; ignored");
+                        Ok(Value::Array(Arc::new(Vec::new())))
+                    }
+                    (0x94..=0x96, _) => {
+                        notes.push("File dialogs (0x94-0x96) are not supported; ignored");
+                        Ok(Value::Flag(false))
+                    }
+                    _ => database.evaluate(opcode, args, resources)?.ok_or_else(|| {
+                        fail(format!(
+                            "unsupported expression function {opcode:#04x} with {} operands",
+                            args.len()
+                        ))
+                    }),
+                });
         for note in notes {
             self.warn(note);
         }
@@ -1191,12 +1317,15 @@ impl Vm {
                 self.eval(source)?;
                 self.eval(stop_event)?;
                 self.eval(difference_only)?;
+                // Snapshot the rendered scene before Flip rebuilds the layers so the
+                // transition can crossfade from it.
+                self.update_background();
+                let old_background = self.scene.background.clone();
+                let old_layers = self.scene.image_layers.clone();
                 self.flip(action, delete, &targets);
-                if effect > 0 && duration_ms > 0 {
-                    // Timed frames present the new composition for the transition interval.
-                    self.record_timed_frame(duration_ms, Vec::new())?;
-                } else {
-                    self.update_background();
+                self.update_background();
+                if crossfade_requested(effect, duration_ms) {
+                    self.record_transition(&old_background, &old_layers, duration_ms)?;
                 }
             }
             Command::Calc(expression) => {
@@ -1993,6 +2122,7 @@ impl Vm {
     }
 
     fn update_background(&mut self) {
+        let image_frames = &self.image_frames;
         let mut layers: Vec<(i32, usize, Vec<ImageLayer>, bool)> = self
             .objects
             .iter()
@@ -2010,7 +2140,7 @@ impl Vm {
                         bar_layers(object, left, top, object.kind)
                     }
                     _ => object
-                        .layer_content()
+                        .layer_content(image_frames)
                         .map(|content| ImageLayer {
                             left,
                             top,
@@ -2049,7 +2179,12 @@ impl Vm {
                     && layer.top == 0
                     && layer.clip.is_none()
                 {
-                    if let LayerContent::Image { source } = &layer.content {
+                    if let LayerContent::Image {
+                        source,
+                        frames: None,
+                        ..
+                    } = &layer.content
+                    {
                         self.scene.background = Some(source.clone());
                         continue;
                     }
@@ -2094,10 +2229,8 @@ impl Vm {
                 let parent_height = parent.map_or(self.scene.canvas_height, |parent| {
                     parent.number(7, self.scene.canvas_height)
                 });
-                let width =
-                    object.number(6, parent_width.saturating_sub(object.number(4, 0)));
-                let height =
-                    object.number(7, parent_height.saturating_sub(object.number(5, 0)));
+                let width = object.number(6, parent_width.saturating_sub(object.number(4, 0)));
+                let height = object.number(7, parent_height.saturating_sub(object.number(5, 0)));
                 (width, height)
             } else {
                 let width = object
@@ -2315,6 +2448,64 @@ impl Vm {
         Ok(())
     }
 
+    /// Replace the single post-Flip static frame with a crossfade sequence.
+    /// Falls back to the previous static behavior when the timed frame budget or
+    /// the duration limit cannot accommodate the transition.
+    fn record_transition(
+        &mut self,
+        old_background: &Option<String>,
+        old_layers: &[ImageLayer],
+        duration_ms: u32,
+    ) -> Result<(), ScriptError> {
+        let count = (duration_ms / TRANSITION_FRAME_MS).clamp(2, TRANSITION_FRAME_LIMIT);
+        if duration_ms < count {
+            return self.record_timed_frame(duration_ms, Vec::new());
+        }
+        let total_ms: u64 = self
+            .scene
+            .timed_frames
+            .iter()
+            .map(|frame| u64::from(frame.duration_ms))
+            .sum();
+        let room = TIMED_FRAME_LIMIT.saturating_sub(self.scene.timed_frames.len());
+        if total_ms + u64::from(duration_ms) > TIMED_DURATION_LIMIT_MS || count as usize > room {
+            return self.record_timed_frame(duration_ms, Vec::new());
+        }
+        let frames = transition_scene_frames(
+            old_background.as_deref(),
+            old_layers,
+            &self.scene,
+            duration_ms,
+        );
+        if frames.len() > room {
+            return self.record_timed_frame(duration_ms, Vec::new());
+        }
+        self.clock_ms += u64::from(duration_ms);
+        self.variables
+            .assign("@TickCount".into(), Value::Int(self.clock_ms as i32))?;
+        let audio = self.audio.loops();
+        let audio_events = std::mem::take(&mut self.audio.events);
+        let audio_sequence = self.audio.sequence;
+        for (index, frame) in frames.into_iter().enumerate() {
+            self.scene.timed_frames.push(TimedFrame {
+                duration_ms: frame.duration_ms,
+                background: None,
+                image_layers: frame.image_layers,
+                text: self.scene.text.clone(),
+                message_layers: self.scene.message_layers.clone(),
+                audio: audio.clone(),
+                audio_events: if index == 0 {
+                    audio_events.clone()
+                } else {
+                    Vec::new()
+                },
+                audio_sequence,
+                wait_audio: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
     /// Count one message page as committed (drives GetHistoryCount).
     fn commit_history(&mut self) -> Result<(), ScriptError> {
         self.history_count = self.history_count.saturating_add(1);
@@ -2325,12 +2516,7 @@ impl Vm {
     /// PCReset (0x28) / Reset (0x29). Both jump to the target page; `full` (0x29)
     /// drops every component, variable and stack frame, while `all_clear` (either
     /// opcode) only drops the call stack and its local variable frames.
-    fn reset(
-        &mut self,
-        target: &Target,
-        all_clear: bool,
-        full: bool,
-    ) -> Result<(), ScriptError> {
+    fn reset(&mut self, target: &Target, all_clear: bool, full: bool) -> Result<(), ScriptError> {
         let (path, pc) = self.destination(target)?;
         if full {
             self.calls.clear();
@@ -2356,14 +2542,10 @@ impl Vm {
             for (name, value) in self.project_values.clone() {
                 self.variables.assign(name, value)?;
             }
-            self.variables.assign(
-                "@ScrWidth".into(),
-                Value::Int(self.scene.canvas_width),
-            )?;
-            self.variables.assign(
-                "@ScrHeight".into(),
-                Value::Int(self.scene.canvas_height),
-            )?;
+            self.variables
+                .assign("@ScrWidth".into(), Value::Int(self.scene.canvas_width))?;
+            self.variables
+                .assign("@ScrHeight".into(), Value::Int(self.scene.canvas_height))?;
             self.frame.args = Arc::new(Vec::new());
             self.frame.result.clear();
             self.set_arguments()?;
@@ -2563,6 +2745,8 @@ fn tile_layers(object: &Object, left: i32, top: i32) -> Vec<ImageLayer> {
             clip: Some([left, top, width, height]),
             content: LayerContent::Image {
                 source: source.to_owned(),
+                frame: None,
+                frames: None,
             },
         }];
     }
@@ -2585,6 +2769,8 @@ fn tile_layers(object: &Object, left: i32, top: i32) -> Vec<ImageLayer> {
                 clip: Some([x0, y0, x1 - x0, y1 - y0]),
                 content: LayerContent::Image {
                     source: source.to_owned(),
+                    frame: None,
+                    frames: None,
                 },
             });
         }
@@ -2623,6 +2809,8 @@ fn bar_layers(object: &Object, left: i32, top: i32, kind: ObjectKind) -> Vec<Ima
             clip: Some([left, top, width, height]),
             content: LayerContent::Image {
                 source: source.to_owned(),
+                frame: None,
+                frames: None,
             },
         }),
         None => layers.push(ImageLayer {
@@ -2683,6 +2871,8 @@ fn bar_layers(object: &Object, left: i32, top: i32, kind: ObjectKind) -> Vec<Ima
             clip: Some([thumb_left, thumb_top, thumb_width, thumb_height]),
             content: LayerContent::Image {
                 source: source.to_owned(),
+                frame: None,
+                frames: None,
             },
         }),
         None => {
@@ -3264,6 +3454,58 @@ mod tests {
     }
 
     #[test]
+    fn multi_frame_images_carry_frame_metadata_and_skip_background_promotion() {
+        let mut vm = Vm::new("start.lsb").unwrap();
+        vm.insert_image_frames("anim.gal", 3).unwrap();
+        let mut props = BTreeMap::new();
+        props.insert(1, string("anim"));
+        props.insert(3, string("anim.gal"));
+        props.insert(4, number(0));
+        props.insert(5, number(0));
+        props.insert(6, number(8));
+        props.insert(7, number(8));
+        props.insert(PR_INDEX, number(1));
+        vm.make_object(ObjectKind::Image, &props).unwrap();
+        vm.update_background();
+        assert_eq!(vm.scene.background, None);
+        assert_eq!(
+            serde_json::to_value(&vm.scene.image_layers).unwrap(),
+            json!([{"source": "anim.gal", "left": 0, "top": 0, "frame": 1, "frames": 3}])
+        );
+
+        let mut props = BTreeMap::new();
+        props.insert(1, string("clamped"));
+        props.insert(3, string("anim.gal"));
+        props.insert(6, number(8));
+        props.insert(7, number(8));
+        props.insert(PR_INDEX, number(9));
+        vm.make_object(ObjectKind::Image, &props).unwrap();
+        vm.update_background();
+        assert_eq!(
+            serde_json::to_value(&vm.scene.image_layers).unwrap(),
+            json!([
+                {"source": "anim.gal", "left": 0, "top": 0, "frame": 1, "frames": 3},
+                {"source": "anim.gal", "left": 0, "top": 0, "frame": 2, "frames": 3}
+            ])
+        );
+    }
+
+    #[test]
+    fn static_images_omit_frame_metadata_and_still_become_the_background() {
+        let mut vm = Vm::new("start.lsb").unwrap();
+        vm.insert_image_frames("still.gal", 1).unwrap();
+        let mut props = BTreeMap::new();
+        props.insert(1, string("still"));
+        props.insert(3, string("still.gal"));
+        props.insert(6, number(8));
+        props.insert(7, number(8));
+        vm.make_object(ObjectKind::Image, &props).unwrap();
+        vm.update_background();
+        assert_eq!(vm.scene.background.as_deref(), Some("still.gal"));
+        assert!(vm.scene.image_layers.is_empty());
+    }
+
+    #[test]
     fn timed_flip_preserves_artwork_before_it_is_removed() {
         let mut vm = Vm::new("start.lsb").unwrap();
         let mut execute = |command| {
@@ -3299,14 +3541,19 @@ mod tests {
         execute(Command::DeleteObject(string("card")));
 
         assert!(vm.scene.image_layers.is_empty());
-        let [frame] = vm.scene.timed_frames.as_slice() else {
-            panic!("expected one transition frame");
-        };
-        assert_eq!(frame.duration_ms, 700);
+        let frames = vm.scene.timed_frames.as_slice();
+        assert_eq!(frames.len(), 14);
         assert_eq!(
-            serde_json::to_value(&frame.image_layers).unwrap(),
-            json!([{"source": "card.gal", "left": 45, "top": 54}])
+            frames.iter().map(|frame| frame.duration_ms).sum::<u32>(),
+            700
         );
+        let first = serde_json::to_value(&frames[0].image_layers).unwrap();
+        assert_eq!(
+            first,
+            json!([{"source": "card.gal", "left": 45, "top": 54, "opacity": 0}])
+        );
+        let last = serde_json::to_value(&frames[13].image_layers).unwrap();
+        assert_eq!(last, json!([{"source": "card.gal", "left": 45, "top": 54}]));
     }
 
     #[test]
@@ -3608,11 +3855,7 @@ mod tests {
         assert_eq!(
             vm.eval(&function(
                 0x19,
-                vec![
-                    Value::Str("route".into()),
-                    Value::Int(1),
-                    Value::Flag(true)
-                ]
+                vec![Value::Str("route".into()), Value::Int(1), Value::Flag(true)]
             ))
             .unwrap(),
             Value::Flag(true)
@@ -3629,10 +3872,7 @@ mod tests {
             assert_eq!(
                 vm.eval(&function(
                     0x2f,
-                    vec![
-                        Value::Str("route".into()),
-                        Value::Str(choice.into())
-                    ]
+                    vec![Value::Str("route".into()), Value::Str(choice.into())]
                 ))
                 .unwrap(),
                 Value::Int(expected)
@@ -3705,7 +3945,7 @@ mod tests {
         assert_eq!((layers[1].left, layers[1].top), (45, 0));
         assert_eq!(layers[1].clip, Some([45, 0, 10, 10]));
         assert!(
-            matches!(&layers[1].content, LayerContent::Image { source } if source == "thumb.gal")
+            matches!(&layers[1].content, LayerContent::Image { source, .. } if source == "thumb.gal")
         );
 
         let gauge = object(
@@ -3845,5 +4085,76 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("SaveScreen")));
+    }
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::*;
+
+    fn layer(source: &str, opacity: u8, clip: Option<[i32; 4]>) -> ImageLayer {
+        ImageLayer {
+            left: 0,
+            top: 0,
+            opacity,
+            clip,
+            content: LayerContent::Image {
+                source: source.to_owned(),
+                frame: None,
+                frames: None,
+            },
+        }
+    }
+
+    fn opacity_of(frame: &TransitionFrame, source: &str) -> Option<u8> {
+        frame
+            .image_layers
+            .iter()
+            .find(|layer| matches!(&layer.content, LayerContent::Image { source: s, .. } if s == source))
+            .map(|layer| layer.opacity)
+    }
+
+    #[test]
+    fn crossfade_duration_frame_count_and_opacity_endpoints() {
+        let old = [layer("old-layer.gal", 200, Some([1, 2, 3, 4]))];
+        let new = [layer("new-layer.gal", 100, None)];
+        for (duration, expected_count) in [(500, 10), (100, 2), (4000, 16), (40, 2), (51, 2)] {
+            let frames =
+                transition_frames(Some("old-bg.gal"), &old, Some("new-bg.gal"), &new, duration);
+            assert_eq!(frames.len() as u32, expected_count);
+            assert_eq!(frames.iter().map(|f| f.duration_ms).sum::<u32>(), duration);
+            assert!(frames.iter().all(|frame| frame.duration_ms > 0));
+            let first = &frames[0];
+            let last = frames.last().unwrap();
+            assert_eq!(opacity_of(first, "old-bg.gal"), Some(255));
+            assert_eq!(opacity_of(first, "new-bg.gal"), Some(0));
+            assert_eq!(opacity_of(first, "old-layer.gal"), Some(200));
+            assert_eq!(opacity_of(first, "new-layer.gal"), Some(0));
+            assert_eq!(opacity_of(last, "old-bg.gal"), Some(255));
+            assert_eq!(opacity_of(last, "new-bg.gal"), Some(255));
+            assert_eq!(opacity_of(last, "old-layer.gal"), Some(0));
+            assert_eq!(opacity_of(last, "new-layer.gal"), Some(100));
+            assert_eq!(first.image_layers[2].clip, Some([1, 2, 3, 4]));
+            assert!(first.image_layers.iter().all(|layer| layer.left == 0));
+        }
+    }
+
+    #[test]
+    fn crossfade_opacity_is_monotonic() {
+        let frames = transition_frames(None, &[], Some("bg.gal"), &[], 500);
+        let opacity: Vec<u8> = frames
+            .iter()
+            .map(|frame| opacity_of(frame, "bg.gal").unwrap())
+            .collect();
+        assert!(opacity.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!((opacity[0], *opacity.last().unwrap()), (0, 255));
+    }
+
+    #[test]
+    fn wipe_zero_and_zero_duration_keep_the_instant_behavior() {
+        assert!(!crossfade_requested(0, 500));
+        assert!(!crossfade_requested(1, 0));
+        assert!(crossfade_requested(1, 500));
+        assert!(crossfade_requested(999, 500));
     }
 }

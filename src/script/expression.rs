@@ -464,11 +464,19 @@ impl Variables {
                 let character = character.string()?;
                 let count = count.integer()?.max(0) as usize;
                 let byte_len = character.len();
-                let limit = if byte_len == 0 { 0 } else { MAX_VALUE_BYTES / byte_len };
+                let limit = if byte_len == 0 {
+                    0
+                } else {
+                    MAX_VALUE_BYTES / byte_len
+                };
                 Ok(Value::Str(character.repeat(count.min(limit))))
             }
             (0x53, [source, search, rest @ ..]) if rest.len() <= 3 => {
-                let replacement = rest.first().map(Value::string).transpose()?.unwrap_or_default();
+                let replacement = rest
+                    .first()
+                    .map(Value::string)
+                    .transpose()?
+                    .unwrap_or_default();
                 let all = rest.get(1).map(Value::truth).transpose()?.unwrap_or(false);
                 let ignore_case = rest.get(2).map(Value::truth).transpose()?.unwrap_or(false);
                 Ok(Value::Str(replace_text(
@@ -502,7 +510,10 @@ impl Variables {
             (0x4c, [path]) => {
                 let path = path.string()?;
                 Ok(Value::Str(
-                    path.rsplit(['/', '\\']).next().unwrap_or_default().to_owned(),
+                    path.rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
                 ))
             }
             (0x4f, [path]) => {
@@ -1142,7 +1153,11 @@ mod tests {
             (0x2b, vec![int(1)], float(0.0)),
             (0x2e, vec![int(3), int(4)], float(5.0)),
         ] {
-            assert_eq!(call(opcode, args).unwrap(), expected, "opcode {opcode:#04x}");
+            assert_eq!(
+                call(opcode, args).unwrap(),
+                expected,
+                "opcode {opcode:#04x}"
+            );
         }
         for (opcode, args) in [
             (0x2c, vec![int(1)]),
@@ -1151,7 +1166,11 @@ mod tests {
             (0x2b, vec![float(0.5)]),
         ] {
             let value = call(opcode, args).unwrap().number().unwrap();
-            assert!((value - std::f64::consts::FRAC_PI_4).abs() < 1e-12 || opcode == 0x2a || opcode == 0x2b);
+            assert!(
+                (value - std::f64::consts::FRAC_PI_4).abs() < 1e-12
+                    || opcode == 0x2a
+                    || opcode == 0x2b
+            );
         }
     }
 
@@ -1223,7 +1242,6 @@ mod tests {
         ] {
             assert_eq!(call(0x53, args).unwrap(), text(expected));
         }
-
     }
 
     #[test]
@@ -1233,10 +1251,7 @@ mod tests {
             call(0x4b, vec![text("画像\\背景\\BG1.GAL")]).unwrap(),
             text("画像\\背景\\")
         );
-        assert_eq!(
-            call(0x4b, vec![text("BG1.GAL")]).unwrap(),
-            text("")
-        );
+        assert_eq!(call(0x4b, vec![text("BG1.GAL")]).unwrap(), text(""));
         assert_eq!(
             call(0x4c, vec![text("画像\\背景\\BG1.GAL")]).unwrap(),
             text("BG1.GAL")
@@ -1287,7 +1302,8 @@ mod tests {
     #[test]
     fn delete_and_insert_mutate_the_source_variable() {
         let mut vars = Variables::default();
-        vars.assign("s".into(), Value::Str("あいうえお".into())).unwrap();
+        vars.assign("s".into(), Value::Str("あいうえお".into()))
+            .unwrap();
         // JDelete: 1-based character positions.
         let result = call_with(
             &mut vars,
@@ -1313,10 +1329,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result, Value::Str("あいかきお".into()));
-        assert_eq!(vars.read("s").unwrap().clone(), Value::Str("あいかきお".into()));
+        assert_eq!(
+            vars.read("s").unwrap().clone(),
+            Value::Str("あいかきお".into())
+        );
 
         // Byte-oriented Delete counts CP932 bytes: two bytes = one kana.
-        vars.assign("t".into(), Value::Str("あいうえお".into())).unwrap();
+        vars.assign("t".into(), Value::Str("あいうえお".into()))
+            .unwrap();
         let result = call_with(
             &mut vars,
             0x09,
@@ -1332,11 +1352,7 @@ mod tests {
         // Arrays: Delete removes range, Insert adds at a 1-based position.
         vars.assign(
             "list".into(),
-            Value::Array(Arc::new(vec![
-                Value::Int(1),
-                Value::Int(2),
-                Value::Int(3),
-            ])),
+            Value::Array(Arc::new(vec![Value::Int(1), Value::Int(2), Value::Int(3)])),
         )
         .unwrap();
         let result = call_with(
@@ -1349,7 +1365,10 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(result, Value::Array(Arc::new(vec![Value::Int(1), Value::Int(3)])));
+        assert_eq!(
+            result,
+            Value::Array(Arc::new(vec![Value::Int(1), Value::Int(3)]))
+        );
         let result = call_with(
             &mut vars,
             0x0b,
