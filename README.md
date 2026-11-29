@@ -48,6 +48,7 @@
 ### 明确不支持
 
 - 视频/电影播放、粒子与火焰特效、Map/Wave 表面。
+- `SaveScreen` 截屏存储（因此依赖 `mem:__workscr.gal` 等内存背景的设置/回想界面会显示黑底并记录警告）。
 - 原作自带存档/读档界面与 Windows 原版存档互通；请使用模块右上角菜单的存档。
 - `CallHist` 历史回放界面与内联图片/可点击文字排版、ruby 注音。
 - LiveCinema 关键帧时间轴和复杂几何擦除（当前 `Flip` 统一使用淡入淡出）。
@@ -75,6 +76,13 @@ Android 构建读取 `ANDROID_SDK_ROOT`（也接受 `ANDROID_HOME`）和 `ANDROI
 Rust 的封包、脚本和安卓桥接代码在 [src](src)，模块描述、Android 启动入口与界面在 [android](android)。SDK、游戏制作工具和上游播放器均不包含在发布的 APK 与样例 ZIP 中。
 
 ## 验证记录
+
+### 0.7.0 桌面与 APK
+
+- 桌面：`tools/cargo-local test --locked` 共 65 项通过，`check --all-targets` 无警告。用真实封包复验《タマシイ横丁》Ver.1.02 标题与开场、《彼のおもいで》Ver.1.01 标题；设置/继续等系统菜单路径不再因 `SaveScreen` 等指令中断，而是记录警告继续。
+- APK：`LiveMakerRuntime.apk`，versionName 0.7.0 / versionCode 9，约 3.5 MiB，含 arm64-v8a 与 x86_64 库，APK Signature Scheme v2/v3 校验通过、16 KB ZIP 对齐通过。
+- Android 15（arm64 模拟器）：原创样例两个结局均走通；在选项处存档后强制停止进程，重新启动并从槽位 2 读档可恢复选项。标题淡入的录屏逐帧亮度由约 3 升到 137，确认 `Flip` 交叉淡入生效；《タマシイ横丁》标题、开场对白和《彼のおもいで》标题、设置菜单均正常显示。
+- 已知差异：设置菜单在 `SaveScreen` 被跳过后黑底（提示 `mem:__workscr.gal` 不可用），但文字与滑条图层仍可操作。
 
 0.3.0 的通关记录和 0.4.0 的音频及存档验证见 [KARE-NO-OMOIDE.md](KARE-NO-OMOIDE.md)。0.5.0 的《タマシイ横丁》路线记录见 [TAMASHII-YOKOCHOU.md](TAMASHII-YOKOCHOU.md)。0.2.0 的开场验证和 0.2.1 的地点地图验证见 [GTE-SP.md](GTE-SP.md)。以下是 0.1.0 原创短篇的历史验证结果。
 

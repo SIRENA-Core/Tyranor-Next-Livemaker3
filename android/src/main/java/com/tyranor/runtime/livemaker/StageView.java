@@ -603,6 +603,15 @@ final class StageView extends ImageView {
             for (int index = 0; index < options; index++) {
                 labels[index] = items == null ? "" : items.optString(index);
             }
+            // Choice images are hit-tested by their on-canvas rectangle. Without this
+            // the text fallback menu would be built on top of the image buttons.
+            for (Picture picture : pictures) {
+                if (picture.index < 0 || picture.index >= options) continue;
+                RectF visible = new RectF(picture.area);
+                if (!visible.intersect(0, 0, width, height)) continue;
+                if (picture.clip != null) visible.intersect(picture.clip);
+                if (!visible.isEmpty()) bounds[picture.index] = visible;
+            }
             return new Content(base, pictures, width, height, missingBackground, scene, labels, bounds);
         }
 
