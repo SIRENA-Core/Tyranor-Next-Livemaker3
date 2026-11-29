@@ -13,5 +13,6 @@ final class NativeScene {
     static native void clearSession();
     static native byte[] asset(byte[] folder, byte[] member);
     // Packed ARGB pixels after the width and height.
-    static native int[] pixels(byte[] folder, byte[] member);
+    // frame selects the display frame of a multi-frame GAL; 0 is the poster.
+    static native int[] pixels(byte[] folder, byte[] member, int frame);
 }

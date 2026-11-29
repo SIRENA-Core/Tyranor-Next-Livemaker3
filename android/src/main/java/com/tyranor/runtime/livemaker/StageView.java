@@ -9,6 +9,7 @@ import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.util.Log;
 import android.util.LruCache;
 import android.view.GestureDetector;
@@ -142,10 +143,26 @@ final class StageView extends ImageView {
         canvas.translate(originX, originY);
         canvas.scale(scale, scale);
         canvas.clipRect(0, 0, content.width, content.height);
-        if (content.bitmap != null) {
+        if (content.base != null) {
             paint.setColor(Color.WHITE);
-            canvas.drawBitmap(content.bitmap, null, content.area, paint);
+            paint.setAlpha(255);
+            canvas.drawBitmap(content.base, null, content.baseArea, paint);
         }
+        for (Picture picture : content.pictures) {
+            paint.setColor(picture.color);
+            paint.setAlpha(picture.opacity);
+            int saved = picture.clip == null ? -1 : canvas.save();
+            if (saved != -1) canvas.clipRect(picture.clip);
+            Bitmap frame = picture.frame();
+            if (frame != null) {
+                canvas.drawBitmap(frame, null, picture.area, paint);
+            } else {
+                canvas.drawRect(picture.area, paint);
+            }
+            if (saved != -1) canvas.restoreToCount(saved);
+        }
+        paint.setAlpha(255);
+        if (content.animated) postInvalidateOnAnimation();
         for (StageText message : content.messages) message.draw(canvas, paint);
         if (content.menu != null) content.menu.draw(canvas, paint, scroll);
         canvas.restoreToCount(save);
@@ -515,7 +532,13 @@ final class StageView extends ImageView {
     }
 
     static final class Content {
-        final Bitmap bitmap;
+        private static final int FRAME_LIMIT = 16;
+        private static final int FRAME_MS = 100;
+
+        final Bitmap base;
+        final RectF baseArea;
+        final List<Picture> pictures;
+        final boolean animated;
         final int width;
         final int height;
         final boolean missingBackground;
@@ -527,9 +550,15 @@ final class StageView extends ImageView {
         final RectF[] imageBounds;
         final StageText.Menu menu;
 
-        Content(Bitmap bitmap, int width, int height, boolean missingBackground, JSONObject scene,
-                String[] choices, RectF[] imageBounds) {
-            this.bitmap = bitmap;
+        Content(Artwork background, List<Picture> pictures, int width, int height,
+                boolean missingBackground, JSONObject scene, String[] choices, RectF[] imageBounds) {
+            base = background == null ? null : background.bitmap;
+            baseArea = background == null ? null
+                    : new RectF(0, 0, background.width, background.height);
+            this.pictures = pictures;
+            boolean animates = false;
+            for (Picture picture : pictures) animates |= picture.animated();
+            animated = animates;
             this.width = width;
             this.height = height;
             this.missingBackground = missingBackground;
@@ -557,53 +586,24 @@ final class StageView extends ImageView {
 
         static Content load(byte[] folder, JSONObject scene, String background, int canvasWidth,
                 int canvasHeight, int options, AssetCache cache) {
-            List<Picture> images = new ArrayList<>();
-            Artwork base = background == null ? null : loadArtwork(folder, background, cache);
-            if (base != null) images.add(Picture.image(base, 0, 0, -1, 255, null));
+            Artwork base = background == null ? null : loadArtwork(folder, background, 0, cache);
             boolean missingBackground = background != null && base == null;
-            addPictures(folder, scene.optJSONArray("image_layers"), images, cache, 0);
-            int layers = images.size();
-            addPictures(folder, options == 0 ? null : scene.optJSONArray("choice_images"), images, cache, options);
-            Picture first = layers == 0 ? null : images.get(0);
-            int width = canvasWidth > 0 ? canvasWidth : first == null ? 640 : (int) first.area.width();
-            int height = canvasHeight > 0 ? canvasHeight : first == null ? 480 : (int) first.area.height();
+            List<Picture> pictures = new ArrayList<>();
+            addPictures(folder, scene.optJSONArray("image_layers"), pictures, cache, 0);
+            int layers = pictures.size();
+            addPictures(folder, options == 0 ? null : scene.optJSONArray("choice_images"), pictures, cache, options);
+            Picture first = layers == 0 ? null : pictures.get(0);
+            int width = canvasWidth > 0 ? canvasWidth
+                    : base != null ? base.width : first == null ? 640 : (int) first.area.width();
+            int height = canvasHeight > 0 ? canvasHeight
+                    : base != null ? base.height : first == null ? 480 : (int) first.area.height();
             RectF[] bounds = new RectF[options];
             String[] labels = new String[options];
             JSONArray items = scene.optJSONArray("choices");
             for (int index = 0; index < options; index++) {
                 labels[index] = items == null ? "" : items.optString(index);
             }
-            if (images.isEmpty() || (base != null && images.size() == 1 && width == base.width && height == base.height)) {
-                return new Content(base == null ? null : base.bitmap, width, height, missingBackground,
-                        scene, labels, bounds);
-            }
-            float scale = Math.min(1f, (float) ART_MAX_EDGE / Math.max(width, height));
-            Bitmap bitmap = Bitmap.createBitmap(Math.max(1, Math.round(width * scale)),
-                    Math.max(1, Math.round(height * scale)), Bitmap.Config.ARGB_8888);
-            Canvas canvas = new Canvas(bitmap);
-            canvas.drawColor(Color.BLACK);
-            canvas.scale((float) bitmap.getWidth() / width, (float) bitmap.getHeight() / height);
-            Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
-            for (Picture picture : images) {
-                paint.setColor(picture.color);
-                paint.setAlpha(picture.opacity);
-                int saved = picture.clip == null ? -1 : canvas.save();
-                if (saved != -1) canvas.clipRect(picture.clip);
-                if (picture.bitmap != null) {
-                    canvas.drawBitmap(picture.bitmap, null, picture.area, paint);
-                } else {
-                    canvas.drawRect(picture.area, paint);
-                }
-                if (picture.index >= 0) {
-                    RectF visible = new RectF(picture.area);
-                    if (visible.intersect(0, 0, width, height)) {
-                        if (picture.clip != null) visible.intersect(picture.clip);
-                        if (!visible.isEmpty()) bounds[picture.index] = visible;
-                    }
-                }
-                if (saved != -1) canvas.restoreToCount(saved);
-            }
-            return new Content(bitmap, width, height, missingBackground, scene, labels, bounds);
+            return new Content(base, pictures, width, height, missingBackground, scene, labels, bounds);
         }
 
         private static RectF clipRect(JSONObject item) {
@@ -631,41 +631,73 @@ final class StageView extends ImageView {
                     int width = item.optInt("width"), height = item.optInt("height");
                     if (width > 0 && height > 0 && opacity > 0) {
                         int color = Color.BLACK | (item.optInt("fill_rgb") & 0x00ffffff);
-                        images.add(new Picture(null, left, top, width, height, -1, color, opacity, clip));
+                        images.add(Picture.fill(left, top, width, height, color, opacity, clip));
                     }
                 } else if (!item.isNull("source")) {
-                    Artwork art = loadArtwork(folder, item.optString("source"), cache);
-                    if (art != null && opacity > 0) {
-                        int index = item.optInt("index", -1);
-                        images.add(Picture.image(art, left, top,
-                                index >= 0 && index < options ? index : -1, opacity, clip));
+                    String member = item.optString("source");
+                    int frames = Math.max(1, Math.min(FRAME_LIMIT, item.optInt("frames", 1)));
+                    int selected = Math.max(0, item.optInt("frame", 0));
+                    Artwork first = loadArtwork(folder, member, 0, cache);
+                    if (first == null || opacity <= 0) continue;
+                    Bitmap[] bitmaps = new Bitmap[frames];
+                    bitmaps[0] = first.bitmap;
+                    boolean complete = true;
+                    for (int frame = 1; frame < frames; frame++) {
+                        Artwork next = loadArtwork(folder, member, frame, cache);
+                        if (next == null) {
+                            complete = false;
+                            break;
+                        }
+                        bitmaps[frame] = next.bitmap;
                     }
+                    if (!complete) {
+                        // A missing animation frame falls back to frame 0 (static).
+                        bitmaps = new Bitmap[] {bitmaps[0]};
+                        frames = 1;
+                    }
+                    int index = item.optInt("index", -1);
+                    images.add(new Picture(bitmaps, left, top, first.width, first.height,
+                            index >= 0 && index < options ? index : -1, Color.WHITE, opacity, clip,
+                            Math.min(selected, frames - 1)));
                 }
             }
         }
     }
 
     private static final class Picture {
-        final Bitmap bitmap;
+        final Bitmap[] frames;
         final RectF area;
         final int index;
         final int color;
         final int opacity;
         final RectF clip;
+        final int selected;
 
-        Picture(Bitmap bitmap, int left, int top, int width, int height, int index, int color,
-                int opacity, RectF clip) {
-            this.bitmap = bitmap;
+        Picture(Bitmap[] frames, int left, int top, int width, int height, int index, int color,
+                int opacity, RectF clip, int selected) {
+            this.frames = frames;
             this.area = new RectF(left, top, (float) left + width, (float) top + height);
             this.index = index;
             this.color = color;
             this.opacity = opacity;
             this.clip = clip;
+            this.selected = selected;
         }
 
-        static Picture image(Artwork art, int left, int top, int index, int opacity, RectF clip) {
-            return new Picture(art.bitmap, left, top, art.width, art.height, index, Color.WHITE,
-                    opacity, clip);
+        static Picture fill(int left, int top, int width, int height, int color, int opacity,
+                RectF clip) {
+            return new Picture(new Bitmap[] {null}, left, top, width, height, -1, color, opacity,
+                    clip, 0);
+        }
+
+        boolean animated() {
+            return frames.length > 1;
+        }
+
+        Bitmap frame() {
+            if (frames.length == 1) return frames[0];
+            long tick = SystemClock.uptimeMillis() / Content.FRAME_MS;
+            return frames[(int) (tick % frames.length)];
         }
     }
 
@@ -691,20 +723,21 @@ final class StageView extends ImageView {
         }
     }
 
-    private static Artwork loadArtwork(byte[] folder, String member, AssetCache cache) {
-        Artwork cached = cache.get(member);
+    private static Artwork loadArtwork(byte[] folder, String member, int frame, AssetCache cache) {
+        String cacheKey = (member + "#" + frame).toLowerCase(Locale.ROOT);
+        Artwork cached = cache.get(cacheKey);
         if (cached != null) return cached;
         byte[] path = member.getBytes(StandardCharsets.UTF_8);
         String key = member.toLowerCase(Locale.ROOT);
         Artwork artwork = null;
         try {
             artwork = key.endsWith(".gal") || key.endsWith(".lcm")
-                    ? decodePixels(NativeScene.pixels(folder, path))
+                    ? decodePixels(NativeScene.pixels(folder, path, frame))
                     : decodeImage(NativeScene.asset(folder, path));
         } catch (IllegalArgumentException error) {
             Log.w(TAG, "Unable to decode artwork " + member, error);
         }
-        if (artwork != null) cache.put(member, artwork);
+        if (artwork != null) cache.put(cacheKey, artwork);
         return artwork;
     }
 
