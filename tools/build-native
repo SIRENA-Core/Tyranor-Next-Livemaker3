@@ -1,16 +1,80 @@
 #!/usr/bin/env bash
+# Build liblivemaker_android.so for the ABIs packaged into the module APK.
+#
+# Environment:
+#   ANDROID_NDK_HOME / ANDROID_NDK_ROOT  explicit NDK to use
+#   ANDROID_SDK_ROOT / ANDROID_HOME      SDK to search when no NDK is set
+#   LIVEMAKER_NDK_VERSION                select $SDK/ndk/<version> (default: newest)
+#   LIVEMAKER_MIN_API                    linker API level (default: 26)
 set -euo pipefail
 cd "$(dirname "$0")/.."
-: "${ANDROID_NDK_HOME:?Provide the path to a Linux x86-64 Android NDK}"
-ccdir="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-for pair in "aarch64-linux-android arm64-v8a" "x86_64-linux-android x86_64"; do
-    read -r target abi <<< "$pair"
-    cargo_var="${target^^}"
-    cargo_var="${cargo_var//-/_}"
-    env "CARGO_TARGET_${cargo_var}_LINKER=$ccdir/${target}26-clang" \
+
+fail() {
+    printf 'build-native: %s\n' "$1" >&2
+    exit 1
+}
+
+# The NDK prebuilt directory is named after the host, not the CPU: Apple
+# Silicon still uses darwin-x86_64 (the binaries are universal), so probe the
+# known tags instead of guessing from uname -m.
+case "$(uname -s)" in
+    Darwin) host_tags="darwin-x86_64 darwin-arm64" ;;
+    Linux) host_tags="linux-x86_64 linux-arm64" ;;
+    *) fail "Unsupported host OS: $(uname -s)" ;;
+esac
+
+ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
+if [ -z "$ndk" ]; then
+    sdk=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}
+    [ -n "$sdk" ] || fail 'Set ANDROID_NDK_HOME (or ANDROID_SDK_ROOT) to an installed Android NDK/SDK.'
+    if [ -n "${LIVEMAKER_NDK_VERSION:-}" ]; then
+        ndk="$sdk/ndk/${LIVEMAKER_NDK_VERSION}"
+    else
+        version=
+        if [ -d "$sdk/ndk" ]; then
+            version=$(ls -1 "$sdk/ndk" 2>/dev/null |
+                sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -n 1)
+        fi
+        if [ -n "$version" ] && [ -d "$sdk/ndk/$version" ]; then
+            ndk="$sdk/ndk/$version"
+        elif [ -d "$sdk/ndk-bundle" ]; then
+            ndk="$sdk/ndk-bundle"
+        else
+            fail "No NDK found under $sdk/ndk (set ANDROID_NDK_HOME or LIVEMAKER_NDK_VERSION)."
+        fi
+    fi
+fi
+[ -d "$ndk" ] || fail "Android NDK directory not found: $ndk"
+
+ndk_bin=
+for tag in $host_tags; do
+    candidate="$ndk/toolchains/llvm/prebuilt/$tag/bin"
+    if [ -x "$candidate/clang" ]; then
+        ndk_bin="$candidate"
+        break
+    fi
+done
+[ -n "$ndk_bin" ] || fail "No LLVM toolchain in $ndk (tried: $host_tags)."
+
+api=${LIVEMAKER_MIN_API:-26}
+
+build_abi() {
+    target=$1
+    abi=$2
+    linker="$ndk_bin/${target}${api}-clang"
+    [ -x "$linker" ] || fail "NDK linker not found: $linker"
+    # Bash 3.2 (macOS) has no ${var^^}, so uppercase the Cargo variable name.
+    cargo_var=$(printf '%s' "$target" | tr '[:lower:]-' '[:upper:]_')
+    target_dir=${CARGO_TARGET_DIR:-build/target}
+    env "CARGO_TARGET_${cargo_var}_LINKER=$linker" \
         "CARGO_TARGET_${cargo_var}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384" \
         tools/cargo-local build --locked --release --lib --target "$target"
     mkdir -p "build/jniLibs/$abi"
-    "$ccdir/llvm-strip" --strip-unneeded -o "build/jniLibs/$abi/liblivemaker_android.so" \
-        "${CARGO_TARGET_DIR:-build/target}/$target/release/liblivemaker_android.so"
-done
+    "$ndk_bin/llvm-strip" --strip-unneeded \
+        -o "build/jniLibs/$abi/liblivemaker_android.so" \
+        "$target_dir/$target/release/liblivemaker_android.so"
+    printf 'Built build/jniLibs/%s/liblivemaker_android.so\n' "$abi"
+}
+
+build_abi aarch64-linux-android arm64-v8a
+build_abi x86_64-linux-android x86_64
