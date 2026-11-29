@@ -14,7 +14,27 @@ struct ImageTrack {
     name: String,
 }
 
+/// Priority of an image track. Offset 8 holds the editor's draw priority
+/// (observed 1..=4 in real files); older/scene tracks use offset 20.
+fn image_priority(props: &[u8]) -> i32 {
+    let direct = word(props, 8);
+    if (1..=4).contains(&direct) {
+        direct
+    } else {
+        word(props, 20)
+    }
+}
+
 pub fn poster(archive: &mut Archive, path: &str, bytes: &[u8]) -> Result<GalImage> {
+    poster_with(path, bytes, |name| archive.read(name))
+}
+
+/// Build the poster frame using `read` to resolve the named image members.
+pub fn poster_with(
+    path: &str,
+    bytes: &[u8],
+    mut read: impl FnMut(&str) -> Result<Vec<u8>>,
+) -> Result<GalImage> {
     let mut r = Reader(bytes);
     if !matches!(r.take(13)?, b"LiveCinema106" | b"LiveCinema108") {
         return Err("Unsupported LiveCinema format".into());
@@ -39,7 +59,7 @@ pub fn poster(archive: &mut Archive, path: &str, bytes: &[u8]) -> Result<GalImag
                 // Read the image at the beginning of its translation track.
                 if word(props, 12) == 0 && !name.is_empty() {
                     images.push(ImageTrack {
-                        priority: word(props, 20),
+                        priority: image_priority(props),
                         x: word(props, 35),
                         y: word(props, 39),
                         name: relative_member(path, &name)?,
@@ -51,7 +71,11 @@ pub fn poster(archive: &mut Archive, path: &str, bytes: &[u8]) -> Result<GalImag
                 r.string()?;
                 r.take(18)?;
             }
-            kind => return Err(format!("Unsupported LiveCinema track {kind}")),
+            // Kind 2 (and any unknown kind) is a non-image track whose layout is
+            // not understood. Its size cannot be derived safely, so the tracks
+            // after it are ignored rather than guessed; image tracks already
+            // collected are still composited.
+            _ => break,
         }
     }
     if images.is_empty() {
@@ -64,8 +88,7 @@ pub fn poster(archive: &mut Archive, path: &str, bytes: &[u8]) -> Result<GalImag
         rgba: vec![0; pixels as usize * 4],
     };
     for track in images {
-        let image =
-            decode(&archive.read(&track.name)?).map_err(|e| format!("{}: {e}", track.name))?;
+        let image = decode(&read(&track.name)?).map_err(|e| format!("{}: {e}", track.name))?;
         composite(&mut canvas, &image, track.x, track.y);
     }
     Ok(canvas)

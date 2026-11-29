@@ -6,6 +6,12 @@ mod x200;
 
 const MAX_PIXELS: usize = 16 * 1024 * 1024;
 const MAX_PLANE_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on the number of display frames kept from a GAL frame table.
+const MAX_FRAMES: u32 = 256;
+/// Upper bound on each count word of a per-frame table block.
+const MAX_FRAME_BLOCK_ENTRIES: u32 = 4096;
+/// Upper bound on decoded rasters retained for cross-frame tile references.
+const MAX_REFERENCE_CACHE: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct GalImage {
@@ -38,6 +44,51 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Decoded rasters of one layer, retained as tile sources for later frames.
+struct CachedLayer {
+    pixels: Vec<u8>,
+    alpha: Option<Vec<u8>>,
+}
+
+impl CachedLayer {
+    fn len(&self) -> usize {
+        self.pixels.len() + self.alpha.as_ref().map_or(0, Vec::len)
+    }
+}
+
+struct CachedFrame {
+    layers: Vec<CachedLayer>,
+}
+
+impl CachedFrame {
+    fn len(&self) -> usize {
+        self.layers.iter().map(CachedLayer::len).sum()
+    }
+}
+
+fn cached_layer<'a>(
+    cache: &'a [CachedFrame],
+    frame: usize,
+    layer: usize,
+    alpha: bool,
+) -> Result<&'a [u8], String> {
+    let frame = cache
+        .get(frame)
+        .ok_or("GAL tile references a frame that is not available")?;
+    let layer = frame
+        .layers
+        .get(layer)
+        .ok_or("GAL tile references a missing layer")?;
+    if alpha {
+        layer
+            .alpha
+            .as_deref()
+            .ok_or_else(|| "GAL tile references a missing alpha plane".into())
+    } else {
+        Ok(&layer.pixels)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Plane {
     width: usize,
@@ -59,12 +110,17 @@ impl Plane {
         }
     }
 
-    fn unpack<'a>(
+    /// Unpack one color or alpha plane. Tile entries with a non-negative kind
+    /// reference the same tile position of an earlier frame (`kind` is the
+    /// frame index and the second word is the source layer index).
+    fn unpack(
         self,
-        stored: &'a [u8],
+        stored: &[u8],
         compressed: bool,
         tile: Option<(usize, usize)>,
-    ) -> Result<Cow<'a, [u8]>, String> {
+        cache: &[CachedFrame],
+        alpha: bool,
+    ) -> Result<Vec<u8>, String> {
         let stride = self.stride();
         let plane_bytes = stride * self.height;
         let Some((tile_width, tile_height)) = tile else {
@@ -72,7 +128,7 @@ impl Plane {
             if data.len() != plane_bytes {
                 return Err("Incorrect GAL scanline data length".into());
             }
-            return Ok(data);
+            return Ok(data.into_owned());
         };
         let columns = self.width.div_ceil(tile_width);
         let rows = self.height.div_ceil(tile_height);
@@ -86,7 +142,7 @@ impl Plane {
         let mut raster = vec![0; plane_bytes];
         for index in 0..columns * rows {
             // Each entry describes either literal rows, an earlier tile on this
-            // plane, or a tile from a different layer/frame.
+            // plane, or the same tile of an earlier frame.
             let kind = table.word()? as i32;
             let reference = table.word()? as usize;
             let x = (index % columns) * tile_width;
@@ -117,13 +173,25 @@ impl Plane {
                         raster.copy_within(start..start + run_bytes, dest + row * stride);
                     }
                 }
-                _ => return Err("Unsupported GAL tile reference to another layer or frame".into()),
+                kind if kind >= 0 => {
+                    let source = cached_layer(cache, kind as usize, reference, alpha)?;
+                    if source.len() < plane_bytes {
+                        return Err("GAL cross-frame tile source is too small".into());
+                    }
+                    let start = y * stride + self.row_bytes(x);
+                    for row in 0..run_height {
+                        let src = start + row * stride;
+                        let dst = dest + row * stride;
+                        raster[dst..dst + run_bytes].copy_from_slice(&source[src..src + run_bytes]);
+                    }
+                }
+                _ => return Err("Unsupported GAL tile reference".into()),
             }
         }
         if !payload.0.is_empty() {
             return Err("Unexpected bytes after GAL tiles".into());
         }
-        Ok(Cow::Owned(raster))
+        Ok(raster)
     }
 }
 
@@ -205,13 +273,6 @@ fn overlap(length: usize, offset: i32) -> Option<(usize, usize, usize)> {
     })
 }
 
-struct Frame<'a> {
-    plane: Plane,
-    palette: &'a [u8],
-    tile: Option<(usize, usize)>,
-    compression: Compression,
-}
-
 #[derive(Clone, Copy)]
 enum Compression {
     Raw,
@@ -243,90 +304,70 @@ fn jpeg_colors(data: &[u8], plane: Plane) -> Result<Vec<u8>, String> {
     Ok(colors)
 }
 
-impl Frame<'_> {
-    fn paint(&self, layer: Layer<'_>, rgba: &mut [u8], single: bool) -> Result<(), String> {
-        let Plane {
-            width,
-            height,
-            bits,
-        } = self.plane;
-        let Some((src_x, dst_x, columns)) = overlap(width, layer.left) else {
-            return Ok(());
-        };
-        let Some((src_y, dst_y, rows)) = overlap(height, layer.top) else {
-            return Ok(());
-        };
-        let (colors, stride) = match self.compression {
-            Compression::Jpeg => (
-                Cow::Owned(jpeg_colors(layer.pixels, self.plane)?),
-                width * 3,
-            ),
-            Compression::Raw | Compression::Zlib => (
-                self.plane.unpack(
-                    layer.pixels,
-                    matches!(self.compression, Compression::Zlib),
-                    self.tile,
-                )?,
-                self.plane.stride(),
-            ),
-        };
-        let alpha_plane = Plane {
-            bits: 8,
-            ..self.plane
-        };
-        let alpha_stride = alpha_plane.stride();
-        let alpha = if layer.alpha.is_empty() {
-            None
-        } else {
-            Some(alpha_plane.unpack(
-                layer.alpha,
-                !matches!(self.compression, Compression::Raw),
-                self.tile,
-            )?)
-        };
-        for row in 0..rows {
-            let color_row = &colors[(src_y + row) * stride..][..stride];
-            let alpha_row = alpha
-                .as_ref()
-                .map(|plane| &plane[(src_y + row) * alpha_stride..]);
-            let start = ((dst_y + row) * width + dst_x) * 4;
-            let dest = &mut rgba[start..start + columns * 4];
-            for (column, dst) in
-                (src_x..src_x + columns).zip(dest.as_chunks_mut::<4>().0.iter_mut())
-            {
-                let bgr = match bits {
-                    24 => &color_row[column * 3..][..3],
-                    8 => &self.palette[usize::from(color_row[column]) * 4..][..3],
-                    4 => {
-                        let pair = color_row[column / 2];
-                        let index = if column % 2 == 0 {
-                            pair >> 4
-                        } else {
-                            pair & 15
-                        };
-                        &self.palette[usize::from(index) * 4..][..3]
-                    }
-                    _ => unreachable!(),
-                };
-                let [b, g, r] = if matches!(self.compression, Compression::Jpeg) {
-                    [bgr[2], bgr[1], bgr[0]]
-                } else {
-                    bgr.try_into().unwrap()
-                };
-                let coverage = alpha_row.map_or_else(
-                    || u8::from(layer.key != u32::from_le_bytes([b, g, r, 0])) * 255,
-                    |row| row[column],
-                );
-                let opacity = (u16::from(coverage) * u16::from(layer.opacity) + 127) / 255;
-                let pixel = [r, g, b, opacity as u8];
-                if single {
-                    dst.copy_from_slice(&pixel);
-                } else {
-                    over(dst, pixel);
+fn paint_layer(
+    plane: Plane,
+    compression: Compression,
+    palette: &[u8],
+    layer: &Layer<'_>,
+    colors: &[u8],
+    alpha: Option<&[u8]>,
+    rgba: &mut [u8],
+    single: bool,
+) {
+    let Plane {
+        width,
+        height,
+        bits,
+    } = plane;
+    let Some((src_x, dst_x, columns)) = overlap(width, layer.left) else {
+        return;
+    };
+    let Some((src_y, dst_y, rows)) = overlap(height, layer.top) else {
+        return;
+    };
+    let stride = if matches!(compression, Compression::Jpeg) {
+        width * 3
+    } else {
+        plane.stride()
+    };
+    let alpha_stride = Plane { bits: 8, ..plane }.stride();
+    for row in 0..rows {
+        let color_row = &colors[(src_y + row) * stride..][..stride];
+        let alpha_row = alpha.map(|plane| &plane[(src_y + row) * alpha_stride..]);
+        let start = ((dst_y + row) * width + dst_x) * 4;
+        let dest = &mut rgba[start..start + columns * 4];
+        for (column, dst) in (src_x..src_x + columns).zip(dest.as_chunks_mut::<4>().0.iter_mut()) {
+            let bgr = match bits {
+                24 => &color_row[column * 3..][..3],
+                8 => &palette[usize::from(color_row[column]) * 4..][..3],
+                4 => {
+                    let pair = color_row[column / 2];
+                    let index = if column % 2 == 0 {
+                        pair >> 4
+                    } else {
+                        pair & 15
+                    };
+                    &palette[usize::from(index) * 4..][..3]
                 }
+                _ => return,
+            };
+            let [b, g, r] = if matches!(compression, Compression::Jpeg) {
+                [bgr[2], bgr[1], bgr[0]]
+            } else {
+                bgr.try_into().unwrap()
+            };
+            let coverage = alpha_row.map_or_else(
+                || u8::from(layer.key != u32::from_le_bytes([b, g, r, 0])) * 255,
+                |row| row[column],
+            );
+            let opacity = (u16::from(coverage) * u16::from(layer.opacity) + 127) / 255;
+            let pixel = [r, g, b, opacity as u8];
+            if single {
+                dst.copy_from_slice(&pixel);
+            } else {
+                over(dst, pixel);
             }
         }
-        Ok(())
     }
 }
 
@@ -364,11 +405,66 @@ fn read_binary_signature(input: &mut Reader<'_>) -> Result<(), String> {
     }
 }
 
-/// Decode the first display frame of a GAL image.
-pub fn decode(bytes: &[u8]) -> Result<GalImage, String> {
-    if let Some(data) = bytes.strip_prefix(b"GaleX200") {
-        return x200::decode(Reader(data));
+struct FrameSpec<'a> {
+    palette: &'a [u8],
+    layers: Vec<Layer<'a>>,
+}
+
+/// A validated frame table shared by the Gale105/106 decode entry points.
+struct Table<'a> {
+    plane: Plane,
+    tile: Option<(usize, usize)>,
+    compression: Compression,
+    frames: Vec<FrameSpec<'a>>,
+}
+
+impl Table<'_> {
+    fn layer_color(&self, layer: &Layer<'_>, cache: &[CachedFrame]) -> Result<Vec<u8>, String> {
+        match self.compression {
+            Compression::Jpeg => jpeg_colors(layer.pixels, self.plane),
+            Compression::Raw => self
+                .plane
+                .unpack(layer.pixels, false, self.tile, cache, false),
+            Compression::Zlib => self
+                .plane
+                .unpack(layer.pixels, true, self.tile, cache, false),
+        }
     }
+
+    fn layer_alpha(
+        &self,
+        layer: &Layer<'_>,
+        cache: &[CachedFrame],
+    ) -> Result<Option<Vec<u8>>, String> {
+        if layer.alpha.is_empty() {
+            return Ok(None);
+        }
+        let plane = Plane {
+            bits: 8,
+            ..self.plane
+        };
+        let compressed = !matches!(self.compression, Compression::Raw);
+        Ok(Some(plane.unpack(
+            layer.alpha,
+            compressed,
+            self.tile,
+            cache,
+            true,
+        )?))
+    }
+}
+
+/// Walk the whole Gale105/106 frame table, validating every frame record.
+///
+/// A multi-frame file stores an unknown per-frame block after each frame's
+/// layers. It starts with two little-endian counts, followed by
+/// `count0 + count1` opaque 16-byte entries; only the length is needed to reach
+/// the next frame, so the entries are skipped. The inferred block-length rule
+/// was checked against every multi-frame GAL in the reference game data (all
+/// frames parse to an exact end of file). Single-frame files are read exactly
+/// like before and do not need the block, which keeps `decode` byte-compatible
+/// with older fixtures.
+fn parse_binary_table(bytes: &[u8]) -> Result<Table<'_>, String> {
     let mut input = Reader(bytes);
     read_binary_signature(&mut input)?;
     let mut header = Reader(input.field()?);
@@ -397,45 +493,137 @@ pub fn decode(bytes: &[u8]) -> Result<GalImage, String> {
     if !matches!(bits, 4 | 8 | 24) {
         return Err(format!("Unsupported GAL pixel depth {bits}"));
     }
-    let pixels = pixel_count(width, height)?;
+    pixel_count(width, height)?;
     if frames == 0 {
         return Err("GAL contains no frames".into());
     }
-
-    input.field()?; // Frame name
-    input.read(13)?; // Frame metadata
-    let layers = input.word()?;
-    if layers == 0 || layers > 64 {
-        return Err("Invalid or oversized GAL layer count".into());
+    if frames > MAX_FRAMES {
+        return Err("Too many GAL frames".into());
     }
-    if (input.word()?, input.word()?, input.word()? as usize) != (width, height, bits) {
-        return Err("GAL frame dimensions or pixel depth differ from the canvas".into());
+    let mut table_frames = Vec::with_capacity(frames as usize);
+    for _ in 0..frames {
+        input.field()?; // Frame name
+        input.read(13)?; // Frame metadata
+        let layer_count = input.word()?;
+        if layer_count == 0 || layer_count > 64 {
+            return Err("Invalid or oversized GAL layer count".into());
+        }
+        if (input.word()?, input.word()?, input.word()? as usize) != (width, height, bits) {
+            return Err("GAL frame dimensions or pixel depth differ from the canvas".into());
+        }
+        let palette = if bits <= 8 {
+            input.read(4 << bits)?
+        } else {
+            &[]
+        };
+        let mut layers = Vec::with_capacity(layer_count as usize);
+        for _ in 0..layer_count {
+            layers.push(Layer::read(&mut input)?);
+        }
+        if frames > 1 {
+            let block = input.read(8)?;
+            let first = u32::from_le_bytes(block[..4].try_into().unwrap());
+            let second = u32::from_le_bytes(block[4..].try_into().unwrap());
+            if first > MAX_FRAME_BLOCK_ENTRIES || second > MAX_FRAME_BLOCK_ENTRIES {
+                return Err("Oversized GAL frame table block".into());
+            }
+            let entries = (first as usize + second as usize) * 16;
+            input.read(entries)?;
+        }
+        table_frames.push(FrameSpec { palette, layers });
     }
-    let palette = if bits <= 8 {
-        input.read(4 << bits)?
-    } else {
-        &[]
-    };
-    let frame = Frame {
+    if frames > 1 && !input.0.is_empty() {
+        return Err("Unexpected bytes after the GAL frame table".into());
+    }
+    Ok(Table {
         plane: Plane {
             width: width as usize,
             height: height as usize,
             bits,
         },
-        palette,
         tile,
         compression,
-    };
-    let mut rgba = vec![0; pixels * 4];
-    for _ in 0..layers {
-        let layer = Layer::read(&mut input)?;
-        if layer.visible {
-            frame.paint(layer, &mut rgba, layers == 1)?;
-        }
-    }
-    Ok(GalImage {
-        width,
-        height,
-        rgba,
+        frames: table_frames,
     })
+}
+
+fn decode_table_frame(table: &Table<'_>, index: usize) -> Result<GalImage, String> {
+    let pixels = table.plane.width * table.plane.height;
+    let mut cache: Vec<CachedFrame> = Vec::with_capacity(index);
+    let mut cached_bytes = 0;
+    for frame_index in 0..=index {
+        let spec = &table.frames[frame_index];
+        let target = frame_index == index;
+        let mut layers = Vec::with_capacity(spec.layers.len());
+        for layer in &spec.layers {
+            if target && !layer.visible {
+                layers.push(CachedLayer {
+                    pixels: Vec::new(),
+                    alpha: None,
+                });
+                continue;
+            }
+            let colors = table.layer_color(layer, &cache)?;
+            let alpha = table.layer_alpha(layer, &cache)?;
+            layers.push(CachedLayer {
+                pixels: colors,
+                alpha,
+            });
+        }
+        if target {
+            let mut rgba = vec![0; pixels * 4];
+            let single = spec.layers.len() == 1;
+            for (layer, cached) in spec.layers.iter().zip(layers.iter()) {
+                if layer.visible {
+                    paint_layer(
+                        table.plane,
+                        table.compression,
+                        spec.palette,
+                        layer,
+                        &cached.pixels,
+                        cached.alpha.as_deref(),
+                        &mut rgba,
+                        single,
+                    );
+                }
+            }
+            return Ok(GalImage {
+                width: table.plane.width as u32,
+                height: table.plane.height as u32,
+                rgba,
+            });
+        }
+        let frame = CachedFrame { layers };
+        cached_bytes += frame.len();
+        if cached_bytes > MAX_REFERENCE_CACHE {
+            return Err("GAL cross-frame tile cache exceeds the size limit".into());
+        }
+        cache.push(frame);
+    }
+    Err("GAL frame table is empty".into())
+}
+
+/// Number of display frames stored in a GAL image.
+pub fn frame_count(bytes: &[u8]) -> Result<u32, String> {
+    if let Some(data) = bytes.strip_prefix(b"GaleX200") {
+        return x200::frame_count(Reader(data));
+    }
+    Ok(parse_binary_table(bytes)?.frames.len() as u32)
+}
+
+/// Decode one display frame of a GAL image. Frame 0 is the poster frame.
+pub fn decode_frame(bytes: &[u8], index: u32) -> Result<GalImage, String> {
+    if let Some(data) = bytes.strip_prefix(b"GaleX200") {
+        return x200::decode_frame(Reader(data), index);
+    }
+    let table = parse_binary_table(bytes)?;
+    if index as usize >= table.frames.len() {
+        return Err(format!("GAL frame {index} is out of range"));
+    }
+    decode_table_frame(&table, index as usize)
+}
+
+/// Decode the first display frame of a GAL image.
+pub fn decode(bytes: &[u8]) -> Result<GalImage, String> {
+    decode_frame(bytes, 0)
 }

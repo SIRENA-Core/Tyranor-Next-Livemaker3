@@ -1,4 +1,4 @@
-use livemaker_android::gal::{decode, dimensions, GalImage};
+use livemaker_android::gal::{decode, decode_frame, dimensions, frame_count, GalImage};
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
 fn words(out: &mut Vec<u8>, values: &[u32]) {
@@ -36,6 +36,38 @@ impl<'a> Layer<'a> {
     }
 }
 
+fn header(
+    width: u32,
+    height: u32,
+    bits: u32,
+    tile: (u32, u32),
+    compressed: bool,
+    frames: u32,
+) -> Vec<u8> {
+    let mut header = Vec::new();
+    words(&mut header, &[0, width, height, bits, frames]);
+    header.extend_from_slice(&[0, 0, u8::from(!compressed), 0]);
+    words(&mut header, &[0, tile.0, tile.1]);
+    header
+}
+
+fn push_layers(data: &mut Vec<u8>, compressed: bool, layers: &[Layer<'_>]) {
+    for layer in layers {
+        words(data, &[layer.left as u32, 0]);
+        data.push(u8::from(layer.visible));
+        words(data, &[layer.key, layer.opacity]);
+        data.push(u8::from(layer.alpha_enabled));
+        field(data, b"Layer");
+        for plane in [layer.pixels, layer.alpha] {
+            if compressed && !plane.is_empty() {
+                field(data, &compress_to_vec_zlib(plane, 3));
+            } else {
+                field(data, plane);
+            }
+        }
+    }
+}
+
 fn fixture(
     size: (u32, u32),
     bits: u32,
@@ -45,33 +77,49 @@ fn fixture(
     layers: &[Layer<'_>],
 ) -> Vec<u8> {
     let (width, height) = size;
-    let mut header = Vec::new();
-    words(&mut header, &[0, width, height, bits, 1]);
-    header.extend_from_slice(&[0, 0, u8::from(!compressed), 0]);
-    words(&mut header, &[0, tile.0, tile.1]);
     let mut data = if compressed {
         b"Gale106".to_vec()
     } else {
         b"Gale105".to_vec()
     };
-    field(&mut data, &header);
+    field(&mut data, &header(width, height, bits, tile, compressed, 1));
     field(&mut data, b"Frame");
     data.extend_from_slice(&[0; 13]);
     words(&mut data, &[layers.len() as u32, width, height, bits]);
     data.extend_from_slice(palette);
-    for layer in layers {
-        words(&mut data, &[layer.left as u32, 0]);
-        data.push(u8::from(layer.visible));
-        words(&mut data, &[layer.key, layer.opacity]);
-        data.push(u8::from(layer.alpha_enabled));
-        field(&mut data, b"Layer");
-        for plane in [layer.pixels, layer.alpha] {
-            if compressed && !plane.is_empty() {
-                field(&mut data, &compress_to_vec_zlib(plane, 3));
-            } else {
-                field(&mut data, plane);
-            }
-        }
+    push_layers(&mut data, compressed, layers);
+    data
+}
+
+/// Build a multi-frame Gale105/106 image. Each frame carries the inferred
+/// per-frame block `(first, second)` followed by `first + second` opaque
+/// 16-byte entries.
+fn multi_fixture(
+    size: (u32, u32),
+    bits: u32,
+    tile: (u32, u32),
+    compressed: bool,
+    palette: &[u8],
+    frames: &[(&str, &[Layer<'_>], (u32, u32))],
+) -> Vec<u8> {
+    let (width, height) = size;
+    let mut data = if compressed {
+        b"Gale106".to_vec()
+    } else {
+        b"Gale105".to_vec()
+    };
+    field(
+        &mut data,
+        &header(width, height, bits, tile, compressed, frames.len() as u32),
+    );
+    for (name, layers, block) in frames {
+        field(&mut data, name.as_bytes());
+        data.extend_from_slice(&[0; 13]);
+        words(&mut data, &[layers.len() as u32, width, height, bits]);
+        data.extend_from_slice(palette);
+        push_layers(&mut data, compressed, layers);
+        words(&mut data, &[block.0, block.1]);
+        data.resize(data.len() + (block.0 as usize + block.1 as usize) * 16, 0);
     }
     data
 }
@@ -171,7 +219,7 @@ fn first_frame_composites_visible_layers_with_key_opacity_and_origin() {
         visible: false,
         ..Layer::new(&[255; 8])
     };
-    let mut encoded = fixture(
+    let encoded = fixture(
         (2, 1),
         24,
         (0, 0),
@@ -179,7 +227,6 @@ fn first_frame_composites_visible_layers_with_key_opacity_and_origin() {
         &[],
         &[bottom, middle, top, hidden],
     );
-    encoded[27..31].copy_from_slice(&2u32.to_le_bytes());
     assert_eq!(
         decode(&encoded).unwrap().rgba,
         [0, 255, 0, 255, 127, 0, 128, 255]
@@ -265,4 +312,129 @@ fn x200_jpeg_uses_rgb_order_and_a_separately_padded_zlib_alpha_plane() {
         decode(&invalid).unwrap_err(),
         "GAL JPEG dimensions or pixel depth differ from the frame"
     );
+}
+
+const FRAME_A: [u8; 16] = [1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0];
+const FRAME_B: [u8; 16] = [21, 22, 23, 24, 25, 26, 0, 0, 27, 28, 29, 30, 31, 32, 0, 0];
+
+#[test]
+fn multi_frame_gal_parses_the_whole_frame_table() {
+    let encoded = multi_fixture(
+        (2, 2),
+        24,
+        (0, 0),
+        false,
+        &[],
+        &[
+            ("Frame1", &[Layer::new(&FRAME_A)], (0, 0)),
+            ("Frame2", &[Layer::new(&FRAME_B)], (0, 0)),
+        ],
+    );
+    assert_eq!(frame_count(&encoded).unwrap(), 2);
+    let first = decode(&encoded).unwrap();
+    assert_eq!(first, decode_frame(&encoded, 0).unwrap());
+    assert_eq!(
+        first.rgba,
+        [3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255, 12, 11, 10, 255]
+    );
+    let second = decode_frame(&encoded, 1).unwrap();
+    assert_eq!(
+        second.rgba,
+        [23, 22, 21, 255, 26, 25, 24, 255, 29, 28, 27, 255, 32, 31, 30, 255]
+    );
+    assert!(decode_frame(&encoded, 2).is_err());
+    // Truncating the second frame (and the frame table block) fails cleanly.
+    let second_name = encoded
+        .windows(6)
+        .position(|bytes| bytes == b"Frame2")
+        .unwrap();
+    assert!(decode_frame(&encoded[..second_name + 2], 1).is_err());
+    assert!(frame_count(&encoded[..second_name + 2]).is_err());
+    let mut short = encoded.clone();
+    short.pop();
+    assert!(frame_count(&short).is_err());
+}
+
+#[test]
+fn multi_frame_tiles_can_reference_the_same_tile_of_an_earlier_frame() {
+    let mut literal = Vec::new();
+    for _ in 0..4 {
+        words(&mut literal, &[u32::MAX, 0]);
+    }
+    literal.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    let mut copies = Vec::new();
+    for _ in 0..4 {
+        words(&mut copies, &[0, 0]); // frame 0, layer 0, same tile position
+    }
+    let encoded = multi_fixture(
+        (2, 2),
+        24,
+        (1, 1),
+        false,
+        &[],
+        &[
+            ("Frame1", &[Layer::new(&literal)], (0, 0)),
+            ("Frame2", &[Layer::new(&copies)], (0, 1)),
+        ],
+    );
+    let first = decode_frame(&encoded, 0).unwrap();
+    let second = decode_frame(&encoded, 1).unwrap();
+    assert_eq!(first, second);
+
+    let mut future = Vec::new();
+    for _ in 0..4 {
+        words(&mut future, &[1, 0]); // frame 1 from frame 0 is not available
+    }
+    let bad = multi_fixture(
+        (2, 2),
+        24,
+        (1, 1),
+        false,
+        &[],
+        &[("Frame1", &[Layer::new(&future)], (0, 0))],
+    );
+    assert!(decode_frame(&bad, 0).is_err());
+    assert_eq!(
+        decode_frame(&bad, 1).unwrap_err(),
+        "GAL frame 1 is out of range"
+    );
+}
+
+fn x200_frames(width: u32, height: u32, entries: &[bool]) -> Vec<u8> {
+    let mut frames = String::new();
+    for (index, alpha) in entries.iter().enumerate() {
+        frames.push_str(&format!(
+            r#"<Frame Name="Frame{index}" Count="1"><Layers Count="1"><Layer Name="Layer1" AlphaOn="{}"/></Layers></Frame>"#,
+            u8::from(*alpha)
+        ));
+    }
+    let xml = format!(
+        r#"<Frames Version="200" Width="{width}" Height="{height}" Bpp="24" Count="{}" CompType="1">{frames}</Frames>"#,
+        entries.len()
+    );
+    let mut out = b"GaleX200".to_vec();
+    field(&mut out, &compress_to_vec_zlib(xml.as_bytes(), 3));
+    out
+}
+
+#[test]
+fn x200_frames_are_decoded_individually() {
+    let mut encoded = x200_frames(2, 1, &[false, false]);
+    for pixels in [
+        &[10u8, 20, 30, 40, 50, 60, 0, 0][..],
+        &[1, 2, 3, 4, 5, 6, 0, 0][..],
+    ] {
+        field(&mut encoded, pixels);
+        field(&mut encoded, &[]);
+    }
+    assert_eq!(frame_count(&encoded).unwrap(), 2);
+    let first = decode(&encoded).unwrap();
+    assert_eq!(first, decode_frame(&encoded, 0).unwrap());
+    assert_eq!(first.rgba, [30, 20, 10, 255, 60, 50, 40, 255]);
+    assert_eq!(
+        decode_frame(&encoded, 1).unwrap().rgba,
+        [3, 2, 1, 255, 6, 5, 4, 255]
+    );
+    assert!(decode_frame(&encoded, 2).is_err());
+    assert!(decode_frame(&encoded[..encoded.len() - 1], 1).is_err());
 }
