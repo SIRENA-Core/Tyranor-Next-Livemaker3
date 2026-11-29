@@ -2024,13 +2024,16 @@ impl Vm {
         kind: ObjectKind,
         properties: &Properties,
     ) -> Result<String, ScriptError> {
-        let name = properties
+        let mut name = properties
             .get(&1)
             .map(|name| self.eval_string(name))
             .transpose()?
             .unwrap_or_default();
+        // LiveMaker allows anonymous visual components (for example option labels
+        // compiled as Caption without Name). Give them a deterministic internal name
+        // so the scene can still be built and replayed; scripts cannot reference it.
         if name.is_empty() {
-            return Err(fail("scene object has an empty name"));
+            name = format!("\x02anonymous{}", self.sequence + 1);
         }
         let mut initial = BTreeMap::new();
         if let Some(source) = properties.get(&3) {
@@ -2058,7 +2061,10 @@ impl Vm {
                     .set_property(index, value);
             }
         }
-        if kind == ObjectKind::Caption && self.objects[&name].parent().is_empty() {
+        if kind == ObjectKind::Caption
+            && !name.starts_with('\x02')
+            && self.objects[&name].parent().is_empty()
+        {
             self.scene.title = self.objects[&name]
                 .properties
                 .get(&0x33)
@@ -4156,5 +4162,19 @@ mod transition_tests {
         assert!(!crossfade_requested(1, 0));
         assert!(crossfade_requested(1, 500));
         assert!(crossfade_requested(999, 500));
+    }
+
+    #[test]
+    fn anonymous_components_receive_deterministic_internal_names() {
+        let mut vm = Vm::new("start.lsb").unwrap();
+        let props = BTreeMap::new();
+        let first = vm.make_object(ObjectKind::Caption, &props).unwrap();
+        assert!(first.starts_with('\x02'));
+        assert!(vm.objects.contains_key(&first));
+        // Anonymous captions must not replace the project title.
+        assert_eq!(vm.scene.title, None);
+        let second = vm.make_object(ObjectKind::Caption, &props).unwrap();
+        assert_ne!(first, second);
+        assert!(second.starts_with('\x02'));
     }
 }
