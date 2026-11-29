@@ -8,6 +8,8 @@ build="$runtime_dir/build"
 source="$android_dir/src/main"
 min_api=26
 target_api=34
+version_name=${LIVEMAKER_VERSION_NAME:-0.7.0}
+version_code=${LIVEMAKER_VERSION_CODE:-9}
 compile_only=false
 release=false
 
@@ -94,7 +96,7 @@ cd -- "$work"
 "$tools/aapt2" compile --dir "$source/res" -o resources.zip
 "$tools/aapt2" link -I "$android_jar" --manifest "$source/AndroidManifest.xml" \
     --java generated --min-sdk-version "$min_api" --target-sdk-version "$target_api" \
-    --version-code 8 --version-name 0.6.0 -o unsigned.apk resources.zip
+    --version-code "$version_code" --version-name "$version_name" -o unsigned.apk resources.zip
 
 # macOS ships bash 3.2, which has no mapfile.
 java_files=()
@@ -164,7 +166,7 @@ fi
 "$jdk/bin/java" -jar "$tools/lib/apksigner.jar" verify LiveMakerRuntime.apk
 "$tools/zipalign" -c -P 16 4 LiveMakerRuntime.apk
 if [[ "$release" == true ]]; then
-    output="$build/release/LiveMakerRuntime-0.6.0.apk"
+    output="$build/release/LiveMakerRuntime-${version_name}.apk"
     mkdir -p -- "$(dirname "$output")"
 else
     output="$build/LiveMakerRuntime.apk"
