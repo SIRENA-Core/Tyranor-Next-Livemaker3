@@ -46,7 +46,10 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
+import java.util.Iterator;
 import java.util.Objects;
 import java.text.DateFormat;
 import java.util.concurrent.Callable;
@@ -73,9 +76,10 @@ public final class LaunchActivity extends Activity {
     private final SceneAudio audio = new SceneAudio();
     private final Runnable finishTimedFrame = this::nextTimedFrame;
     private Future<?> pending;
-    private int generation;
+    private long generation;
     private boolean waitingForStorage;
     private File folder;
+    private CheckpointStore checkpoints;
     private String launchTitle;
     private InputHistory history = InputHistory.EMPTY;
     private SceneAssets sceneAssets;
@@ -165,7 +169,7 @@ public final class LaunchActivity extends Activity {
             worker.execute(() -> {
                 try {
                     NativeScene.clearSession();
-                } catch (LinkageError error) {
+                } catch (Throwable error) {
                     Log.w(TAG, "Unable to release native runtime", error);
                 }
             });
@@ -182,6 +186,7 @@ public final class LaunchActivity extends Activity {
         currentScene = null;
         missingArtwork = null;
         folder = null;
+        checkpoints = null;
         sceneAssets = new SceneAssets();
         history = InputHistory.EMPTY;
         if (state != null) {
@@ -222,6 +227,7 @@ public final class LaunchActivity extends Activity {
                 return;
             }
             folder = supplied;
+            checkpoints = new CheckpointStore(supplied);
             String title = intent.getStringExtra(EXTRA + "GAME_TITLE");
             if (!TextUtils.isEmpty(title)) {
                 launchTitle = title;
@@ -285,88 +291,152 @@ public final class LaunchActivity extends Activity {
             pending = null;
         }
         loading = false;
+        setControlsEnabled(true);
     }
 
-    private void loadScene() {
-        int request = ++generation;
-        byte[] path = folder.getPath().getBytes(StandardCharsets.UTF_8);
-        InputHistory actions = history;
-        loading = true;
-        artwork.setEnabled(false);
+    /** Applies a disabled state to every control that {@link #loadScene()} can start from. */
+    private void setControlsEnabled(boolean enabled) {
+        artwork.setEnabled(enabled);
         for (int i = 0; i < panel.getChildCount(); i++) {
             View child = panel.getChildAt(i);
             if (child instanceof Button || child instanceof EditText) {
-                child.setEnabled(false);
+                child.setEnabled(enabled);
             }
         }
+    }
+
+    private void loadScene() {
+        long request = ++generation;
+        byte[] path = folder.getPath().getBytes(StandardCharsets.UTF_8);
+        InputHistory actions = history;
+        // Resolve fallback text on the UI thread; a failure path may otherwise have to build
+        // a message after the allocation that failed.
+        String runtimeFailure = getString(R.string.runtime_unavailable);
+        String sceneFailure = getString(R.string.scene_unavailable);
+        loading = true;
+        setControlsEnabled(false);
         pending = worker.submit(() -> {
-            Scene scene;
+            Scene scene = null;
+            String failure = sceneFailure;
             try {
                 scene = Scene.load(path, actions);
             } catch (LinkageError error) {
                 Log.w(TAG, "Unable to load native runtime", error);
-                scene = Scene.error(getString(R.string.runtime_unavailable));
-            } catch (RuntimeException | JSONException error) {
+                failure = runtimeFailure;
+            } catch (Throwable error) {
+                // OOM and other errors must not leave `loading` stuck forever.
                 Log.w(TAG, "Unable to load scene", error);
-                scene = Scene.error(getString(R.string.scene_unavailable));
             }
             Scene result = scene;
-            runOnUiThread(() -> {
-                if (request != generation || isFinishing()) {
-                    return;
-                }
-                pending = null;
-                if (result.error != null) {
-                    showScene(result, null);
-                } else {
-                    orientForCanvas(result.width, result.height);
-                    playing = result;
-                    timedIndex = Math.min(timedIndex, result.timedFrames.length);
-                    setHeader(result.title.isEmpty() ? launchTitle : result.title);
-                    loadFrame(request, path);
-                }
-            });
+            String message = failure;
+            try {
+                runOnUiThread(() -> applyScene(request, path, result, message));
+            } catch (Throwable error) {
+                Log.w(TAG, "Unable to deliver scene", error);
+                main.post(() -> failLoad(request, message));
+            }
         });
     }
 
-    private void loadFrame(int request, byte[] path) {
+    private void applyScene(long request, byte[] path, Scene result, String failure) {
+        if (request != generation || isFinishing()) {
+            return;
+        }
+        pending = null;
+        try {
+            if (result == null) {
+                showScene(Scene.error(failure), null);
+                return;
+            }
+            if (result.error != null) {
+                showScene(result, null);
+                return;
+            }
+            orientForCanvas(result.width, result.height);
+            playing = result;
+            timedIndex = Math.min(timedIndex, result.timedFrames.length);
+            setHeader(result.title.isEmpty() ? launchTitle : result.title);
+            loadFrame(request, path);
+        } catch (Throwable error) {
+            Log.w(TAG, "Unable to display scene", error);
+            failLoad(request, failure);
+        }
+    }
+
+    /**
+     * Last-resort recovery for a load failure: always releases the busy state and re-enables
+     * the controls, even when building the error scene itself fails.
+     */
+    private void failLoad(long request, String message) {
+        if (request != generation || isFinishing()) {
+            return;
+        }
+        pending = null;
+        loading = false;
+        setControlsEnabled(true);
+        try {
+            showMessage(message);
+        } catch (Throwable error) {
+            Log.w(TAG, "Unable to display load failure", error);
+        }
+    }
+
+    private void loadFrame(long request, byte[] path) {
         Scene scene = playing;
         int frameIndex = timedIndex;
         boolean timed = frameIndex < scene.timedFrames.length;
         Frame frame = timed ? scene.timedFrames[frameIndex] : scene.finalFrame;
         int options = timed ? 0 : scene.stageOptions();
         SceneAssets assets = sceneAssets;
+        String sceneFailure = getString(R.string.scene_unavailable);
         pending = worker.submit(() -> {
-            StageView.Content stage;
+            StageView.Content stage = null;
             try {
                 stage = StageView.Content.load(path, frame.properties, frame.backgroundPath,
                         scene.width, scene.height, options, assets.forRevision(scene.archiveRevision));
-            } catch (RuntimeException | LinkageError error) {
+            } catch (Throwable error) {
                 Log.w(TAG, "Unable to load scene artwork", error);
-                stage = null;
             }
             StageView.Content result = stage;
-            runOnUiThread(() -> {
-                if (request != generation || isFinishing()) {
-                    return;
-                }
-                pending = null;
-                if (result == null) {
-                    showScene(Scene.error(getString(R.string.scene_unavailable)), null);
-                } else if (timed) {
-                    showFrame(frame, result, false);
-                    timedRemaining = timedRemaining < 0 ? frame.durationMs
-                            : Math.min(timedRemaining, frame.durationMs);
-                    JSONArray waitAudio = frame.properties.optJSONArray("wait_audio");
-                    waitingForTimedAudio = waitAudio != null && waitAudio.length() > 0;
-                    audio.show(path, frame.properties, waitingForTimedAudio
-                            ? () -> main.post(() -> completeTimedAudio(request, frameIndex)) : null);
-                    scheduleTimedFrame();
-                } else {
-                    showScene(scene, result);
-                }
-            });
+            try {
+                runOnUiThread(() -> applyFrame(request, scene, frame, frameIndex, timed, result,
+                        sceneFailure));
+            } catch (Throwable error) {
+                Log.w(TAG, "Unable to deliver scene artwork", error);
+                main.post(() -> failLoad(request, sceneFailure));
+            }
         });
+    }
+
+    private void applyFrame(long request, Scene scene, Frame frame, int frameIndex, boolean timed,
+            StageView.Content stage, String failure) {
+        if (request != generation || isFinishing()) {
+            return;
+        }
+        pending = null;
+        try {
+            if (stage == null) {
+                showScene(Scene.error(failure), null);
+            } else if (timed) {
+                showFrame(frame, stage, false);
+                timedRemaining = timedRemaining < 0 ? frame.durationMs
+                        : Math.min(timedRemaining, frame.durationMs);
+                JSONArray waitAudio = frame.properties.optJSONArray("wait_audio");
+                waitingForTimedAudio = waitAudio != null && waitAudio.length() > 0;
+                audio.show(scenePath(), frame.properties, waitingForTimedAudio
+                        ? () -> main.post(() -> completeTimedAudio(request, frameIndex)) : null);
+                scheduleTimedFrame();
+            } else {
+                showScene(scene, stage);
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "Unable to display scene artwork", error);
+            failLoad(request, failure);
+        }
+    }
+
+    private byte[] scenePath() {
+        return folder.getPath().getBytes(StandardCharsets.UTF_8);
     }
 
     private long timeLeft() {
@@ -399,10 +469,10 @@ public final class LaunchActivity extends Activity {
         }
         timedIndex++;
         timedRemaining = -1;
-        loadFrame(generation, folder.getPath().getBytes(StandardCharsets.UTF_8));
+        loadFrame(generation, scenePath());
     }
 
-    private void completeTimedAudio(int request, int frameIndex) {
+    private void completeTimedAudio(long request, int frameIndex) {
         if (request == generation && frameIndex == timedIndex) {
             waitingForTimedAudio = false;
             scheduleTimedFrame();
@@ -714,15 +784,22 @@ public final class LaunchActivity extends Activity {
             requestPermissions(new String[]{permission.WRITE_EXTERNAL_STORAGE}, REQUEST_SAVE_STORAGE);
             return;
         }
-        CheckpointStore store = new CheckpointStore(folder);
+        CheckpointStore store = checkpointStore();
+        if (store == null) return;
         checkpointTask(() -> {
             long[] dates = store.slots();
             return () -> showSlots(store, dates, writing);
         });
     }
 
+    /** Every checkpoint operation reuses one store so its archive digest cache survives. */
+    private CheckpointStore checkpointStore() {
+        if (checkpoints == null && folder != null) checkpoints = new CheckpointStore(folder);
+        return checkpoints;
+    }
+
     private void showSlots(CheckpointStore store, long[] dates, boolean writing) {
-        int session = generation;
+        long session = generation;
         String[] labels = new String[dates.length];
         for (int i = 0; i < dates.length; i++) {
             String info = dates[i] == 0 ? getString(R.string.empty_slot)
@@ -748,60 +825,108 @@ public final class LaunchActivity extends Activity {
                 }).setNegativeButton(android.R.string.cancel, null).show();
     }
 
+    /**
+     * The frame the scene should resume from. A checkpoint is only reachable once the current
+     * scene's timed sequence has finished, so recording its start index replays the sequence
+     * instead of skipping it on load; a partial index is still preserved if one ever occurs.
+     */
+    private int resumeTimedIndex(Scene scene) {
+        return timedIndex >= 0 && timedIndex < scene.timedFrames.length ? timedIndex : 0;
+    }
+
     private void saveSlot(CheckpointStore store, int slot) {
         if (currentScene == null) return;
         InputHistory actions = history;
         Scene scene = currentScene;
+        int resume = resumeTimedIndex(scene);
         checkpointTask(() -> {
-            store.save(slot, actions, scene.checkpointIdentity(false));
+            store.save(slot, actions, scene.checkpointIdentity(resume), resume);
             return () -> Toast.makeText(this, getString(R.string.slot_saved, slot), Toast.LENGTH_SHORT).show();
         });
     }
 
     private void loadSlot(CheckpointStore store, int slot) {
-        byte[] path = folder.getPath().getBytes(StandardCharsets.UTF_8);
+        byte[] path = scenePath();
         SceneAssets assets = sceneAssets;
         checkpointTask(() -> {
             CheckpointStore.Checkpoint cp = store.read(slot);
             Scene result = Scene.load(path, cp.inputs);
-            if (result.error != null || !result.checkpointIdentity(cp.legacy).equals(cp.sceneHash)) {
+            if (result.error != null) throw new IOException("Stored position could not be replayed");
+            // Format 3 hashes the timed index and the complete rendered frame; older formats
+            // are verified with the weaker identity they were written with.
+            String identity = cp.version >= CheckpointStore.FORMAT
+                    ? result.checkpointIdentity(cp.timedIndex)
+                    : result.checkpointIdentity(cp.legacy());
+            if (!identity.equals(cp.sceneHash)) {
                 throw new IOException("Stored position could not be replayed");
             }
+            int resume = Math.min(cp.timedIndex, result.timedFrames.length);
             // Decode the destination before changing the live scene or its input history.
-            StageView.Content stage = StageView.Content.load(path, result.finalFrame.properties,
-                    result.finalFrame.backgroundPath, result.width, result.height,
-                    result.stageOptions(), assets.forRevision(result.archiveRevision));
+            StageView.Content stage = resume < result.timedFrames.length ? null
+                    : StageView.Content.load(path, result.finalFrame.properties,
+                            result.finalFrame.backgroundPath, result.width, result.height,
+                            result.stageOptions(), assets.forRevision(result.archiveRevision));
             return () -> {
                 cancelPending();
                 clearTextInput();
                 resetSceneAudio(true);
                 history = cp.inputs;
-                timedIndex = result.timedFrames.length;
-                timedRemaining = -1;
                 setHeader(result.title.isEmpty() ? launchTitle : result.title);
-                showScene(result, stage);
+                if (resume < result.timedFrames.length) {
+                    beginTimedPlayback(result, resume);
+                } else {
+                    timedIndex = resume;
+                    timedRemaining = -1;
+                    showScene(result, stage);
+                }
             };
         });
+    }
+
+    /** Starts timed playback for a restored scene, reusing the normal frame pipeline. */
+    private void beginTimedPlayback(Scene scene, int index) {
+        playing = scene;
+        timedIndex = index;
+        timedRemaining = -1;
+        waitingForTimedAudio = false;
+        loading = true;
+        setControlsEnabled(false);
+        loadFrame(generation, scenePath());
     }
 
     private void checkpointTask(Callable<Runnable> work) {
         if (checkpointBusy || loading || isFinishing()) return;
         checkpointBusy = true;
-        int session = generation;
+        long session = generation;
         worker.execute(() -> {
-            Runnable deliver;
+            Runnable deliver = null;
             try {
                 deliver = work.call();
-            } catch (Exception | LinkageError problem) {
+            } catch (Throwable problem) {
+                // Errors (including OOM) must still release the busy state below.
                 Log.w(TAG, "Checkpoint operation failed", problem);
-                deliver = () -> Toast.makeText(this, R.string.checkpoint_failed, Toast.LENGTH_LONG).show();
             }
             Runnable result = deliver;
-            runOnUiThread(() -> {
-                if (session != generation || isFinishing() || isDestroyed()) return;
-                checkpointBusy = false;
-                result.run();
-            });
+            try {
+                runOnUiThread(() -> {
+                    if (session != generation || isFinishing() || isDestroyed()) return;
+                    checkpointBusy = false;
+                    try {
+                        if (result == null) {
+                            Toast.makeText(this, R.string.checkpoint_failed, Toast.LENGTH_LONG).show();
+                        } else {
+                            result.run();
+                        }
+                    } catch (Throwable failure) {
+                        Log.w(TAG, "Checkpoint result failed", failure);
+                    }
+                });
+            } catch (Throwable error) {
+                Log.w(TAG, "Unable to deliver checkpoint", error);
+                main.post(() -> {
+                    if (session == generation) checkpointBusy = false;
+                });
+            }
         });
     }
 
@@ -851,6 +976,38 @@ public final class LaunchActivity extends Activity {
         }
     }
 
+    /** Deterministic JSON text (object keys sorted) so identity hashes are stable. */
+    private static String canonical(Object value) {
+        if (value == null || value == JSONObject.NULL) return "null";
+        if (value instanceof JSONObject) {
+            JSONObject object = (JSONObject) value;
+            ArrayList<String> keys = new ArrayList<String>();
+            for (Iterator<String> keysIterator = object.keys(); keysIterator.hasNext();) {
+                keys.add(keysIterator.next());
+            }
+            Collections.sort(keys);
+            StringBuilder out = new StringBuilder("{");
+            for (int i = 0; i < keys.size(); i++) {
+                if (i > 0) out.append(',');
+                out.append(JSONObject.quote(keys.get(i))).append(':')
+                        .append(canonical(object.opt(keys.get(i))));
+            }
+            return out.append('}').toString();
+        }
+        if (value instanceof JSONArray) {
+            JSONArray array = (JSONArray) value;
+            StringBuilder out = new StringBuilder("[");
+            for (int i = 0; i < array.length(); i++) {
+                if (i > 0) out.append(',');
+                out.append(canonical(array.opt(i)));
+            }
+            return out.append(']').toString();
+        }
+        if (value instanceof String) return JSONObject.quote((String) value);
+        if (value instanceof Boolean || value instanceof Number) return String.valueOf(value);
+        return JSONObject.quote(String.valueOf(value));
+    }
+
     private static final class Scene {
         final String title;
         final String[] choices;
@@ -862,9 +1019,12 @@ public final class LaunchActivity extends Activity {
         final TextInput textInput;
         final String archiveRevision;
         final String error;
+        /** Parsed scene payload without {@code archive_revision}, used for identity hashing. */
+        final JSONObject source;
 
         Scene(String title, String[] choices, boolean finished, int width, int height,
-                Frame finalFrame, Frame[] timedFrames, TextInput textInput, String archiveRevision, String error) {
+                Frame finalFrame, Frame[] timedFrames, TextInput textInput, String archiveRevision,
+                String error, JSONObject source) {
             this.title = title;
             this.choices = choices;
             this.finished = finished;
@@ -875,12 +1035,14 @@ public final class LaunchActivity extends Activity {
             this.textInput = textInput;
             this.archiveRevision = archiveRevision;
             this.error = error;
+            this.source = source;
         }
 
         int stageOptions() {
             return finished || textInput != null ? 0 : choices.length;
         }
 
+        /** Checkpoint format 1 and 2 identity; unchanged so existing saves still verify. */
         String checkpointIdentity(boolean legacy) {
             JSONArray labels = new JSONArray();
             for (String choice : choices) labels.put(choice);
@@ -890,12 +1052,29 @@ public final class LaunchActivity extends Activity {
             return CheckpointStore.hash(signature.toString());
         }
 
+        /**
+         * Checkpoint format 3 identity: the resume index plus the full rendered frame and the
+         * whole scene payload (timed frames, image/message layers, audio, VM-visible state).
+         * Compared with the format 1/2 identity this also covers arbitrary background layers,
+         * fill layers and timed-frame contents, so two different replay positions cannot
+         * collide on title/text/background/choices alone.
+         */
+        String checkpointIdentity(int timedIndex) {
+            Frame frame = timedIndex >= 0 && timedIndex < timedFrames.length
+                    ? timedFrames[timedIndex] : finalFrame;
+            StringBuilder signature = new StringBuilder("checkpoint-3\n");
+            signature.append(timedIndex).append('\n');
+            signature.append(canonical(source)).append('\n');
+            signature.append(canonical(frame.properties));
+            return CheckpointStore.hash(signature.toString());
+        }
+
         String draftIdentity() {
             return archiveRevision + ":" + checkpointIdentity(false);
         }
 
         static Scene error(String message) {
-            return new Scene("", new String[0], true, 0, 0, null, new Frame[0], null, "", message);
+            return new Scene("", new String[0], true, 0, 0, null, new Frame[0], null, "", message, null);
         }
 
         static Scene load(byte[] folder, InputHistory history) throws JSONException {
@@ -921,9 +1100,14 @@ public final class LaunchActivity extends Activity {
                 timedFrames[i] = new Frame(properties, properties.getLong("duration_ms"));
             }
             TextInput form = json.isNull("text_input") ? null : new TextInput(json.getJSONObject("text_input"));
-            return new Scene(title, choices, finished, json.optInt("canvas_width"),
-                    json.optInt("canvas_height"), new Frame(json, 0), timedFrames, form,
-                    json.optString("archive_revision", ""), null);
+            int width = json.optInt("canvas_width");
+            int height = json.optInt("canvas_height");
+            // Keep the revision for asset-cache invalidation but out of the identity: it is
+            // process-local and would change after a restart even for identical game files.
+            String revision = json.optString("archive_revision", "");
+            json.remove("archive_revision");
+            return new Scene(title, choices, finished, width, height, new Frame(json, 0),
+                    timedFrames, form, revision, null, json);
         }
     }
 
