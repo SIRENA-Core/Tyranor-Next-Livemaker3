@@ -348,7 +348,14 @@ impl Variables {
             .strip_suffix(']')
             .and_then(|value| value.rsplit_once('['))
         {
-            return index_array(self.get(array)?, self.array_index(index)?);
+            if let Ok(array) = self.get(array) {
+                return index_array(array, self.array_index(index)?);
+            }
+        }
+        // LiveMaker predefines a large set of @ system variables; an unset one
+        // reads as Empty rather than aborting the scene.
+        if name.starts_with('@') {
+            return Ok(Value::Empty);
         }
         Err(fail(format!("undefined variable {name:?}")))
     }
@@ -386,7 +393,8 @@ impl Variables {
         engine: &mut EngineFunction<'_>,
     ) -> Result<Value, ScriptError> {
         match (opcode, args) {
-            (0x00, [value]) => Ok(Value::Str(value.integer()?.to_string())),
+            // Some compilers pass an extra formatting operand.
+            (0x00, [value, ..]) => Ok(Value::Str(value.integer()?.to_string())),
             (0x04, [Value::Array(values)]) => Ok(Value::Int(values.len() as i32)),
             (0x04, [value]) => Ok(Value::Int(i32::from(!value.string()?.is_empty()))),
             (0x05, [value]) => Ok(Value::Int(

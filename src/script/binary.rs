@@ -201,6 +201,10 @@ pub(super) enum Command {
         stop_event: Expression,
     },
     Caption(Properties),
+    CgCaption(Properties),
+    Memo(Properties),
+    Slider(Properties),
+    Gauge(Properties),
     Button(Properties),
     Edit(Properties),
     Tile(Properties),
@@ -563,10 +567,7 @@ impl<'a> Reader<'a> {
             },
             42 => Command::Sound(self.properties(opcode, table, rows, width)?),
             43 => Command::Edit(self.properties(opcode, table, rows, width)?),
-            44 => {
-                self.properties(opcode, table, rows, width)?;
-                Command::Ignored("Memo (0x2C) is not supported; ignored")
-            }
+            44 => Command::Memo(self.properties(opcode, table, rows, width)?),
             45 => Command::Terminate,
             46 => Command::Ignored("DoEvent (0x2E) deferred events are not supported; ignored"),
             47 => Command::Ignored("ClrRead (0x2F) read-state clearing is not supported; ignored"),
@@ -579,19 +580,10 @@ impl<'a> Reader<'a> {
                 Command::Ignored("WaveNew (0x31) wave surfaces are not supported; ignored")
             }
             50 => Command::Tile(self.properties(opcode, table, rows, width)?),
-            51 => {
-                self.properties(opcode, table, rows, width)?;
-                Command::Ignored("SliderNew (0x33) is not supported; ignored")
-            }
+            51 => Command::Slider(self.properties(opcode, table, rows, width)?),
             52 => Command::Scrollbar(self.properties(opcode, table, rows, width)?),
-            53 => {
-                self.properties(opcode, table, rows, width)?;
-                Command::Ignored("GaugeNew (0x35) is not supported; ignored")
-            }
-            54 => {
-                self.properties(opcode, table, rows, width)?;
-                Command::Ignored("CGCaption (0x36) is not supported; ignored")
-            }
+            53 => Command::Gauge(self.properties(opcode, table, rows, width)?),
+            54 => Command::CgCaption(self.properties(opcode, table, rows, width)?),
             55 => Command::MediaPlay(self.expression()?),
             56 => Command::PreviewMenu(self.properties(opcode, table, rows, width)?),
             57 => Command::PropertyMotion {
@@ -921,8 +913,8 @@ mod tests {
             .filter(|item| matches!(item.command, Command::Ignored(_)))
             .count();
         assert_eq!(
-            ignored, 14,
-            "Movie, CallHist, GameSave/Load, DoEvent/ClrRead and the effects/components"
+            ignored, 10,
+            "Movie, CallHist, GameSave/Load, DoEvent/ClrRead and the effects"
         );
         assert!(parsed
             .instructions

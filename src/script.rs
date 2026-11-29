@@ -118,6 +118,10 @@ pub struct ImageLayer {
     pub top: i32,
     #[serde(skip_serializing_if = "opaque")]
     pub opacity: u8,
+    /// Clip rectangle `[left, top, width, height]` in scene coordinates.
+    /// Also used by tiled surfaces and (later) Flip transition frames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip: Option<[i32; 4]>,
     #[serde(flatten)]
     pub content: LayerContent,
 }
@@ -297,6 +301,7 @@ enum ObjectKind {
     Image,
     Message,
     Caption,
+    CgCaption,
     Button,
     Edit,
     Tile,
@@ -305,7 +310,10 @@ enum ObjectKind {
     Sound,
     Timer,
     Motion,
+    Slider,
+    Gauge,
     Scrollbar,
+    Memo,
     Cabinet,
 }
 
@@ -356,6 +364,13 @@ impl Object {
 
     fn source(&self) -> Option<&str> {
         match self.properties.get(&3) {
+            Some(Value::Str(path)) if !path.is_empty() => Some(path),
+            _ => None,
+        }
+    }
+
+    fn thumb_source(&self) -> Option<&str> {
+        match self.properties.get(&THUMB_SOURCE) {
             Some(Value::Str(path)) if !path.is_empty() => Some(path),
             _ => None,
         }
@@ -773,8 +788,10 @@ impl Vm {
         let history_limits = &mut self.history_limits;
         let random_state = &mut self.random_state;
         let history_count = self.history_count;
-        self.variables
-            .evaluate(expression, &mut |opcode, args| match (opcode, args) {
+        let mut notes: Vec<&'static str> = Vec::new();
+        let result = self.variables.evaluate(
+            expression,
+            &mut |opcode, args| match (opcode, args) {
                 (0x02, [name, property]) => {
                     let name = name.string()?;
                     let index = property_index(property)?;
@@ -937,6 +954,13 @@ impl Vm {
                     }
                     Ok(Value::Flag(flag))
                 }
+                (0x2f, [name, choice]) => {
+                    let name = name.string()?;
+                    let index = menus
+                        .get(&name)
+                        .and_then(|menu| menu_choice_index(menu, choice));
+                    Ok(Value::Int(index.map_or(-1, |index| index as i32)))
+                }
                 // GetHistoryCount: number of message pages committed so far.
                 (0x8e, [] | [_]) => Ok(Value::Int(history_count)),
                 (0x8f, [name]) => Ok(Value::Int(
@@ -947,13 +971,45 @@ impl Vm {
                     history_limits.insert(name.string()?, count);
                     Ok(Value::Int(count))
                 }
+                // Desktop/system functions that cannot work in this runtime degrade
+                // to a warning plus a safe return value instead of killing the scene.
+                (0x89, _) => {
+                    notes.push("SaveScreen (0x89) is not supported; screenshot skipped");
+                    Ok(Value::Flag(false))
+                }
+                (0x87, _) => {
+                    notes.push("OpenUrl (0x87) is not supported; URL ignored");
+                    Ok(Value::Empty)
+                }
+                (0x7d, _) => {
+                    notes.push("SetWallPaper (0x7D) is not supported; ignored");
+                    Ok(Value::Flag(false))
+                }
+                // Original save-slot UI is unavailable; report an empty caption list.
+                (0x1b, _) => {
+                    notes.push("GetSaveCaption (0x1B) needs the original save UI; ignored");
+                    Ok(Value::Str(String::new()))
+                }
+                (0x86, _) => {
+                    notes.push("ListSaveCaption (0x86) needs the original save UI; ignored");
+                    Ok(Value::Array(Arc::new(Vec::new())))
+                }
+                (0x94..=0x96, _) => {
+                    notes.push("File dialogs (0x94-0x96) are not supported; ignored");
+                    Ok(Value::Flag(false))
+                }
                 _ => database.evaluate(opcode, args, resources)?.ok_or_else(|| {
                     fail(format!(
                         "unsupported expression function {opcode:#04x} with {} operands",
                         args.len()
                     ))
                 }),
-            })
+            },
+        );
+        for note in notes {
+            self.warn(note);
+        }
+        result
     }
 
     fn condition(&mut self, expression: &Expression, default: bool) -> Result<bool, ScriptError> {
@@ -1021,6 +1077,18 @@ impl Vm {
             }
             Command::Caption(props) => {
                 self.make_object(ObjectKind::Caption, props)?;
+            }
+            Command::CgCaption(props) => {
+                self.make_object(ObjectKind::CgCaption, props)?;
+            }
+            Command::Memo(props) => {
+                self.make_object(ObjectKind::Memo, props)?;
+            }
+            Command::Slider(props) => {
+                self.make_object(ObjectKind::Slider, props)?;
+            }
+            Command::Gauge(props) => {
+                self.make_object(ObjectKind::Gauge, props)?;
             }
             Command::Button(props) => {
                 self.make_object(ObjectKind::Button, props)?;
@@ -1440,7 +1508,7 @@ impl Vm {
                 wait_deadline: None,
             },
         );
-        let saved_result = self.variables.take("@Result");
+        let saved_result = self.variables.read("@Result").unwrap_or_default();
         let saved_sender = self.variables.read("@Sender").unwrap_or_default();
         self.calls.push((caller, saved_result, saved_sender));
         self.variables.enter_frame();
@@ -1465,7 +1533,7 @@ impl Vm {
 
     fn return_from_script(&mut self) -> Result<(), ScriptError> {
         if let Some((caller, previous_result, previous_sender)) = self.calls.pop() {
-            let result = self.variables.take("@Result");
+            let result = self.variables.read("@Result").unwrap_or_default();
             self.variables.leave_frame();
             self.variables
                 .assign("@Result".to_owned(), previous_result)?;
@@ -1925,73 +1993,126 @@ impl Vm {
     }
 
     fn update_background(&mut self) {
-        let mut layers: Vec<_> = self
+        let mut layers: Vec<(i32, usize, Vec<ImageLayer>, bool)> = self
             .objects
             .iter()
             .filter_map(|(name, object)| {
                 if self.presented_text_input.as_ref().is_some_and(|input| {
                     component_root(&self.objects, name) == Some(input.root.as_str())
-                }) {
+                }) || !visible_on_primary(&self.objects, name)
+                {
                     return None;
                 }
-                let content = object.layer_content()?;
-                visible_on_primary(&self.objects, name).then_some((name, object, content))
+                let (left, top) = object_position(&self.objects, name, 0);
+                let object_layers = match object.kind {
+                    ObjectKind::Tile => tile_layers(object, left, top),
+                    ObjectKind::Slider | ObjectKind::Gauge | ObjectKind::Scrollbar => {
+                        bar_layers(object, left, top, object.kind)
+                    }
+                    _ => object
+                        .layer_content()
+                        .map(|content| ImageLayer {
+                            left,
+                            top,
+                            opacity: object.number(0x0c, 255).clamp(0, 255) as u8,
+                            clip: None,
+                            content,
+                        })
+                        .into_iter()
+                        .collect(),
+                };
+                if object_layers.is_empty() {
+                    return None;
+                }
+                let promotable = object.parent().is_empty()
+                    && !self.objects.values().any(|child| {
+                        child.kind == ObjectKind::Message && child.parent() == name.as_str()
+                    });
+                Some((
+                    object.number(0x0d, 0),
+                    object.sequence,
+                    object_layers,
+                    promotable,
+                ))
             })
             .collect();
-        layers.sort_unstable_by_key(|(_, object, _)| (object.number(0x0d, 0), object.sequence));
+        layers.sort_unstable_by_key(|(priority, sequence, _, _)| (*priority, *sequence));
         self.scene.background = None;
         self.scene.image_layers.clear();
-        for (index, (name, object, content)) in layers.into_iter().enumerate() {
-            let (left, top) = object_position(&self.objects, name, 0);
-            let opacity = object.number(0x0c, 255).clamp(0, 255) as u8;
-            if index == 0
-                && opacity == 255
-                && left == 0
-                && top == 0
-                && object.parent().is_empty()
-                && !self.objects.values().any(|child| {
-                    child.kind == ObjectKind::Message && child.parent() == name.as_str()
-                })
-            {
-                if let LayerContent::Image { source } = content {
-                    self.scene.background = Some(source);
-                    continue;
+        for (_, _, object_layers, promotable) in layers {
+            for layer in object_layers {
+                if promotable
+                    && self.scene.image_layers.is_empty()
+                    && self.scene.background.is_none()
+                    && layer.opacity == 255
+                    && layer.left == 0
+                    && layer.top == 0
+                    && layer.clip.is_none()
+                {
+                    if let LayerContent::Image { source } = &layer.content {
+                        self.scene.background = Some(source.clone());
+                        continue;
+                    }
                 }
+                self.scene.image_layers.push(layer);
             }
-            self.scene.image_layers.push(ImageLayer {
-                left,
-                top,
-                opacity,
-                content,
-            });
         }
     }
 
     fn update_messages(&mut self) {
-        let Some(messages) = &mut self.scene.message_layers else {
-            return;
-        };
         let mut objects: Vec<_> = self
             .objects
             .iter()
-            .filter(|(_, object)| object.kind == ObjectKind::Message)
+            .filter(|(_, object)| match object.kind {
+                ObjectKind::Message | ObjectKind::Memo | ObjectKind::CgCaption => true,
+                // The root caption is the scene title, not an on-screen label.
+                ObjectKind::Caption => !object.parent().is_empty(),
+                _ => false,
+            })
             .collect();
         objects.sort_unstable_by_key(|(_, object)| (object.number(0x0d, 0), object.sequence));
+        if objects.is_empty() {
+            if let Some(messages) = &mut self.scene.message_layers {
+                messages.clear();
+            }
+            return;
+        }
+        let messages = self.scene.message_layers.get_or_insert_with(Vec::new);
         messages.clear();
         for (name, object) in objects {
             let (x, y) = object_position(&self.objects, name, 0);
-            let parent = self.objects.get(object.parent());
-            let parent_width = parent.map_or(self.scene.canvas_width, |parent| {
-                parent.number(6, self.scene.canvas_width)
-            });
-            let parent_height = parent.map_or(self.scene.canvas_height, |parent| {
-                parent.number(7, self.scene.canvas_height)
-            });
-            let width = object.number(6, parent_width.saturating_sub(object.number(4, 0)));
-            let height = object.number(7, parent_height.saturating_sub(object.number(5, 0)));
+            let text = if object.kind == ObjectKind::Message {
+                object.message_text.clone()
+            } else {
+                property_string(&object.properties, TEXT).unwrap_or_default()
+            };
+            let (width, height) = if object.kind == ObjectKind::Message {
+                let parent = self.objects.get(object.parent());
+                let parent_width = parent.map_or(self.scene.canvas_width, |parent| {
+                    parent.number(6, self.scene.canvas_width)
+                });
+                let parent_height = parent.map_or(self.scene.canvas_height, |parent| {
+                    parent.number(7, self.scene.canvas_height)
+                });
+                let width =
+                    object.number(6, parent_width.saturating_sub(object.number(4, 0)));
+                let height =
+                    object.number(7, parent_height.saturating_sub(object.number(5, 0)));
+                (width, height)
+            } else {
+                let width = object
+                    .number(6, 0)
+                    .max(0)
+                    .max(self.scene.canvas_width.saturating_sub(x));
+                let height = object
+                    .number(7, 0)
+                    .max(0)
+                    .max(self.scene.canvas_height.saturating_sub(y));
+                (width, height)
+            };
             messages.push(MessageLayer {
                 name: name.clone(),
-                text: object.message_text.clone(),
+                text,
                 x,
                 y,
                 width,
@@ -2393,7 +2514,194 @@ fn init_variables(variables: &mut Variables) -> Result<(), ScriptError> {
         variables.assign(name.into(), Value::Int(0))?;
     }
     variables.assign("@ParamStr".into(), Value::Array(Arc::new(Vec::new())))?;
+    variables.assign("@Result".into(), Value::Empty)?;
+    variables.assign("@Sender".into(), Value::Str(String::new()))?;
     Ok(())
+}
+
+const MAX_TILES: usize = 256;
+const SCROLL_X: usize = 0x6e;
+const SCROLL_Y: usize = 0x6f;
+const GLYPH_WIDTH: usize = 0x83;
+const GLYPH_HEIGHT: usize = 0x84;
+const THUMB_SOURCE: usize = 0x7a;
+const MIN_VALUE: usize = 0x7c;
+const MAX_VALUE: usize = 0x7d;
+const CURRENT_VALUE: usize = 0x7e;
+const ORIENTATION: usize = 0x7f;
+const BAR_SIZE: usize = 0x9e;
+const TRACK_COLOR: u32 = 0x505050;
+const THUMB_COLOR: u32 = 0xe0e0e0;
+const GAUGE_COLOR: u32 = 0xc0c0c0;
+
+/// Expand a tiled surface into one clipped image layer per glyph cell. Every
+/// layer draws SOURCE at the same origin; its clip window selects the glyph.
+fn tile_layers(object: &Object, left: i32, top: i32) -> Vec<ImageLayer> {
+    let Some(source) = object.source() else {
+        return Vec::new();
+    };
+    let glyph_width = object.number(GLYPH_WIDTH, 0).max(1);
+    let glyph_height = object.number(GLYPH_HEIGHT, 0).max(1);
+    let width = object.number(6, 0);
+    let height = object.number(7, 0);
+    if width <= 0 || height <= 0 {
+        return Vec::new();
+    }
+    let opacity = object.number(0x0c, 255).clamp(0, 255) as u8;
+    let scroll_x = object.number(SCROLL_X, 0).rem_euclid(glyph_width);
+    let scroll_y = object.number(SCROLL_Y, 0).rem_euclid(glyph_height);
+    let columns = (width.saturating_add(scroll_x) + glyph_width - 1) / glyph_width;
+    let rows = (height.saturating_add(scroll_y) + glyph_height - 1) / glyph_height;
+    let origin_left = left.saturating_sub(scroll_x);
+    let origin_top = top.saturating_sub(scroll_y);
+    if (columns as usize).saturating_mul(rows as usize) > MAX_TILES {
+        // Too many glyphs: fall back to a single clipped copy of SOURCE.
+        return vec![ImageLayer {
+            left,
+            top,
+            opacity,
+            clip: Some([left, top, width, height]),
+            content: LayerContent::Image {
+                source: source.to_owned(),
+            },
+        }];
+    }
+    let mut layers = Vec::with_capacity((columns * rows) as usize);
+    for row in 0..rows {
+        for column in 0..columns {
+            let tile_left = left + column * glyph_width - scroll_x;
+            let tile_top = top + row * glyph_height - scroll_y;
+            let x0 = tile_left.max(left);
+            let y0 = tile_top.max(top);
+            let x1 = tile_left.saturating_add(glyph_width).min(left + width);
+            let y1 = tile_top.saturating_add(glyph_height).min(top + height);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            layers.push(ImageLayer {
+                left: origin_left,
+                top: origin_top,
+                opacity,
+                clip: Some([x0, y0, x1 - x0, y1 - y0]),
+                content: LayerContent::Image {
+                    source: source.to_owned(),
+                },
+            });
+        }
+    }
+    layers
+}
+
+/// Static Slider/Gauge/Scrollbar rendering: a track layer plus a thumb (or a
+/// proportional fill for gauges). No interaction is modelled.
+fn bar_layers(object: &Object, left: i32, top: i32, kind: ObjectKind) -> Vec<ImageLayer> {
+    let opacity = object.number(0x0c, 255).clamp(0, 255) as u8;
+    let vertical = object.number(ORIENTATION, 0) == 1;
+    let minimum = object.number(MIN_VALUE, 0);
+    let maximum = object.number(MAX_VALUE, 100);
+    let value = object.number(CURRENT_VALUE, 0);
+    let bar_size = object.number(BAR_SIZE, 16).max(1);
+    let default_width = if vertical { bar_size } else { 100 };
+    let default_height = if vertical { 100 } else { bar_size };
+    let width = object.number(6, default_width).max(0);
+    let height = object.number(7, default_height).max(0);
+    if width <= 0 || height <= 0 {
+        return Vec::new();
+    }
+    let fraction = if maximum <= minimum {
+        0.0
+    } else {
+        f64::from(value.saturating_sub(minimum)) / f64::from(maximum - minimum)
+    }
+    .clamp(0.0, 1.0);
+    let mut layers = Vec::new();
+    match object.source() {
+        Some(source) => layers.push(ImageLayer {
+            left,
+            top,
+            opacity,
+            clip: Some([left, top, width, height]),
+            content: LayerContent::Image {
+                source: source.to_owned(),
+            },
+        }),
+        None => layers.push(ImageLayer {
+            left,
+            top,
+            opacity,
+            clip: None,
+            content: LayerContent::Fill {
+                fill_rgb: TRACK_COLOR,
+                width,
+                height,
+            },
+        }),
+    }
+    if kind == ObjectKind::Gauge {
+        let (fill_width, fill_height) = if vertical {
+            (width, (f64::from(height) * fraction).round() as i32)
+        } else {
+            ((f64::from(width) * fraction).round() as i32, height)
+        };
+        if fill_width > 0 && fill_height > 0 {
+            let fill_top = if vertical {
+                top + height - fill_height
+            } else {
+                top
+            };
+            layers.push(ImageLayer {
+                left,
+                top: fill_top,
+                opacity,
+                clip: None,
+                content: LayerContent::Fill {
+                    fill_rgb: GAUGE_COLOR,
+                    width: fill_width,
+                    height: fill_height,
+                },
+            });
+        }
+        return layers;
+    }
+    let (thumb_left, thumb_top) = if vertical {
+        let travel = f64::from((height - bar_size).max(0));
+        (left, top + (travel * fraction).round() as i32)
+    } else {
+        let travel = f64::from((width - bar_size).max(0));
+        (left + (travel * fraction).round() as i32, top)
+    };
+    let (thumb_width, thumb_height) = if vertical {
+        (width, bar_size.min(height))
+    } else {
+        (bar_size.min(width), height)
+    };
+    match object.thumb_source() {
+        Some(source) => layers.push(ImageLayer {
+            left: thumb_left,
+            top: thumb_top,
+            opacity,
+            clip: Some([thumb_left, thumb_top, thumb_width, thumb_height]),
+            content: LayerContent::Image {
+                source: source.to_owned(),
+            },
+        }),
+        None => {
+            if thumb_width > 0 && thumb_height > 0 {
+                layers.push(ImageLayer {
+                    left: thumb_left,
+                    top: thumb_top,
+                    opacity,
+                    clip: None,
+                    content: LayerContent::Fill {
+                        fill_rgb: THUMB_COLOR,
+                        width: thumb_width,
+                        height: thumb_height,
+                    },
+                });
+            }
+        }
+    }
+    layers
 }
 
 fn script_key(path: &str) -> Result<String, ScriptError> {
@@ -3317,5 +3625,225 @@ mod tests {
             .unwrap(),
             Value::Flag(true)
         );
+        for (choice, expected) in [("Pier", 1), ("Home", 0), ("Nope", -1)] {
+            assert_eq!(
+                vm.eval(&function(
+                    0x2f,
+                    vec![
+                        Value::Str("route".into()),
+                        Value::Str(choice.into())
+                    ]
+                ))
+                .unwrap(),
+                Value::Int(expected)
+            );
+        }
+    }
+
+    fn object(kind: ObjectKind, properties: BTreeMap<usize, Value>) -> Object {
+        Object {
+            kind,
+            sequence: 1,
+            properties,
+            message_text: String::new(),
+        }
+    }
+
+    #[test]
+    fn tiled_surfaces_expand_into_clipped_layers() {
+        let mut properties = BTreeMap::from([
+            (3, Value::Str("bg.gal".into())),
+            (4, Value::Int(10)),
+            (5, Value::Int(20)),
+            (6, Value::Int(64)),
+            (7, Value::Int(48)),
+            (GLYPH_WIDTH, Value::Int(16)),
+            (GLYPH_HEIGHT, Value::Int(16)),
+            (SCROLL_X, Value::Int(3)),
+        ]);
+        let tile = object(ObjectKind::Tile, properties.clone());
+        let layers = tile_layers(&tile, 10, 20);
+        assert_eq!(layers.len(), 15);
+        assert_eq!((layers[0].left, layers[0].top), (7, 20));
+        assert_eq!(layers[0].clip, Some([10, 20, 13, 16]));
+        for layer in &layers {
+            let clip = layer.clip.expect("tiles carry a clip rect");
+            assert!(clip[0] >= 10 && clip[1] >= 20);
+            assert!(clip[0] + clip[2] <= 74 && clip[1] + clip[3] <= 68);
+            assert!(matches!(layer.content, LayerContent::Image { .. }));
+        }
+        // An over-large surface falls back to one clipped copy of SOURCE.
+        properties.insert(6, Value::Int(100_000));
+        properties.insert(7, Value::Int(100_000));
+        let layers = tile_layers(&object(ObjectKind::Tile, properties), 10, 20);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].clip, Some([10, 20, 100_000, 100_000]));
+        assert!(tile_layers(&object(ObjectKind::Tile, BTreeMap::new()), 0, 0).is_empty());
+    }
+
+    #[test]
+    fn slider_gauge_and_scrollbar_emit_track_and_thumb_geometry() {
+        let slider = object(
+            ObjectKind::Slider,
+            BTreeMap::from([
+                (4, Value::Int(0)),
+                (5, Value::Int(0)),
+                (6, Value::Int(100)),
+                (7, Value::Int(10)),
+                (MIN_VALUE, Value::Int(0)),
+                (MAX_VALUE, Value::Int(100)),
+                (CURRENT_VALUE, Value::Int(50)),
+                (ORIENTATION, Value::Int(0)),
+                (BAR_SIZE, Value::Int(10)),
+                (THUMB_SOURCE, Value::Str("thumb.gal".into())),
+            ]),
+        );
+        let layers = bar_layers(&slider, 0, 0, ObjectKind::Slider);
+        assert_eq!(layers.len(), 2);
+        assert!(matches!(layers[0].content, LayerContent::Fill { .. }));
+        assert_eq!(layers[0].clip, None);
+        assert_eq!((layers[1].left, layers[1].top), (45, 0));
+        assert_eq!(layers[1].clip, Some([45, 0, 10, 10]));
+        assert!(
+            matches!(&layers[1].content, LayerContent::Image { source } if source == "thumb.gal")
+        );
+
+        let gauge = object(
+            ObjectKind::Gauge,
+            BTreeMap::from([
+                (6, Value::Int(10)),
+                (7, Value::Int(100)),
+                (MIN_VALUE, Value::Int(0)),
+                (MAX_VALUE, Value::Int(100)),
+                (CURRENT_VALUE, Value::Int(75)),
+                (ORIENTATION, Value::Int(1)),
+                (BAR_SIZE, Value::Int(10)),
+            ]),
+        );
+        let layers = bar_layers(&gauge, 3, 4, ObjectKind::Gauge);
+        assert_eq!(layers.len(), 2);
+        assert!(matches!(
+            layers[1].content,
+            LayerContent::Fill {
+                width: 10,
+                height: 75,
+                ..
+            }
+        ));
+        assert_eq!((layers[1].left, layers[1].top), (3, 29));
+
+        let scrollbar = object(
+            ObjectKind::Scrollbar,
+            BTreeMap::from([(4, Value::Int(1)), (5, Value::Int(2))]),
+        );
+        let layers = bar_layers(&scrollbar, 1, 2, ObjectKind::Scrollbar);
+        assert_eq!(layers.len(), 2);
+        assert!(matches!(
+            layers[0].content,
+            LayerContent::Fill {
+                width: 100,
+                height: 16,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn non_root_captions_memos_and_cg_captions_become_text_layers() {
+        let mut vm = program_vm(vec![Command::Terminate]);
+        for command in [
+            Command::Box(BTreeMap::from([
+                (1, string("panel")),
+                (6, number(10)),
+                (7, number(10)),
+                (9, number(0xff00)),
+            ])),
+            Command::Caption(BTreeMap::from([
+                (1, string("title")),
+                (TEXT, string("RootTitle")),
+            ])),
+            Command::Caption(BTreeMap::from([
+                (1, string("label")),
+                (2, string("panel")),
+                (4, number(5)),
+                (5, number(6)),
+                (TEXT, string("CaptionText")),
+            ])),
+            Command::CgCaption(BTreeMap::from([
+                (1, string("cg")),
+                (2, string("panel")),
+                (TEXT, string("CgText")),
+            ])),
+            Command::Memo(BTreeMap::from([
+                (1, string("memo")),
+                (2, string("panel")),
+                (READ_ONLY, number(1)),
+                (TEXT, string("MemoText")),
+            ])),
+        ] {
+            vm.execute(&instruction(command)).unwrap();
+        }
+        assert_eq!(vm.scene.title.as_deref(), Some("RootTitle"));
+        vm.update_messages();
+        let messages = vm.scene.message_layers.as_deref().unwrap();
+        let named = |name: &str| messages.iter().find(|layer| layer.name == name);
+        assert_eq!(named("label").unwrap().text, "CaptionText");
+        assert_eq!(named("cg").unwrap().text, "CgText");
+        assert_eq!(named("memo").unwrap().text, "MemoText");
+        assert!(named("title").is_none(), "root caption is the scene title");
+        assert!(named("panel").is_none());
+    }
+
+    #[test]
+    fn desktop_system_functions_degrade_to_warnings() {
+        let mut vm = program_vm(vec![Command::Terminate]);
+        assert_eq!(
+            vm.eval(&function(
+                0x89,
+                vec![
+                    Value::Str("Mem:shot.gal".into()),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Flag(false)
+                ]
+            ))
+            .unwrap(),
+            Value::Flag(false)
+        );
+        assert_eq!(
+            vm.eval(&function(
+                0x87,
+                vec![Value::Str("http://example.invalid".into())]
+            ))
+            .unwrap(),
+            Value::Empty
+        );
+        assert_eq!(
+            vm.eval(&function(
+                0x7d,
+                vec![Value::Str("wall.gal".into()), Value::Int(1)]
+            ))
+            .unwrap(),
+            Value::Flag(false)
+        );
+        for opcode in [0x94, 0x95, 0x96] {
+            assert_eq!(
+                vm.eval(&function(opcode, vec![Value::Str("path".into())]))
+                    .unwrap(),
+                Value::Flag(false)
+            );
+        }
+        for needle in ["SaveScreen", "OpenUrl", "SetWallPaper", "File dialogs"] {
+            assert!(
+                vm.warnings.iter().any(|warning| warning.contains(needle)),
+                "missing {needle}: {:?}",
+                vm.warnings
+            );
+        }
+        let scene = vm.advance(None).unwrap();
+        assert!(scene
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("SaveScreen")));
     }
 }
