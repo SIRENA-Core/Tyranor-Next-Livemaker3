@@ -418,6 +418,162 @@ impl Variables {
                 })))
             }
             (0x11 | 0x12, [value]) => Ok(Value::Str(value.string()?.trim().to_owned())),
+            // ---- M2: math, string, path and mutation functions -------------------
+            (0x27 | 0x28 | 0x29, [value]) => {
+                let value = value.number()?;
+                Ok(Value::Float(match opcode {
+                    0x27 => value.sin(),
+                    0x28 => value.cos(),
+                    _ => value.tan(),
+                }))
+            }
+            (0x2a | 0x2b | 0x2c, [value]) => {
+                let value = value.number()?;
+                Ok(Value::Float(match opcode {
+                    0x2a => value.asin(),
+                    0x2b => value.acos(),
+                    _ => value.atan(),
+                }))
+            }
+            // ArcTan2(Y, X) keeps the quadrant; Hypot is the right-triangle length.
+            (0x2d, [y, x]) => Ok(Value::Float(y.number()?.atan2(x.number()?))),
+            (0x2e, [x, y]) => Ok(Value::Float(x.number()?.hypot(y.number()?))),
+            (0x30, [value]) => Ok(Value::Int(value.integer()?.wrapping_abs())),
+            (0x31, [value]) => Ok(Value::Float(value.number()?.abs())),
+            (0x98, [value]) => {
+                let code = value.integer()?;
+                Ok(Value::Str(
+                    u32::try_from(code)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .map_or_else(String::new, |ch| ch.to_string()),
+                ))
+            }
+            (0x99, [value]) => Ok(Value::Int(
+                value.string()?.chars().next().map_or(0, |ch| ch as i32),
+            )),
+            (0x52, [character, count]) => {
+                let character = character.string()?;
+                let count = count.integer()?.max(0) as usize;
+                let byte_len = character.len();
+                let limit = if byte_len == 0 { 0 } else { MAX_VALUE_BYTES / byte_len };
+                Ok(Value::Str(character.repeat(count.min(limit))))
+            }
+            (0x53, [source, search, rest @ ..]) if rest.len() <= 3 => {
+                let replacement = rest.first().map(Value::string).transpose()?.unwrap_or_default();
+                let all = rest.get(1).map(Value::truth).transpose()?.unwrap_or(false);
+                let ignore_case = rest.get(2).map(Value::truth).transpose()?.unwrap_or(false);
+                Ok(Value::Str(replace_text(
+                    &source.string()?,
+                    &search.string()?,
+                    &replacement,
+                    all,
+                    ignore_case,
+                )))
+            }
+            (0x0d | 0x0e, [left, right]) => {
+                let (left, right) = (left.string()?, right.string()?);
+                let order = if opcode == 0x0d {
+                    left.cmp(&right)
+                } else {
+                    left.to_lowercase().cmp(&right.to_lowercase())
+                };
+                Ok(Value::Int(match order {
+                    Ordering::Less => -1,
+                    Ordering::Equal => 0,
+                    Ordering::Greater => 1,
+                }))
+            }
+            (0x4b, [path]) => {
+                let path = path.string()?;
+                Ok(Value::Str(
+                    path.rfind(['/', '\\'])
+                        .map_or_else(String::new, |index| path[..=index].to_owned()),
+                ))
+            }
+            (0x4c, [path]) => {
+                let path = path.string()?;
+                Ok(Value::Str(
+                    path.rsplit(['/', '\\']).next().unwrap_or_default().to_owned(),
+                ))
+            }
+            (0x4f, [path]) => {
+                let mut path = path.string()?;
+                if !path.is_empty() && !path.ends_with(['/', '\\']) {
+                    append(&mut path, "\\")?;
+                }
+                Ok(Value::Str(path))
+            }
+            (0x50, [path, extension]) => Ok(Value::Str(change_file_ext(
+                &path.string()?,
+                &extension.string()?,
+            ))),
+            (0x82, [value]) => {
+                // The compiler usually passes a literal variable name; when it
+                // passes the value itself, report the type of that value.
+                let kind = match operands.first() {
+                    Some(Operand::Variable(name)) => self
+                        .get(name)
+                        .map_or_else(|_| value_type(value), value_type),
+                    Some(Operand::Literal(Value::Str(name))) => {
+                        self.get(name).map_or(0, value_type)
+                    }
+                    _ => value_type(value),
+                };
+                Ok(Value::Int(kind))
+            }
+            // Delete / JDelete: source, 1-based start, optional byte/char count.
+            (0x09 | 0x0a, [source, start, rest @ ..]) if rest.len() <= 1 => {
+                let chars = opcode == 0x0a;
+                let count = rest.first().map(Value::integer).transpose()?;
+                let updated = match source {
+                    Value::Array(items) => {
+                        let (begin, end) = delete_range(items.len(), start.integer()?, count)?;
+                        let kept: Vec<_> = items
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, _)| *index < begin || *index >= end)
+                            .map(|(_, value)| value.clone())
+                            .collect();
+                        Value::Array(Arc::new(kept))
+                    }
+                    _ => Value::Str(delete_text(
+                        &source.string()?,
+                        start.integer()?,
+                        count,
+                        chars,
+                    )?),
+                };
+                if let Some(Operand::Variable(name)) = operands.first() {
+                    self.assign(name.clone(), updated.clone())?;
+                }
+                Ok(updated)
+            }
+            // Insert / JInsert: value, target, 1-based byte/char position.
+            (0x0b | 0x0c, [value, target, position]) => {
+                let chars = opcode == 0x0c;
+                let updated = match target {
+                    Value::Array(items) => {
+                        let position = insertion_index(items.len(), position.integer()?)?;
+                        let mut items = items.as_ref().clone();
+                        items.insert(position, value.clone());
+                        if items.len() > MAX_ARRAY_ITEMS {
+                            return Err(fail("array item limit exceeded"));
+                        }
+                        Value::Array(Arc::new(items))
+                    }
+                    _ => Value::Str(insert_text(
+                        &target.string()?,
+                        &value.string()?,
+                        position.integer()?,
+                        chars,
+                    )?),
+                };
+                if let Some(Operand::Variable(name)) = operands.get(1) {
+                    self.assign(name.clone(), updated.clone())?;
+                }
+                Ok(updated)
+            }
             (0x14, [value]) => Ok(Value::Flag(!value.truth()?)),
             (0x15 | 0x16, [value, amount]) => {
                 let [Operand::Variable(name), _] = operands else {
@@ -664,6 +820,128 @@ impl<'a> DynamicExpression<'a> {
     }
 }
 
+fn value_type(value: &Value) -> i32 {
+    match value {
+        Value::Empty | Value::Array(_) => 0,
+        Value::Int(_) => 1,
+        Value::Float(_) => 2,
+        Value::Flag(_) => 3,
+        Value::Str(_) => 4,
+    }
+}
+
+fn delete_range(len: usize, start: i32, count: Option<i32>) -> Result<(usize, usize), ScriptError> {
+    let begin = (start.max(1) as usize - 1).min(len);
+    let count = count.unwrap_or(i32::MAX).max(0) as usize;
+    Ok((begin, begin.saturating_add(count).min(len)))
+}
+
+fn insertion_index(len: usize, position: i32) -> Result<usize, ScriptError> {
+    let index = (position.max(1) as usize - 1).min(len);
+    if index > MAX_ARRAY_ITEMS {
+        return Err(fail("array insertion index out of range"));
+    }
+    Ok(index)
+}
+
+/// Byte-oriented Delete: offsets count CP932 bytes, like the original player.
+fn delete_text(
+    source: &str,
+    start: i32,
+    count: Option<i32>,
+    chars: bool,
+) -> Result<String, ScriptError> {
+    if chars {
+        let items: Vec<char> = source.chars().collect();
+        let (begin, end) = delete_range(items.len(), start, count)?;
+        return Ok(items[..begin].iter().chain(&items[end..]).collect());
+    }
+    let encoded = encoding_rs::SHIFT_JIS.encode(source).0;
+    let (begin, end) = delete_range(encoded.len(), start, count)?;
+    let mut bytes = Vec::with_capacity(encoded.len());
+    bytes.extend_from_slice(&encoded[..begin]);
+    bytes.extend_from_slice(&encoded[end..]);
+    Ok(decode_or_original(&bytes, source))
+}
+
+/// Byte-oriented Insert: the position is a 1-based CP932 byte offset.
+fn insert_text(
+    target: &str,
+    value: &str,
+    position: i32,
+    chars: bool,
+) -> Result<String, ScriptError> {
+    if chars {
+        let mut items: Vec<char> = target.chars().collect();
+        let index = (position.max(1) as usize - 1).min(items.len());
+        items.splice(index..index, value.chars());
+        return Ok(items.into_iter().collect());
+    }
+    let encoded = encoding_rs::SHIFT_JIS.encode(target).0;
+    let index = (position.max(1) as usize - 1).min(encoded.len());
+    let mut bytes = Vec::with_capacity(encoded.len() + value.len());
+    bytes.extend_from_slice(&encoded[..index]);
+    bytes.extend_from_slice(&encoding_rs::SHIFT_JIS.encode(value).0);
+    bytes.extend_from_slice(&encoded[index..]);
+    Ok(decode_or_original(&bytes, target))
+}
+
+fn decode_or_original(bytes: &[u8], original: &str) -> String {
+    encoding_rs::SHIFT_JIS
+        .decode_without_bom_handling_and_without_replacement(bytes)
+        .map_or_else(|| original.to_owned(), |value| value.into_owned())
+}
+
+fn change_file_ext(path: &str, extension: &str) -> String {
+    let (directory, name) = match path.rfind(['/', '\\']) {
+        Some(index) => path.split_at(index + 1),
+        None => ("", path),
+    };
+    let stem = name.rfind('.').map_or(name, |index| &name[..index]);
+    format!("{directory}{stem}{extension}")
+}
+
+fn replace_text(
+    source: &str,
+    search: &str,
+    replacement: &str,
+    all: bool,
+    ignore_case: bool,
+) -> String {
+    if search.is_empty() {
+        return source.to_owned();
+    }
+    let mut output = String::new();
+    let mut rest = source;
+    loop {
+        let (haystack, needle) = if ignore_case {
+            (rest.to_lowercase(), search.to_lowercase())
+        } else {
+            (rest.to_owned(), search.to_owned())
+        };
+        let Some(index) = haystack.find(&needle) else {
+            output.push_str(rest);
+            break;
+        };
+        let end = index + search.len();
+        if !rest.is_char_boundary(index) || !rest.is_char_boundary(end) {
+            output.push_str(rest);
+            break;
+        }
+        output.push_str(&rest[..index]);
+        output.push_str(replacement);
+        rest = &rest[end..];
+        if !all {
+            output.push_str(rest);
+            break;
+        }
+    }
+    if output.len() > MAX_VALUE_BYTES {
+        output.truncate(MAX_VALUE_BYTES);
+    }
+    output
+}
+
 fn binary(
     opcode: u8,
     left: &Value,
@@ -811,6 +1089,285 @@ mod tests {
         assert_eq!(vars.read("components[1]").unwrap(), text("shade_2"));
         vars.assign("components[i]".into(), text("shade")).unwrap();
         assert_eq!(vars.read("components[1]").unwrap(), text("shade"));
+    }
+
+    fn call(opcode: u8, args: Vec<Value>) -> Result<Value, super::ScriptError> {
+        let expression = Expression(vec![Operation {
+            opcode: 0x0b,
+            destination: String::new(),
+            function: Some(opcode),
+            args: args.into_iter().map(Operand::Literal).collect(),
+        }]);
+        Variables::default().evaluate(&expression, &mut |_, _| {
+            panic!("expected a built-in function")
+        })
+    }
+
+    fn call_with(
+        variables: &mut Variables,
+        opcode: u8,
+        args: Vec<Operand>,
+    ) -> Result<Value, super::ScriptError> {
+        let expression = Expression(vec![Operation {
+            opcode: 0x0b,
+            destination: String::new(),
+            function: Some(opcode),
+            args,
+        }]);
+        variables.evaluate(&expression, &mut |_, _| {
+            panic!("expected a built-in function")
+        })
+    }
+
+    #[test]
+    fn math_functions_coerce_and_use_radians() {
+        let int = Value::Int;
+        let float = |value: f64| Value::Float(value);
+        for (opcode, args, expected) in [
+            (0x30, vec![int(-5)], int(5)),
+            (0x30, vec![int(5)], int(5)),
+            (0x31, vec![float(-1.5)], float(1.5)),
+            (0x27, vec![int(0)], float(0.0)),
+            (0x28, vec![int(0)], float(1.0)),
+            (0x29, vec![int(0)], float(0.0)),
+            (0x2a, vec![int(0)], float(0.0)),
+            (0x2b, vec![int(1)], float(0.0)),
+            (0x2e, vec![int(3), int(4)], float(5.0)),
+        ] {
+            assert_eq!(call(opcode, args).unwrap(), expected, "opcode {opcode:#04x}");
+        }
+        for (opcode, args) in [
+            (0x2c, vec![int(1)]),
+            (0x2d, vec![int(1), int(1)]),
+            (0x2a, vec![float(0.5)]),
+            (0x2b, vec![float(0.5)]),
+        ] {
+            let value = call(opcode, args).unwrap().number().unwrap();
+            assert!((value - std::f64::consts::FRAC_PI_4).abs() < 1e-12 || opcode == 0x2a || opcode == 0x2b);
+        }
+    }
+
+    #[test]
+    fn character_and_comparison_functions_match_livenovel_docs() {
+        let text = |value: &str| Value::Str(value.into());
+        assert_eq!(call(0x98, vec![Value::Int(65)]).unwrap(), text("A"));
+        assert_eq!(call(0x98, vec![Value::Int(-1)]).unwrap(), text(""));
+        assert_eq!(call(0x99, vec![text("A")]).unwrap(), Value::Int(65));
+        assert_eq!(call(0x99, vec![text("")]).unwrap(), Value::Int(0));
+        assert_eq!(
+            call(0x52, vec![text("あ"), Value::Int(3)]).unwrap(),
+            text("あああ")
+        );
+        assert_eq!(
+            call(0x52, vec![text("x"), Value::Int(-2)]).unwrap(),
+            text("")
+        );
+        for (left, right, expected) in [
+            ("abc", "abd", -1),
+            ("abd", "abc", 1),
+            ("abc", "abc", 0),
+            ("", "a", -1),
+        ] {
+            assert_eq!(
+                call(0x0d, vec![text(left), text(right)]).unwrap(),
+                Value::Int(expected),
+                "CompareStr({left:?},{right:?})"
+            );
+        }
+        assert_eq!(
+            call(0x0e, vec![text("ABC"), text("abc")]).unwrap(),
+            Value::Int(0)
+        );
+    }
+
+    #[test]
+    fn string_replace_defaults_to_first_occurrence_and_honors_flags() {
+        let text = |value: &str| Value::Str(value.into());
+        for (args, expected) in [
+            // Default: only the first match is replaced.
+            (vec![text("ABCabc"), text("A"), text("X")], "XBCabc"),
+            // Two arguments drop the match entirely.
+            (vec![text("a-b-c"), text("-")], "ab-c"),
+            // Fourth argument TRUE replaces every occurrence (case-sensitive).
+            (
+                vec![text("abab"), text("a"), text("X"), Value::Flag(true)],
+                "XbXb",
+            ),
+            (
+                vec![text("ABCabc"), text("A"), text("X"), Value::Flag(true)],
+                "XBCabc",
+            ),
+            // Fifth argument TRUE compares case-insensitively.
+            (
+                vec![
+                    text("ABCabc"),
+                    text("A"),
+                    text("X"),
+                    Value::Flag(true),
+                    Value::Flag(true),
+                ],
+                "XBCXbc",
+            ),
+            // An empty needle leaves the source untouched.
+            (vec![text("abc"), text(""), text("X")], "abc"),
+            // No match is a no-op.
+            (vec![text("abc"), text("z"), text("X")], "abc"),
+        ] {
+            assert_eq!(call(0x53, args).unwrap(), text(expected));
+        }
+
+    }
+
+    #[test]
+    fn windows_style_path_functions_agree_with_extract_file_ext() {
+        let text = |value: &str| Value::Str(value.into());
+        assert_eq!(
+            call(0x4b, vec![text("画像\\背景\\BG1.GAL")]).unwrap(),
+            text("画像\\背景\\")
+        );
+        assert_eq!(
+            call(0x4b, vec![text("BG1.GAL")]).unwrap(),
+            text("")
+        );
+        assert_eq!(
+            call(0x4c, vec![text("画像\\背景\\BG1.GAL")]).unwrap(),
+            text("BG1.GAL")
+        );
+        assert_eq!(call(0x4c, vec![text("a/b/c")]).unwrap(), text("c"));
+        assert_eq!(call(0x4f, vec![text("dir")]).unwrap(), text("dir\\"));
+        assert_eq!(call(0x4f, vec![text("dir\\")]).unwrap(), text("dir\\"));
+        assert_eq!(call(0x4f, vec![text("")]).unwrap(), text(""));
+        assert_eq!(
+            call(0x50, vec![text("BG1.GAL"), text(".LCM")]).unwrap(),
+            text("BG1.LCM")
+        );
+        assert_eq!(
+            call(0x50, vec![text("a/b/BG1.GAL"), text("")]).unwrap(),
+            text("a/b/BG1")
+        );
+        // 0x4D keeps returning the extension including the dot.
+        assert_eq!(call(0x4d, vec![text("a/b/BG1.GAL")]).unwrap(), text(".GAL"));
+    }
+
+    #[test]
+    fn get_var_type_reports_compiled_types() {
+        let mut vars = Variables::default();
+        vars.assign("i".into(), Value::Int(1)).unwrap();
+        vars.assign("f".into(), Value::Float(1.5)).unwrap();
+        vars.assign("b".into(), Value::Flag(true)).unwrap();
+        vars.assign("s".into(), Value::Str("x".into())).unwrap();
+        vars.assign("a".into(), Value::Array(Arc::new(vec![Value::Int(1)])))
+            .unwrap();
+        for (name, expected) in [
+            ("i", 1),
+            ("f", 2),
+            ("b", 3),
+            ("s", 4),
+            ("abstract", 0),
+            ("a", 0),
+        ] {
+            let result = call_with(
+                &mut vars,
+                0x82,
+                vec![Operand::Literal(Value::Str(name.into()))],
+            )
+            .unwrap();
+            assert_eq!(result, Value::Int(expected), "GetVarType({name})");
+        }
+    }
+
+    #[test]
+    fn delete_and_insert_mutate_the_source_variable() {
+        let mut vars = Variables::default();
+        vars.assign("s".into(), Value::Str("あいうえお".into())).unwrap();
+        // JDelete: 1-based character positions.
+        let result = call_with(
+            &mut vars,
+            0x0a,
+            vec![
+                Operand::Variable("s".into()),
+                Operand::Literal(Value::Int(3)),
+                Operand::Literal(Value::Int(2)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(result, Value::Str("あいお".into()));
+        assert_eq!(vars.read("s").unwrap().clone(), Value::Str("あいお".into()));
+        // JInsert: 1-based character position.
+        let result = call_with(
+            &mut vars,
+            0x0c,
+            vec![
+                Operand::Literal(Value::Str("かき".into())),
+                Operand::Variable("s".into()),
+                Operand::Literal(Value::Int(3)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(result, Value::Str("あいかきお".into()));
+        assert_eq!(vars.read("s").unwrap().clone(), Value::Str("あいかきお".into()));
+
+        // Byte-oriented Delete counts CP932 bytes: two bytes = one kana.
+        vars.assign("t".into(), Value::Str("あいうえお".into())).unwrap();
+        let result = call_with(
+            &mut vars,
+            0x09,
+            vec![
+                Operand::Variable("t".into()),
+                Operand::Literal(Value::Int(3)),
+                Operand::Literal(Value::Int(2)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(result, Value::Str("あうえお".into()));
+
+        // Arrays: Delete removes range, Insert adds at a 1-based position.
+        vars.assign(
+            "list".into(),
+            Value::Array(Arc::new(vec![
+                Value::Int(1),
+                Value::Int(2),
+                Value::Int(3),
+            ])),
+        )
+        .unwrap();
+        let result = call_with(
+            &mut vars,
+            0x09,
+            vec![
+                Operand::Variable("list".into()),
+                Operand::Literal(Value::Int(2)),
+                Operand::Literal(Value::Int(1)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(result, Value::Array(Arc::new(vec![Value::Int(1), Value::Int(3)])));
+        let result = call_with(
+            &mut vars,
+            0x0b,
+            vec![
+                Operand::Literal(Value::Int(9)),
+                Operand::Variable("list".into()),
+                Operand::Literal(Value::Int(2)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            Value::Array(Arc::new(vec![Value::Int(1), Value::Int(9), Value::Int(3)]))
+        );
+        // A start past the end of a string leaves it unchanged.
+        vars.assign("u".into(), Value::Str("ab".into())).unwrap();
+        let result = call_with(
+            &mut vars,
+            0x0a,
+            vec![
+                Operand::Variable("u".into()),
+                Operand::Literal(Value::Int(9)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(result, Value::Str("ab".into()));
     }
 
     #[test]

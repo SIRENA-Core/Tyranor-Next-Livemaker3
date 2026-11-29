@@ -220,6 +220,12 @@ pub struct ChoiceMenuRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
     pub text: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub checked: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug)]
@@ -275,6 +281,7 @@ struct MenuInput {
     click: String,
     hidden: Vec<bool>,
     disabled: Vec<bool>,
+    checked: Vec<bool>,
 }
 
 struct PresentedTextInput {
@@ -757,7 +764,7 @@ impl Vm {
         dependencies: &mut WaitDependencies,
     ) -> Result<Value, ScriptError> {
         let objects = &mut self.objects;
-        let audio = &self.audio;
+        let audio = &mut self.audio;
         let menus = &mut self.menus;
         let text = &self.scene.text;
         let resources = &self.text_resources;
@@ -765,6 +772,7 @@ impl Vm {
         let images = &self.image_sizes;
         let history_limits = &mut self.history_limits;
         let random_state = &mut self.random_state;
+        let history_count = self.history_count;
         self.variables
             .evaluate(expression, &mut |opcode, args| match (opcode, args) {
                 (0x02, [name, property]) => {
@@ -890,7 +898,47 @@ impl Vm {
                             .unwrap_or_default(),
                     ))
                 }
-                (0x8e, [_]) => Ok(Value::Int(0)),
+                // SetProp: same semantics as the 0x12 command, reports success.
+                (0x03, [name, property, value]) => {
+                    let name = name.string()?;
+                    let property = property_index(property)?;
+                    let integer = value.integer()?;
+                    let truth = value.truth()?;
+                    let Some(object) = objects.get_mut(&name) else {
+                        return Ok(Value::Flag(false));
+                    };
+                    if object.kind == ObjectKind::Sound {
+                        match property {
+                            VOLUME => audio.set_volume(&name, volume_percent(integer)),
+                            REPEAT => audio.set_repeat(&name, truth),
+                            _ => {}
+                        }
+                    }
+                    object.set_property(property, value.clone());
+                    Ok(Value::Flag(true))
+                }
+                // Menu check state (0x18 GetCheck / 0x19 SetCheck).
+                (0x18, [name, choice]) => {
+                    let name = name.string()?;
+                    let checked = menus
+                        .get(&name)
+                        .and_then(|menu| menu_choice_index(menu, choice))
+                        .and_then(|index| menus.get(&name).map(|menu| menu.checked[index]))
+                        .unwrap_or(false);
+                    Ok(Value::Flag(checked))
+                }
+                (0x19, [name, choice, flag]) => {
+                    let name = name.string()?;
+                    let flag = flag.truth()?;
+                    if let Some(menu) = menus.get_mut(&name) {
+                        if let Some(index) = menu_choice_index(menu, choice) {
+                            menu.checked[index] = flag;
+                        }
+                    }
+                    Ok(Value::Flag(flag))
+                }
+                // GetHistoryCount: number of message pages committed so far.
+                (0x8e, [] | [_]) => Ok(Value::Int(history_count)),
                 (0x8f, [name]) => Ok(Value::Int(
                     history_limits.get(&name.string()?).copied().unwrap_or(0),
                 )),
@@ -1134,7 +1182,7 @@ impl Vm {
                             _ => {}
                         }
                     }
-                    object.set_property(property, value);
+                    object.set_property(property, value.clone());
                 }
             }
             Command::DeleteObject(expression) => {
@@ -1495,6 +1543,7 @@ impl Vm {
                 click,
                 hidden: vec![false; count],
                 disabled: vec![false; count],
+                checked: vec![false; count],
             },
         );
         Ok(())
@@ -1535,6 +1584,7 @@ impl Vm {
                     row: layout.rows.len(),
                     index: (!menu.disabled[index]).then_some(scene_index),
                     text: choice.clone(),
+                    checked: menu.checked[index],
                 });
             }
             if menu.disabled[index] {
@@ -2845,6 +2895,7 @@ mod tests {
                 choices: ["Hidden", "Leave", "Browse"].map(String::from).to_vec(),
                 hidden: vec![true, false, false],
                 disabled: vec![false; 3],
+                checked: vec![false; 3],
                 preview: None,
                 click: String::new(),
             },
@@ -3030,5 +3081,241 @@ mod tests {
             ])
         );
         assert_eq!(vm.variables.read("@TickCount").unwrap(), Value::Int(40));
+    }
+
+    fn program_vm(commands: Vec<Command>) -> Vm {
+        let instructions = commands
+            .into_iter()
+            .enumerate()
+            .map(|(line, command)| Instruction {
+                opcode: 0,
+                line: line as u32,
+                indent: 0,
+                muted: false,
+                not_update: false,
+                command,
+            })
+            .collect();
+        let mut vm = Vm::new("start.lsb").unwrap();
+        vm.set_screen_size(640, 480).unwrap();
+        vm.scripts.insert(
+            "start.lsb".into(),
+            Script::Loaded(Arc::new(Program {
+                version: 117,
+                flags: 0,
+                instructions,
+                labels: HashMap::new(),
+                warnings: Vec::new(),
+            })),
+        );
+        vm
+    }
+
+    fn text_command(words: Vec<Word>) -> Command {
+        Command::Text {
+            text: words,
+            target: string("box"),
+            history: number(0),
+            wait: number(0),
+            stop_event: number(0),
+        }
+    }
+
+    fn instruction(command: Command) -> Instruction {
+        Instruction {
+            opcode: 0,
+            line: 0,
+            indent: 0,
+            muted: false,
+            not_update: false,
+            command,
+        }
+    }
+
+    #[test]
+    fn reset_commands_jump_to_the_target_page() {
+        let target = || Target {
+            path: String::new(),
+            line: 3,
+        };
+        let mut vm = program_vm(vec![
+            Command::Box(BTreeMap::from([
+                (1, string("panel")),
+                (6, number(100)),
+                (7, number(50)),
+                (9, number(0xff00)),
+            ])),
+            Command::Reset {
+                target: target(),
+                all_clear: false,
+                full: false,
+            },
+            text_command(vec![Word::Text("skipped".into())]),
+            Command::Label("after".into()),
+            text_command(vec![Word::Text("reached".into())]),
+            Command::Terminate,
+        ]);
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text, "reached");
+        assert!(vm.objects.contains_key("panel"), "PCReset keeps components");
+
+        // A full Reset starts from the label but drops every component and variable.
+        let mut vm = program_vm(vec![
+            Command::Label("start".into()),
+            Command::Terminate,
+            Command::Label("target".into()),
+        ]);
+        vm.variables.assign("hp".into(), Value::Int(5)).unwrap();
+        vm.execute(&instruction(Command::Box(BTreeMap::from([
+            (1, string("panel")),
+            (6, number(10)),
+            (7, number(10)),
+            (9, number(0xff00)),
+        ]))))
+        .unwrap();
+        assert!(vm.objects.contains_key("panel"));
+        vm.execute(&instruction(Command::Reset {
+            target: Target {
+                path: String::new(),
+                line: 2,
+            },
+            all_clear: true,
+            full: true,
+        }))
+        .unwrap();
+        assert!(vm.objects.is_empty());
+        assert!(vm.variables.read("hp").is_err());
+        assert_eq!(vm.variables.read("@ScrWidth").unwrap(), Value::Int(640));
+        assert_eq!(vm.frame.pc, 2);
+    }
+
+    #[test]
+    fn warnings_are_deduplicated_and_attached_to_scenes() {
+        let mut vm = program_vm(vec![
+            Command::Ignored("warning one"),
+            Command::Ignored("warning two"),
+            Command::Ignored("warning one"),
+            text_command(vec![Word::Text("done".into())]),
+            Command::Terminate,
+        ]);
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text, "done");
+        assert_eq!(scene.warnings, ["warning one", "warning two"]);
+        assert!(scene.finished);
+    }
+
+    #[test]
+    fn tpword_degradation_skips_history_and_unsupported_words() {
+        let mut vm = program_vm(vec![
+            text_command(vec![
+                Word::Text("A".into()),
+                Word::Unsupported("inline image"),
+                Word::Text("B".into()),
+                Word::Div {
+                    align: 1,
+                    padleft: 2,
+                    padright: 0,
+                    noheight: 0,
+                },
+                Word::Indent,
+                Word::History("h".into()),
+                Word::Text("C".into()),
+            ]),
+            Command::Terminate,
+        ]);
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text, "AB C");
+        assert!(scene
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("inline image ignored")));
+    }
+
+    #[test]
+    fn committed_pages_drive_get_history_count() {
+        let count = function(0x8e, vec![]);
+        let mut vm = program_vm(vec![
+            text_command(vec![
+                Word::Text("one".into()),
+                Word::Page,
+                Word::Text("two".into()),
+            ]),
+            Command::Terminate,
+        ]);
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text, "one");
+        assert_eq!(vm.eval(&count).unwrap(), Value::Int(1));
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text, "two");
+        assert_eq!(vm.eval(&count).unwrap(), Value::Int(2));
+    }
+
+    #[test]
+    fn setprop_and_menu_check_functions_mirror_command_semantics() {
+        let mut vm = program_vm(vec![Command::Terminate]);
+        vm.execute(&instruction(Command::Box(BTreeMap::from([
+            (1, string("panel")),
+            (6, number(100)),
+            (7, number(50)),
+            (9, number(0xff00)),
+        ]))))
+        .unwrap();
+        let set = function(
+            0x03,
+            vec![
+                Value::Str("panel".into()),
+                Value::Str("WIDTH".into()),
+                Value::Int(123),
+            ],
+        );
+        assert_eq!(vm.eval(&set).unwrap(), Value::Flag(true));
+        assert_eq!(vm.objects["panel"].number(6, 0), 123);
+        let missing = function(
+            0x03,
+            vec![
+                Value::Str("absent".into()),
+                Value::Str("WIDTH".into()),
+                Value::Int(1),
+            ],
+        );
+        assert_eq!(vm.eval(&missing).unwrap(), Value::Flag(false));
+
+        vm.open_menu(
+            &BTreeMap::from([
+                (1, string("route")),
+                (0x33, string("Home\nPier")),
+                (0x49, string("selected.lsb")),
+            ]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            vm.eval(&function(
+                0x18,
+                vec![Value::Str("route".into()), Value::Int(1)]
+            ))
+            .unwrap(),
+            Value::Flag(false)
+        );
+        assert_eq!(
+            vm.eval(&function(
+                0x19,
+                vec![
+                    Value::Str("route".into()),
+                    Value::Int(1),
+                    Value::Flag(true)
+                ]
+            ))
+            .unwrap(),
+            Value::Flag(true)
+        );
+        assert_eq!(
+            vm.eval(&function(
+                0x18,
+                vec![Value::Str("route".into()), Value::Int(1)]
+            ))
+            .unwrap(),
+            Value::Flag(true)
+        );
     }
 }
