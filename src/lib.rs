@@ -184,7 +184,8 @@ fn image_dimensions(archive: &mut Archive, path: &str) -> Result<(u32, u32, u32)
         return Ok((width, height, 1));
     }
     let (width, height) = gal::dimensions(&raw)?;
-    let frames = gal::frame_count(&raw)?;
+    // An unsupported frame table degrades to a static image instead of hiding it.
+    let frames = gal::frame_count(&raw).unwrap_or(1);
     Ok((width, height, frames))
 }
 
