@@ -29,6 +29,7 @@ const CALL_LIMIT: usize = 64;
 const CHOICE_LIMIT: usize = 64;
 const OBJECT_LIMIT: usize = 256;
 const TIMED_FRAME_LIMIT: usize = 64;
+const WARNING_LIMIT: usize = 64;
 const TIMED_DURATION_LIMIT_MS: u64 = 300_000;
 const TIMER_QUANTUM_MS: u64 = 15;
 const TIMER_DELAY: usize = 0x1b;
@@ -91,6 +92,9 @@ pub struct Scene {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub audio_events: Vec<AudioEvent>,
     pub audio_sequence: u64,
+    /// Non-fatal degradation diagnostics, deduplicated and stable for replay.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub finished: bool,
 }
 
@@ -114,6 +118,10 @@ pub struct ImageLayer {
     pub top: i32,
     #[serde(skip_serializing_if = "opaque")]
     pub opacity: u8,
+    /// Clip rectangle `[left, top, width, height]` in scene coordinates.
+    /// Also used by tiled surfaces and (later) Flip transition frames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip: Option<[i32; 4]>,
     #[serde(flatten)]
     pub content: LayerContent,
 }
@@ -216,6 +224,12 @@ pub struct ChoiceMenuRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
     pub text: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub checked: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug)]
@@ -258,6 +272,8 @@ struct TextRun {
     clear_before: bool,
     wait_at_end: bool,
     target: String,
+    /// Whether this page has produced visible text since the last commit.
+    wrote: bool,
 }
 
 #[derive(Debug)]
@@ -269,6 +285,7 @@ struct MenuInput {
     click: String,
     hidden: Vec<bool>,
     disabled: Vec<bool>,
+    checked: Vec<bool>,
 }
 
 struct PresentedTextInput {
@@ -284,6 +301,7 @@ enum ObjectKind {
     Image,
     Message,
     Caption,
+    CgCaption,
     Button,
     Edit,
     Tile,
@@ -292,7 +310,10 @@ enum ObjectKind {
     Sound,
     Timer,
     Motion,
+    Slider,
+    Gauge,
     Scrollbar,
+    Memo,
     Cabinet,
 }
 
@@ -343,6 +364,13 @@ impl Object {
 
     fn source(&self) -> Option<&str> {
         match self.properties.get(&3) {
+            Some(Value::Str(path)) if !path.is_empty() => Some(path),
+            _ => None,
+        }
+    }
+
+    fn thumb_source(&self) -> Option<&str> {
+        match self.properties.get(&THUMB_SOURCE) {
             Some(Value::Str(path)) if !path.is_empty() => Some(path),
             _ => None,
         }
@@ -438,6 +466,12 @@ pub struct Vm {
     clock_ms: u64,
     random_state: u32,
     sequence: usize,
+    /// Project settings re-applied after a full Reset.
+    project_values: Vec<(String, Value)>,
+    /// Non-fatal degradation diagnostics (deduplicated, replay-stable).
+    warnings: Vec<String>,
+    /// Number of message pages committed to the on-screen backlog.
+    history_count: i32,
     failed: bool,
 }
 
@@ -445,20 +479,7 @@ impl Vm {
     pub fn new(entry: &str) -> Result<Self, ScriptError> {
         let entry = key(entry).map_err(fail)?;
         let mut variables = Variables::default();
-        for name in ["@KeyPush", "@KeyClick", "@KeyRepeat"] {
-            variables.assign(name.into(), Value::Array(Arc::new(Vec::new())))?;
-        }
-        for name in [
-            "@LClick",
-            "@RClick",
-            "@HistoryCount",
-            "@ParamCount",
-            "@StackCount",
-            "@TickCount",
-        ] {
-            variables.assign(name.into(), Value::Int(0))?;
-        }
-        variables.assign("@ParamStr".into(), Value::Array(Arc::new(Vec::new())))?;
+        init_variables(&mut variables)?;
         Ok(Self {
             scripts: HashMap::new(),
             previews: HashMap::new(),
@@ -480,8 +501,22 @@ impl Vm {
             clock_ms: 0,
             random_state: 1,
             sequence: 0,
+            project_values: Vec::new(),
+            warnings: Vec::new(),
+            history_count: 0,
             failed: false,
         })
+    }
+
+    /// Record a non-fatal diagnostic once. Messages carry no timestamps so input
+    /// history replay produces byte-identical scenes.
+    fn warn(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        if self.warnings.len() < WARNING_LIMIT
+            && !self.warnings.iter().any(|existing| *existing == message)
+        {
+            self.warnings.push(message);
+        }
     }
 
     pub fn insert_preview_menu(
@@ -522,6 +557,14 @@ impl Vm {
             ProjectValue::Flag(value) => Value::Flag(value),
             ProjectValue::String(value) => Value::Str(value),
         };
+        match self
+            .project_values
+            .iter_mut()
+            .find(|(existing, _)| existing == name)
+        {
+            Some((_, stored)) => *stored = value.clone(),
+            None => self.project_values.push((name.to_owned(), value.clone())),
+        }
         self.variables.assign(name.into(), value)
     }
 
@@ -630,22 +673,35 @@ impl Vm {
         self.scene.audio = self.audio.loops();
         self.scene.audio_events = std::mem::take(&mut self.audio.events);
         self.scene.audio_sequence = self.audio.sequence;
+        self.scene.warnings = self.warnings.clone();
         Ok(&self.scene)
     }
 
     fn program(&mut self, path: &str) -> Result<Arc<Program>, ScriptError> {
-        let script = self
-            .scripts
-            .get_mut(path)
-            .ok_or_else(|| fail(format!("missing compiled script {path:?}")))?;
-        if let Script::Unloaded(bytes) = script {
-            let program = Program::parse(bytes).map_err(|err| fail(format!("{path}: {err}")))?;
-            *script = Script::Loaded(Arc::new(program));
-        }
-        let Script::Loaded(program) = script else {
-            unreachable!()
+        let warnings = {
+            let script = self
+                .scripts
+                .get_mut(path)
+                .ok_or_else(|| fail(format!("missing compiled script {path:?}")))?;
+            if let Script::Unloaded(bytes) = script {
+                let mut program =
+                    Program::parse(bytes).map_err(|err| fail(format!("{path}: {err}")))?;
+                let warnings = std::mem::take(&mut program.warnings);
+                *script = Script::Loaded(Arc::new(program));
+                Some(warnings)
+            } else {
+                None
+            }
         };
-        Ok(Arc::clone(program))
+        if let Some(warnings) = warnings {
+            for warning in warnings {
+                self.warn(warning);
+            }
+        }
+        match self.scripts.get(path) {
+            Some(Script::Loaded(program)) => Ok(Arc::clone(program)),
+            _ => unreachable!(),
+        }
     }
 
     fn run(&mut self) -> Result<(), ScriptError> {
@@ -723,7 +779,7 @@ impl Vm {
         dependencies: &mut WaitDependencies,
     ) -> Result<Value, ScriptError> {
         let objects = &mut self.objects;
-        let audio = &self.audio;
+        let audio = &mut self.audio;
         let menus = &mut self.menus;
         let text = &self.scene.text;
         let resources = &self.text_resources;
@@ -731,8 +787,11 @@ impl Vm {
         let images = &self.image_sizes;
         let history_limits = &mut self.history_limits;
         let random_state = &mut self.random_state;
-        self.variables
-            .evaluate(expression, &mut |opcode, args| match (opcode, args) {
+        let history_count = self.history_count;
+        let mut notes: Vec<&'static str> = Vec::new();
+        let result = self.variables.evaluate(
+            expression,
+            &mut |opcode, args| match (opcode, args) {
                 (0x02, [name, property]) => {
                     let name = name.string()?;
                     let index = property_index(property)?;
@@ -856,7 +915,54 @@ impl Vm {
                             .unwrap_or_default(),
                     ))
                 }
-                (0x8e, [_]) => Ok(Value::Int(0)),
+                // SetProp: same semantics as the 0x12 command, reports success.
+                (0x03, [name, property, value]) => {
+                    let name = name.string()?;
+                    let property = property_index(property)?;
+                    let integer = value.integer()?;
+                    let truth = value.truth()?;
+                    let Some(object) = objects.get_mut(&name) else {
+                        return Ok(Value::Flag(false));
+                    };
+                    if object.kind == ObjectKind::Sound {
+                        match property {
+                            VOLUME => audio.set_volume(&name, volume_percent(integer)),
+                            REPEAT => audio.set_repeat(&name, truth),
+                            _ => {}
+                        }
+                    }
+                    object.set_property(property, value.clone());
+                    Ok(Value::Flag(true))
+                }
+                // Menu check state (0x18 GetCheck / 0x19 SetCheck).
+                (0x18, [name, choice]) => {
+                    let name = name.string()?;
+                    let checked = menus
+                        .get(&name)
+                        .and_then(|menu| menu_choice_index(menu, choice))
+                        .and_then(|index| menus.get(&name).map(|menu| menu.checked[index]))
+                        .unwrap_or(false);
+                    Ok(Value::Flag(checked))
+                }
+                (0x19, [name, choice, flag]) => {
+                    let name = name.string()?;
+                    let flag = flag.truth()?;
+                    if let Some(menu) = menus.get_mut(&name) {
+                        if let Some(index) = menu_choice_index(menu, choice) {
+                            menu.checked[index] = flag;
+                        }
+                    }
+                    Ok(Value::Flag(flag))
+                }
+                (0x2f, [name, choice]) => {
+                    let name = name.string()?;
+                    let index = menus
+                        .get(&name)
+                        .and_then(|menu| menu_choice_index(menu, choice));
+                    Ok(Value::Int(index.map_or(-1, |index| index as i32)))
+                }
+                // GetHistoryCount: number of message pages committed so far.
+                (0x8e, [] | [_]) => Ok(Value::Int(history_count)),
                 (0x8f, [name]) => Ok(Value::Int(
                     history_limits.get(&name.string()?).copied().unwrap_or(0),
                 )),
@@ -865,13 +971,45 @@ impl Vm {
                     history_limits.insert(name.string()?, count);
                     Ok(Value::Int(count))
                 }
+                // Desktop/system functions that cannot work in this runtime degrade
+                // to a warning plus a safe return value instead of killing the scene.
+                (0x89, _) => {
+                    notes.push("SaveScreen (0x89) is not supported; screenshot skipped");
+                    Ok(Value::Flag(false))
+                }
+                (0x87, _) => {
+                    notes.push("OpenUrl (0x87) is not supported; URL ignored");
+                    Ok(Value::Empty)
+                }
+                (0x7d, _) => {
+                    notes.push("SetWallPaper (0x7D) is not supported; ignored");
+                    Ok(Value::Flag(false))
+                }
+                // Original save-slot UI is unavailable; report an empty caption list.
+                (0x1b, _) => {
+                    notes.push("GetSaveCaption (0x1B) needs the original save UI; ignored");
+                    Ok(Value::Str(String::new()))
+                }
+                (0x86, _) => {
+                    notes.push("ListSaveCaption (0x86) needs the original save UI; ignored");
+                    Ok(Value::Array(Arc::new(Vec::new())))
+                }
+                (0x94..=0x96, _) => {
+                    notes.push("File dialogs (0x94-0x96) are not supported; ignored");
+                    Ok(Value::Flag(false))
+                }
                 _ => database.evaluate(opcode, args, resources)?.ok_or_else(|| {
                     fail(format!(
                         "unsupported expression function {opcode:#04x} with {} operands",
                         args.len()
                     ))
                 }),
-            })
+            },
+        );
+        for note in notes {
+            self.warn(note);
+        }
+        result
     }
 
     fn condition(&mut self, expression: &Expression, default: bool) -> Result<bool, ScriptError> {
@@ -939,6 +1077,18 @@ impl Vm {
             }
             Command::Caption(props) => {
                 self.make_object(ObjectKind::Caption, props)?;
+            }
+            Command::CgCaption(props) => {
+                self.make_object(ObjectKind::CgCaption, props)?;
+            }
+            Command::Memo(props) => {
+                self.make_object(ObjectKind::Memo, props)?;
+            }
+            Command::Slider(props) => {
+                self.make_object(ObjectKind::Slider, props)?;
+            }
+            Command::Gauge(props) => {
+                self.make_object(ObjectKind::Gauge, props)?;
             }
             Command::Button(props) => {
                 self.make_object(ObjectKind::Button, props)?;
@@ -1100,7 +1250,7 @@ impl Vm {
                             _ => {}
                         }
                     }
-                    object.set_property(property, value);
+                    object.set_property(property, value.clone());
                 }
             }
             Command::DeleteObject(expression) => {
@@ -1127,6 +1277,7 @@ impl Vm {
                     clear_before: false,
                     wait_at_end,
                     target,
+                    wrote: false,
                 };
                 if !instruction.not_update {
                     self.update_background();
@@ -1183,7 +1334,13 @@ impl Vm {
                 let targets = self.object_names(targets)?;
                 self.cabinet(instruction.opcode == 60, name, invert, &targets)?;
             }
-            Command::Unsupported => return Err(fail("opcode execution is outside this player")),
+            Command::Ignored(reason) => self.warn(*reason),
+            Command::Directive => {}
+            Command::Reset {
+                target,
+                all_clear,
+                full,
+            } => self.reset(target, *all_clear, *full)?,
         }
         if !instruction.not_update {
             self.update_background();
@@ -1351,7 +1508,7 @@ impl Vm {
                 wait_deadline: None,
             },
         );
-        let saved_result = self.variables.take("@Result");
+        let saved_result = self.variables.read("@Result").unwrap_or_default();
         let saved_sender = self.variables.read("@Sender").unwrap_or_default();
         self.calls.push((caller, saved_result, saved_sender));
         self.variables.enter_frame();
@@ -1376,7 +1533,7 @@ impl Vm {
 
     fn return_from_script(&mut self) -> Result<(), ScriptError> {
         if let Some((caller, previous_result, previous_sender)) = self.calls.pop() {
-            let result = self.variables.take("@Result");
+            let result = self.variables.read("@Result").unwrap_or_default();
             self.variables.leave_frame();
             self.variables
                 .assign("@Result".to_owned(), previous_result)?;
@@ -1454,6 +1611,7 @@ impl Vm {
                 click,
                 hidden: vec![false; count],
                 disabled: vec![false; count],
+                checked: vec![false; count],
             },
         );
         Ok(())
@@ -1494,6 +1652,7 @@ impl Vm {
                     row: layout.rows.len(),
                     index: (!menu.disabled[index]).then_some(scene_index),
                     text: choice.clone(),
+                    checked: menu.checked[index],
                 });
             }
             if menu.disabled[index] {
@@ -1834,73 +1993,126 @@ impl Vm {
     }
 
     fn update_background(&mut self) {
-        let mut layers: Vec<_> = self
+        let mut layers: Vec<(i32, usize, Vec<ImageLayer>, bool)> = self
             .objects
             .iter()
             .filter_map(|(name, object)| {
                 if self.presented_text_input.as_ref().is_some_and(|input| {
                     component_root(&self.objects, name) == Some(input.root.as_str())
-                }) {
+                }) || !visible_on_primary(&self.objects, name)
+                {
                     return None;
                 }
-                let content = object.layer_content()?;
-                visible_on_primary(&self.objects, name).then_some((name, object, content))
+                let (left, top) = object_position(&self.objects, name, 0);
+                let object_layers = match object.kind {
+                    ObjectKind::Tile => tile_layers(object, left, top),
+                    ObjectKind::Slider | ObjectKind::Gauge | ObjectKind::Scrollbar => {
+                        bar_layers(object, left, top, object.kind)
+                    }
+                    _ => object
+                        .layer_content()
+                        .map(|content| ImageLayer {
+                            left,
+                            top,
+                            opacity: object.number(0x0c, 255).clamp(0, 255) as u8,
+                            clip: None,
+                            content,
+                        })
+                        .into_iter()
+                        .collect(),
+                };
+                if object_layers.is_empty() {
+                    return None;
+                }
+                let promotable = object.parent().is_empty()
+                    && !self.objects.values().any(|child| {
+                        child.kind == ObjectKind::Message && child.parent() == name.as_str()
+                    });
+                Some((
+                    object.number(0x0d, 0),
+                    object.sequence,
+                    object_layers,
+                    promotable,
+                ))
             })
             .collect();
-        layers.sort_unstable_by_key(|(_, object, _)| (object.number(0x0d, 0), object.sequence));
+        layers.sort_unstable_by_key(|(priority, sequence, _, _)| (*priority, *sequence));
         self.scene.background = None;
         self.scene.image_layers.clear();
-        for (index, (name, object, content)) in layers.into_iter().enumerate() {
-            let (left, top) = object_position(&self.objects, name, 0);
-            let opacity = object.number(0x0c, 255).clamp(0, 255) as u8;
-            if index == 0
-                && opacity == 255
-                && left == 0
-                && top == 0
-                && object.parent().is_empty()
-                && !self.objects.values().any(|child| {
-                    child.kind == ObjectKind::Message && child.parent() == name.as_str()
-                })
-            {
-                if let LayerContent::Image { source } = content {
-                    self.scene.background = Some(source);
-                    continue;
+        for (_, _, object_layers, promotable) in layers {
+            for layer in object_layers {
+                if promotable
+                    && self.scene.image_layers.is_empty()
+                    && self.scene.background.is_none()
+                    && layer.opacity == 255
+                    && layer.left == 0
+                    && layer.top == 0
+                    && layer.clip.is_none()
+                {
+                    if let LayerContent::Image { source } = &layer.content {
+                        self.scene.background = Some(source.clone());
+                        continue;
+                    }
                 }
+                self.scene.image_layers.push(layer);
             }
-            self.scene.image_layers.push(ImageLayer {
-                left,
-                top,
-                opacity,
-                content,
-            });
         }
     }
 
     fn update_messages(&mut self) {
-        let Some(messages) = &mut self.scene.message_layers else {
-            return;
-        };
         let mut objects: Vec<_> = self
             .objects
             .iter()
-            .filter(|(_, object)| object.kind == ObjectKind::Message)
+            .filter(|(_, object)| match object.kind {
+                ObjectKind::Message | ObjectKind::Memo | ObjectKind::CgCaption => true,
+                // The root caption is the scene title, not an on-screen label.
+                ObjectKind::Caption => !object.parent().is_empty(),
+                _ => false,
+            })
             .collect();
         objects.sort_unstable_by_key(|(_, object)| (object.number(0x0d, 0), object.sequence));
+        if objects.is_empty() {
+            if let Some(messages) = &mut self.scene.message_layers {
+                messages.clear();
+            }
+            return;
+        }
+        let messages = self.scene.message_layers.get_or_insert_with(Vec::new);
         messages.clear();
         for (name, object) in objects {
             let (x, y) = object_position(&self.objects, name, 0);
-            let parent = self.objects.get(object.parent());
-            let parent_width = parent.map_or(self.scene.canvas_width, |parent| {
-                parent.number(6, self.scene.canvas_width)
-            });
-            let parent_height = parent.map_or(self.scene.canvas_height, |parent| {
-                parent.number(7, self.scene.canvas_height)
-            });
-            let width = object.number(6, parent_width.saturating_sub(object.number(4, 0)));
-            let height = object.number(7, parent_height.saturating_sub(object.number(5, 0)));
+            let text = if object.kind == ObjectKind::Message {
+                object.message_text.clone()
+            } else {
+                property_string(&object.properties, TEXT).unwrap_or_default()
+            };
+            let (width, height) = if object.kind == ObjectKind::Message {
+                let parent = self.objects.get(object.parent());
+                let parent_width = parent.map_or(self.scene.canvas_width, |parent| {
+                    parent.number(6, self.scene.canvas_width)
+                });
+                let parent_height = parent.map_or(self.scene.canvas_height, |parent| {
+                    parent.number(7, self.scene.canvas_height)
+                });
+                let width =
+                    object.number(6, parent_width.saturating_sub(object.number(4, 0)));
+                let height =
+                    object.number(7, parent_height.saturating_sub(object.number(5, 0)));
+                (width, height)
+            } else {
+                let width = object
+                    .number(6, 0)
+                    .max(0)
+                    .max(self.scene.canvas_width.saturating_sub(x));
+                let height = object
+                    .number(7, 0)
+                    .max(0)
+                    .max(self.scene.canvas_height.saturating_sub(y));
+                (width, height)
+            };
             messages.push(MessageLayer {
                 name: name.clone(),
-                text: object.message_text.clone(),
+                text,
                 x,
                 y,
                 width,
@@ -2103,6 +2315,72 @@ impl Vm {
         Ok(())
     }
 
+    /// Count one message page as committed (drives GetHistoryCount).
+    fn commit_history(&mut self) -> Result<(), ScriptError> {
+        self.history_count = self.history_count.saturating_add(1);
+        self.variables
+            .assign("@HistoryCount".into(), Value::Int(self.history_count))
+    }
+
+    /// PCReset (0x28) / Reset (0x29). Both jump to the target page; `full` (0x29)
+    /// drops every component, variable and stack frame, while `all_clear` (either
+    /// opcode) only drops the call stack and its local variable frames.
+    fn reset(
+        &mut self,
+        target: &Target,
+        all_clear: bool,
+        full: bool,
+    ) -> Result<(), ScriptError> {
+        let (path, pc) = self.destination(target)?;
+        if full {
+            self.calls.clear();
+            self.variables.clear();
+            self.objects.clear();
+            self.menus.clear();
+            self.timers.clear();
+            self.motions.clear();
+            self.presented_menu = None;
+            self.presented_text_input = None;
+            self.audio.stop_all();
+            self.scene.title = None;
+            self.scene.text.clear();
+            self.scene.message_layers = None;
+            self.scene.image_layers.clear();
+            self.scene.background = None;
+            self.scene.choices.clear();
+            self.scene.choice_images.clear();
+            self.scene.choice_menu = None;
+            self.scene.timed_frames.clear();
+            self.history_count = 0;
+            init_variables(&mut self.variables)?;
+            for (name, value) in self.project_values.clone() {
+                self.variables.assign(name, value)?;
+            }
+            self.variables.assign(
+                "@ScrWidth".into(),
+                Value::Int(self.scene.canvas_width),
+            )?;
+            self.variables.assign(
+                "@ScrHeight".into(),
+                Value::Int(self.scene.canvas_height),
+            )?;
+            self.frame.args = Arc::new(Vec::new());
+            self.frame.result.clear();
+            self.set_arguments()?;
+        } else if all_clear {
+            self.calls.clear();
+            self.variables.clear_frames();
+            self.set_arguments()?;
+        }
+        self.frame.path = path;
+        self.frame.pc = pc;
+        self.frame.branches.clear();
+        self.frame.writing = None;
+        self.frame.pending_callback = None;
+        self.frame.wait_deadline = None;
+        Ok(())
+    }
+
     fn write(&mut self, mut run: TextRun, text: &[Word]) -> Result<bool, ScriptError> {
         if run.clear_before {
             self.clear_text(&run.target);
@@ -2116,15 +2394,29 @@ impl Vm {
                 word => word,
             };
             match word {
-                Word::Text(value) => self.append_text(&run.target, value)?,
+                Word::Text(value) => {
+                    self.append_text(&run.target, value)?;
+                    run.wrote = true;
+                }
                 Word::Variable(name) => {
                     let value = self.variables.read(name)?.string()?;
                     self.append_text(&run.target, &value)?;
+                    run.wrote = true;
                 }
-                Word::Line => self.append_text(&run.target, "\n")?,
-                Word::Clear => self.clear_text(&run.target),
+                Word::Line => {
+                    self.append_text(&run.target, "\n")?;
+                    run.wrote = true;
+                }
+                Word::Clear => {
+                    self.clear_text(&run.target);
+                    run.wrote = false;
+                }
                 Word::Page if self.scene.text.is_empty() => {}
                 Word::Page | Word::Pause => {
+                    if run.wrote {
+                        self.commit_history()?;
+                        run.wrote = false;
+                    }
                     run.clear_before = matches!(word, Word::Page);
                     if run.next == text.len() {
                         run.wait_at_end = false;
@@ -2152,13 +2444,27 @@ impl Vm {
                     }
                 }
                 Word::Event(_) => {}
-                Word::Conditional(_, _) => {
-                    return Err(fail("targeted text is outside this player"))
+                // History-only glyphs (0x0A) must never leak into the main box.
+                // The variable is still resolved so malformed names stay diagnosable.
+                Word::History(name) => {
+                    let _ = self.variables.read(name).ok();
                 }
+                // Row attributes and undent have no glyph of their own; keep the run.
+                Word::Div { .. } | Word::Undent => {}
+                Word::Indent => {
+                    // Approximate indentation with a space until layout support exists.
+                    self.append_text(&run.target, " ")?;
+                    run.wrote = true;
+                }
+                Word::Conditional(_, _) => {}
                 Word::Unsupported(feature) => {
-                    return Err(fail(format!("TpWord {feature} is outside this player")))
+                    self.warn(format!("TpWord {feature} ignored in message text"));
                 }
             }
+        }
+        if run.wrote {
+            self.commit_history()?;
+            run.wrote = false;
         }
         if run.wait_at_end {
             run.wait_at_end = false;
@@ -2191,6 +2497,211 @@ impl Vm {
         }
         Ok(())
     }
+}
+
+fn init_variables(variables: &mut Variables) -> Result<(), ScriptError> {
+    for name in ["@KeyPush", "@KeyClick", "@KeyRepeat"] {
+        variables.assign(name.into(), Value::Array(Arc::new(Vec::new())))?;
+    }
+    for name in [
+        "@LClick",
+        "@RClick",
+        "@HistoryCount",
+        "@ParamCount",
+        "@StackCount",
+        "@TickCount",
+    ] {
+        variables.assign(name.into(), Value::Int(0))?;
+    }
+    variables.assign("@ParamStr".into(), Value::Array(Arc::new(Vec::new())))?;
+    variables.assign("@Result".into(), Value::Empty)?;
+    variables.assign("@Sender".into(), Value::Str(String::new()))?;
+    Ok(())
+}
+
+const MAX_TILES: usize = 256;
+const SCROLL_X: usize = 0x6e;
+const SCROLL_Y: usize = 0x6f;
+const GLYPH_WIDTH: usize = 0x83;
+const GLYPH_HEIGHT: usize = 0x84;
+const THUMB_SOURCE: usize = 0x7a;
+const MIN_VALUE: usize = 0x7c;
+const MAX_VALUE: usize = 0x7d;
+const CURRENT_VALUE: usize = 0x7e;
+const ORIENTATION: usize = 0x7f;
+const BAR_SIZE: usize = 0x9e;
+const TRACK_COLOR: u32 = 0x505050;
+const THUMB_COLOR: u32 = 0xe0e0e0;
+const GAUGE_COLOR: u32 = 0xc0c0c0;
+
+/// Expand a tiled surface into one clipped image layer per glyph cell. Every
+/// layer draws SOURCE at the same origin; its clip window selects the glyph.
+fn tile_layers(object: &Object, left: i32, top: i32) -> Vec<ImageLayer> {
+    let Some(source) = object.source() else {
+        return Vec::new();
+    };
+    let glyph_width = object.number(GLYPH_WIDTH, 0).max(1);
+    let glyph_height = object.number(GLYPH_HEIGHT, 0).max(1);
+    let width = object.number(6, 0);
+    let height = object.number(7, 0);
+    if width <= 0 || height <= 0 {
+        return Vec::new();
+    }
+    let opacity = object.number(0x0c, 255).clamp(0, 255) as u8;
+    let scroll_x = object.number(SCROLL_X, 0).rem_euclid(glyph_width);
+    let scroll_y = object.number(SCROLL_Y, 0).rem_euclid(glyph_height);
+    let columns = (width.saturating_add(scroll_x) + glyph_width - 1) / glyph_width;
+    let rows = (height.saturating_add(scroll_y) + glyph_height - 1) / glyph_height;
+    let origin_left = left.saturating_sub(scroll_x);
+    let origin_top = top.saturating_sub(scroll_y);
+    if (columns as usize).saturating_mul(rows as usize) > MAX_TILES {
+        // Too many glyphs: fall back to a single clipped copy of SOURCE.
+        return vec![ImageLayer {
+            left,
+            top,
+            opacity,
+            clip: Some([left, top, width, height]),
+            content: LayerContent::Image {
+                source: source.to_owned(),
+            },
+        }];
+    }
+    let mut layers = Vec::with_capacity((columns * rows) as usize);
+    for row in 0..rows {
+        for column in 0..columns {
+            let tile_left = left + column * glyph_width - scroll_x;
+            let tile_top = top + row * glyph_height - scroll_y;
+            let x0 = tile_left.max(left);
+            let y0 = tile_top.max(top);
+            let x1 = tile_left.saturating_add(glyph_width).min(left + width);
+            let y1 = tile_top.saturating_add(glyph_height).min(top + height);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            layers.push(ImageLayer {
+                left: origin_left,
+                top: origin_top,
+                opacity,
+                clip: Some([x0, y0, x1 - x0, y1 - y0]),
+                content: LayerContent::Image {
+                    source: source.to_owned(),
+                },
+            });
+        }
+    }
+    layers
+}
+
+/// Static Slider/Gauge/Scrollbar rendering: a track layer plus a thumb (or a
+/// proportional fill for gauges). No interaction is modelled.
+fn bar_layers(object: &Object, left: i32, top: i32, kind: ObjectKind) -> Vec<ImageLayer> {
+    let opacity = object.number(0x0c, 255).clamp(0, 255) as u8;
+    let vertical = object.number(ORIENTATION, 0) == 1;
+    let minimum = object.number(MIN_VALUE, 0);
+    let maximum = object.number(MAX_VALUE, 100);
+    let value = object.number(CURRENT_VALUE, 0);
+    let bar_size = object.number(BAR_SIZE, 16).max(1);
+    let default_width = if vertical { bar_size } else { 100 };
+    let default_height = if vertical { 100 } else { bar_size };
+    let width = object.number(6, default_width).max(0);
+    let height = object.number(7, default_height).max(0);
+    if width <= 0 || height <= 0 {
+        return Vec::new();
+    }
+    let fraction = if maximum <= minimum {
+        0.0
+    } else {
+        f64::from(value.saturating_sub(minimum)) / f64::from(maximum - minimum)
+    }
+    .clamp(0.0, 1.0);
+    let mut layers = Vec::new();
+    match object.source() {
+        Some(source) => layers.push(ImageLayer {
+            left,
+            top,
+            opacity,
+            clip: Some([left, top, width, height]),
+            content: LayerContent::Image {
+                source: source.to_owned(),
+            },
+        }),
+        None => layers.push(ImageLayer {
+            left,
+            top,
+            opacity,
+            clip: None,
+            content: LayerContent::Fill {
+                fill_rgb: TRACK_COLOR,
+                width,
+                height,
+            },
+        }),
+    }
+    if kind == ObjectKind::Gauge {
+        let (fill_width, fill_height) = if vertical {
+            (width, (f64::from(height) * fraction).round() as i32)
+        } else {
+            ((f64::from(width) * fraction).round() as i32, height)
+        };
+        if fill_width > 0 && fill_height > 0 {
+            let fill_top = if vertical {
+                top + height - fill_height
+            } else {
+                top
+            };
+            layers.push(ImageLayer {
+                left,
+                top: fill_top,
+                opacity,
+                clip: None,
+                content: LayerContent::Fill {
+                    fill_rgb: GAUGE_COLOR,
+                    width: fill_width,
+                    height: fill_height,
+                },
+            });
+        }
+        return layers;
+    }
+    let (thumb_left, thumb_top) = if vertical {
+        let travel = f64::from((height - bar_size).max(0));
+        (left, top + (travel * fraction).round() as i32)
+    } else {
+        let travel = f64::from((width - bar_size).max(0));
+        (left + (travel * fraction).round() as i32, top)
+    };
+    let (thumb_width, thumb_height) = if vertical {
+        (width, bar_size.min(height))
+    } else {
+        (bar_size.min(width), height)
+    };
+    match object.thumb_source() {
+        Some(source) => layers.push(ImageLayer {
+            left: thumb_left,
+            top: thumb_top,
+            opacity,
+            clip: Some([thumb_left, thumb_top, thumb_width, thumb_height]),
+            content: LayerContent::Image {
+                source: source.to_owned(),
+            },
+        }),
+        None => {
+            if thumb_width > 0 && thumb_height > 0 {
+                layers.push(ImageLayer {
+                    left: thumb_left,
+                    top: thumb_top,
+                    opacity,
+                    clip: None,
+                    content: LayerContent::Fill {
+                        fill_rgb: THUMB_COLOR,
+                        width: thumb_width,
+                        height: thumb_height,
+                    },
+                });
+            }
+        }
+    }
+    layers
 }
 
 fn script_key(path: &str) -> Result<String, ScriptError> {
@@ -2488,6 +2999,7 @@ mod tests {
                 version: 117,
                 flags: 0,
                 labels: HashMap::new(),
+                warnings: Vec::new(),
                 instructions: commands
                     .into_iter()
                     .enumerate()
@@ -2607,6 +3119,7 @@ mod tests {
                 })
                 .collect(),
             labels: HashMap::new(),
+            warnings: Vec::new(),
         };
         let mut vm = Vm::new("start.lsb").unwrap();
         vm.scripts
@@ -2675,6 +3188,7 @@ mod tests {
             flags: 0,
             instructions: Vec::new(),
             labels: HashMap::new(),
+            warnings: Vec::new(),
         };
         vm.scripts
             .insert(callback.clone(), Script::Loaded(Arc::new(program)));
@@ -2689,6 +3203,7 @@ mod tests {
                 choices: ["Hidden", "Leave", "Browse"].map(String::from).to_vec(),
                 hidden: vec![true, false, false],
                 disabled: vec![false; 3],
+                checked: vec![false; 3],
                 preview: None,
                 click: String::new(),
             },
@@ -2817,6 +3332,7 @@ mod tests {
                     flags: 0,
                     instructions,
                     labels: HashMap::new(),
+                    warnings: Vec::new(),
                 })),
             );
         };
@@ -2873,5 +3389,461 @@ mod tests {
             ])
         );
         assert_eq!(vm.variables.read("@TickCount").unwrap(), Value::Int(40));
+    }
+
+    fn program_vm(commands: Vec<Command>) -> Vm {
+        let instructions = commands
+            .into_iter()
+            .enumerate()
+            .map(|(line, command)| Instruction {
+                opcode: 0,
+                line: line as u32,
+                indent: 0,
+                muted: false,
+                not_update: false,
+                command,
+            })
+            .collect();
+        let mut vm = Vm::new("start.lsb").unwrap();
+        vm.set_screen_size(640, 480).unwrap();
+        vm.scripts.insert(
+            "start.lsb".into(),
+            Script::Loaded(Arc::new(Program {
+                version: 117,
+                flags: 0,
+                instructions,
+                labels: HashMap::new(),
+                warnings: Vec::new(),
+            })),
+        );
+        vm
+    }
+
+    fn text_command(words: Vec<Word>) -> Command {
+        Command::Text {
+            text: words,
+            target: string("box"),
+            history: number(0),
+            wait: number(0),
+            stop_event: number(0),
+        }
+    }
+
+    fn instruction(command: Command) -> Instruction {
+        Instruction {
+            opcode: 0,
+            line: 0,
+            indent: 0,
+            muted: false,
+            not_update: false,
+            command,
+        }
+    }
+
+    #[test]
+    fn reset_commands_jump_to_the_target_page() {
+        let target = || Target {
+            path: String::new(),
+            line: 3,
+        };
+        let mut vm = program_vm(vec![
+            Command::Box(BTreeMap::from([
+                (1, string("panel")),
+                (6, number(100)),
+                (7, number(50)),
+                (9, number(0xff00)),
+            ])),
+            Command::Reset {
+                target: target(),
+                all_clear: false,
+                full: false,
+            },
+            text_command(vec![Word::Text("skipped".into())]),
+            Command::Label("after".into()),
+            text_command(vec![Word::Text("reached".into())]),
+            Command::Terminate,
+        ]);
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text, "reached");
+        assert!(vm.objects.contains_key("panel"), "PCReset keeps components");
+
+        // A full Reset starts from the label but drops every component and variable.
+        let mut vm = program_vm(vec![
+            Command::Label("start".into()),
+            Command::Terminate,
+            Command::Label("target".into()),
+        ]);
+        vm.variables.assign("hp".into(), Value::Int(5)).unwrap();
+        vm.execute(&instruction(Command::Box(BTreeMap::from([
+            (1, string("panel")),
+            (6, number(10)),
+            (7, number(10)),
+            (9, number(0xff00)),
+        ]))))
+        .unwrap();
+        assert!(vm.objects.contains_key("panel"));
+        vm.execute(&instruction(Command::Reset {
+            target: Target {
+                path: String::new(),
+                line: 2,
+            },
+            all_clear: true,
+            full: true,
+        }))
+        .unwrap();
+        assert!(vm.objects.is_empty());
+        assert!(vm.variables.read("hp").is_err());
+        assert_eq!(vm.variables.read("@ScrWidth").unwrap(), Value::Int(640));
+        assert_eq!(vm.frame.pc, 2);
+    }
+
+    #[test]
+    fn warnings_are_deduplicated_and_attached_to_scenes() {
+        let mut vm = program_vm(vec![
+            Command::Ignored("warning one"),
+            Command::Ignored("warning two"),
+            Command::Ignored("warning one"),
+            text_command(vec![Word::Text("done".into())]),
+            Command::Terminate,
+        ]);
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text, "done");
+        assert_eq!(scene.warnings, ["warning one", "warning two"]);
+        assert!(scene.finished);
+    }
+
+    #[test]
+    fn tpword_degradation_skips_history_and_unsupported_words() {
+        let mut vm = program_vm(vec![
+            text_command(vec![
+                Word::Text("A".into()),
+                Word::Unsupported("inline image"),
+                Word::Text("B".into()),
+                Word::Div {
+                    align: 1,
+                    padleft: 2,
+                    padright: 0,
+                    noheight: 0,
+                },
+                Word::Indent,
+                Word::History("h".into()),
+                Word::Text("C".into()),
+            ]),
+            Command::Terminate,
+        ]);
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text, "AB C");
+        assert!(scene
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("inline image ignored")));
+    }
+
+    #[test]
+    fn committed_pages_drive_get_history_count() {
+        let count = function(0x8e, vec![]);
+        let mut vm = program_vm(vec![
+            text_command(vec![
+                Word::Text("one".into()),
+                Word::Page,
+                Word::Text("two".into()),
+            ]),
+            Command::Terminate,
+        ]);
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text, "one");
+        assert_eq!(vm.eval(&count).unwrap(), Value::Int(1));
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text, "two");
+        assert_eq!(vm.eval(&count).unwrap(), Value::Int(2));
+    }
+
+    #[test]
+    fn setprop_and_menu_check_functions_mirror_command_semantics() {
+        let mut vm = program_vm(vec![Command::Terminate]);
+        vm.execute(&instruction(Command::Box(BTreeMap::from([
+            (1, string("panel")),
+            (6, number(100)),
+            (7, number(50)),
+            (9, number(0xff00)),
+        ]))))
+        .unwrap();
+        let set = function(
+            0x03,
+            vec![
+                Value::Str("panel".into()),
+                Value::Str("WIDTH".into()),
+                Value::Int(123),
+            ],
+        );
+        assert_eq!(vm.eval(&set).unwrap(), Value::Flag(true));
+        assert_eq!(vm.objects["panel"].number(6, 0), 123);
+        let missing = function(
+            0x03,
+            vec![
+                Value::Str("absent".into()),
+                Value::Str("WIDTH".into()),
+                Value::Int(1),
+            ],
+        );
+        assert_eq!(vm.eval(&missing).unwrap(), Value::Flag(false));
+
+        vm.open_menu(
+            &BTreeMap::from([
+                (1, string("route")),
+                (0x33, string("Home\nPier")),
+                (0x49, string("selected.lsb")),
+            ]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            vm.eval(&function(
+                0x18,
+                vec![Value::Str("route".into()), Value::Int(1)]
+            ))
+            .unwrap(),
+            Value::Flag(false)
+        );
+        assert_eq!(
+            vm.eval(&function(
+                0x19,
+                vec![
+                    Value::Str("route".into()),
+                    Value::Int(1),
+                    Value::Flag(true)
+                ]
+            ))
+            .unwrap(),
+            Value::Flag(true)
+        );
+        assert_eq!(
+            vm.eval(&function(
+                0x18,
+                vec![Value::Str("route".into()), Value::Int(1)]
+            ))
+            .unwrap(),
+            Value::Flag(true)
+        );
+        for (choice, expected) in [("Pier", 1), ("Home", 0), ("Nope", -1)] {
+            assert_eq!(
+                vm.eval(&function(
+                    0x2f,
+                    vec![
+                        Value::Str("route".into()),
+                        Value::Str(choice.into())
+                    ]
+                ))
+                .unwrap(),
+                Value::Int(expected)
+            );
+        }
+    }
+
+    fn object(kind: ObjectKind, properties: BTreeMap<usize, Value>) -> Object {
+        Object {
+            kind,
+            sequence: 1,
+            properties,
+            message_text: String::new(),
+        }
+    }
+
+    #[test]
+    fn tiled_surfaces_expand_into_clipped_layers() {
+        let mut properties = BTreeMap::from([
+            (3, Value::Str("bg.gal".into())),
+            (4, Value::Int(10)),
+            (5, Value::Int(20)),
+            (6, Value::Int(64)),
+            (7, Value::Int(48)),
+            (GLYPH_WIDTH, Value::Int(16)),
+            (GLYPH_HEIGHT, Value::Int(16)),
+            (SCROLL_X, Value::Int(3)),
+        ]);
+        let tile = object(ObjectKind::Tile, properties.clone());
+        let layers = tile_layers(&tile, 10, 20);
+        assert_eq!(layers.len(), 15);
+        assert_eq!((layers[0].left, layers[0].top), (7, 20));
+        assert_eq!(layers[0].clip, Some([10, 20, 13, 16]));
+        for layer in &layers {
+            let clip = layer.clip.expect("tiles carry a clip rect");
+            assert!(clip[0] >= 10 && clip[1] >= 20);
+            assert!(clip[0] + clip[2] <= 74 && clip[1] + clip[3] <= 68);
+            assert!(matches!(layer.content, LayerContent::Image { .. }));
+        }
+        // An over-large surface falls back to one clipped copy of SOURCE.
+        properties.insert(6, Value::Int(100_000));
+        properties.insert(7, Value::Int(100_000));
+        let layers = tile_layers(&object(ObjectKind::Tile, properties), 10, 20);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].clip, Some([10, 20, 100_000, 100_000]));
+        assert!(tile_layers(&object(ObjectKind::Tile, BTreeMap::new()), 0, 0).is_empty());
+    }
+
+    #[test]
+    fn slider_gauge_and_scrollbar_emit_track_and_thumb_geometry() {
+        let slider = object(
+            ObjectKind::Slider,
+            BTreeMap::from([
+                (4, Value::Int(0)),
+                (5, Value::Int(0)),
+                (6, Value::Int(100)),
+                (7, Value::Int(10)),
+                (MIN_VALUE, Value::Int(0)),
+                (MAX_VALUE, Value::Int(100)),
+                (CURRENT_VALUE, Value::Int(50)),
+                (ORIENTATION, Value::Int(0)),
+                (BAR_SIZE, Value::Int(10)),
+                (THUMB_SOURCE, Value::Str("thumb.gal".into())),
+            ]),
+        );
+        let layers = bar_layers(&slider, 0, 0, ObjectKind::Slider);
+        assert_eq!(layers.len(), 2);
+        assert!(matches!(layers[0].content, LayerContent::Fill { .. }));
+        assert_eq!(layers[0].clip, None);
+        assert_eq!((layers[1].left, layers[1].top), (45, 0));
+        assert_eq!(layers[1].clip, Some([45, 0, 10, 10]));
+        assert!(
+            matches!(&layers[1].content, LayerContent::Image { source } if source == "thumb.gal")
+        );
+
+        let gauge = object(
+            ObjectKind::Gauge,
+            BTreeMap::from([
+                (6, Value::Int(10)),
+                (7, Value::Int(100)),
+                (MIN_VALUE, Value::Int(0)),
+                (MAX_VALUE, Value::Int(100)),
+                (CURRENT_VALUE, Value::Int(75)),
+                (ORIENTATION, Value::Int(1)),
+                (BAR_SIZE, Value::Int(10)),
+            ]),
+        );
+        let layers = bar_layers(&gauge, 3, 4, ObjectKind::Gauge);
+        assert_eq!(layers.len(), 2);
+        assert!(matches!(
+            layers[1].content,
+            LayerContent::Fill {
+                width: 10,
+                height: 75,
+                ..
+            }
+        ));
+        assert_eq!((layers[1].left, layers[1].top), (3, 29));
+
+        let scrollbar = object(
+            ObjectKind::Scrollbar,
+            BTreeMap::from([(4, Value::Int(1)), (5, Value::Int(2))]),
+        );
+        let layers = bar_layers(&scrollbar, 1, 2, ObjectKind::Scrollbar);
+        assert_eq!(layers.len(), 2);
+        assert!(matches!(
+            layers[0].content,
+            LayerContent::Fill {
+                width: 100,
+                height: 16,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn non_root_captions_memos_and_cg_captions_become_text_layers() {
+        let mut vm = program_vm(vec![Command::Terminate]);
+        for command in [
+            Command::Box(BTreeMap::from([
+                (1, string("panel")),
+                (6, number(10)),
+                (7, number(10)),
+                (9, number(0xff00)),
+            ])),
+            Command::Caption(BTreeMap::from([
+                (1, string("title")),
+                (TEXT, string("RootTitle")),
+            ])),
+            Command::Caption(BTreeMap::from([
+                (1, string("label")),
+                (2, string("panel")),
+                (4, number(5)),
+                (5, number(6)),
+                (TEXT, string("CaptionText")),
+            ])),
+            Command::CgCaption(BTreeMap::from([
+                (1, string("cg")),
+                (2, string("panel")),
+                (TEXT, string("CgText")),
+            ])),
+            Command::Memo(BTreeMap::from([
+                (1, string("memo")),
+                (2, string("panel")),
+                (READ_ONLY, number(1)),
+                (TEXT, string("MemoText")),
+            ])),
+        ] {
+            vm.execute(&instruction(command)).unwrap();
+        }
+        assert_eq!(vm.scene.title.as_deref(), Some("RootTitle"));
+        vm.update_messages();
+        let messages = vm.scene.message_layers.as_deref().unwrap();
+        let named = |name: &str| messages.iter().find(|layer| layer.name == name);
+        assert_eq!(named("label").unwrap().text, "CaptionText");
+        assert_eq!(named("cg").unwrap().text, "CgText");
+        assert_eq!(named("memo").unwrap().text, "MemoText");
+        assert!(named("title").is_none(), "root caption is the scene title");
+        assert!(named("panel").is_none());
+    }
+
+    #[test]
+    fn desktop_system_functions_degrade_to_warnings() {
+        let mut vm = program_vm(vec![Command::Terminate]);
+        assert_eq!(
+            vm.eval(&function(
+                0x89,
+                vec![
+                    Value::Str("Mem:shot.gal".into()),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Flag(false)
+                ]
+            ))
+            .unwrap(),
+            Value::Flag(false)
+        );
+        assert_eq!(
+            vm.eval(&function(
+                0x87,
+                vec![Value::Str("http://example.invalid".into())]
+            ))
+            .unwrap(),
+            Value::Empty
+        );
+        assert_eq!(
+            vm.eval(&function(
+                0x7d,
+                vec![Value::Str("wall.gal".into()), Value::Int(1)]
+            ))
+            .unwrap(),
+            Value::Flag(false)
+        );
+        for opcode in [0x94, 0x95, 0x96] {
+            assert_eq!(
+                vm.eval(&function(opcode, vec![Value::Str("path".into())]))
+                    .unwrap(),
+                Value::Flag(false)
+            );
+        }
+        for needle in ["SaveScreen", "OpenUrl", "SetWallPaper", "File dialogs"] {
+            assert!(
+                vm.warnings.iter().any(|warning| warning.contains(needle)),
+                "missing {needle}: {:?}",
+                vm.warnings
+            );
+        }
+        let scene = vm.advance(None).unwrap();
+        assert!(scene
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("SaveScreen")));
     }
 }

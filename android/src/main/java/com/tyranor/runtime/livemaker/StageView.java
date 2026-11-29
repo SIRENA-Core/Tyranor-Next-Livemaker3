@@ -559,7 +559,7 @@ final class StageView extends ImageView {
                 int canvasHeight, int options, AssetCache cache) {
             List<Picture> images = new ArrayList<>();
             Artwork base = background == null ? null : loadArtwork(folder, background, cache);
-            if (base != null) images.add(Picture.image(base, 0, 0, -1, 255));
+            if (base != null) images.add(Picture.image(base, 0, 0, -1, 255, null));
             boolean missingBackground = background != null && base == null;
             addPictures(folder, scene.optJSONArray("image_layers"), images, cache, 0);
             int layers = images.size();
@@ -587,6 +587,8 @@ final class StageView extends ImageView {
             for (Picture picture : images) {
                 paint.setColor(picture.color);
                 paint.setAlpha(picture.opacity);
+                int saved = picture.clip == null ? -1 : canvas.save();
+                if (saved != -1) canvas.clipRect(picture.clip);
                 if (picture.bitmap != null) {
                     canvas.drawBitmap(picture.bitmap, null, picture.area, paint);
                 } else {
@@ -594,10 +596,23 @@ final class StageView extends ImageView {
                 }
                 if (picture.index >= 0) {
                     RectF visible = new RectF(picture.area);
-                    if (visible.intersect(0, 0, width, height)) bounds[picture.index] = visible;
+                    if (visible.intersect(0, 0, width, height)) {
+                        if (picture.clip != null) visible.intersect(picture.clip);
+                        if (!visible.isEmpty()) bounds[picture.index] = visible;
+                    }
                 }
+                if (saved != -1) canvas.restoreToCount(saved);
             }
             return new Content(bitmap, width, height, missingBackground, scene, labels, bounds);
+        }
+
+        private static RectF clipRect(JSONObject item) {
+            JSONArray clip = item.optJSONArray("clip");
+            if (clip == null || clip.length() < 4) return null;
+            float left = clip.optInt(0), top = clip.optInt(1);
+            float width = clip.optInt(2), height = clip.optInt(3);
+            if (width <= 0 || height <= 0) return null;
+            return new RectF(left, top, left + width, top + height);
         }
 
         private static void addPictures(byte[] folder, JSONArray items, List<Picture> images,
@@ -611,17 +626,19 @@ final class StageView extends ImageView {
                 int left = item.optInt("left", 0);
                 int top = item.optInt("top", 0);
                 int opacity = Math.max(0, Math.min(255, item.optInt("opacity", 255)));
+                RectF clip = clipRect(item);
                 if (item.has("fill_rgb")) {
                     int width = item.optInt("width"), height = item.optInt("height");
                     if (width > 0 && height > 0 && opacity > 0) {
                         int color = Color.BLACK | (item.optInt("fill_rgb") & 0x00ffffff);
-                        images.add(new Picture(null, left, top, width, height, -1, color, opacity));
+                        images.add(new Picture(null, left, top, width, height, -1, color, opacity, clip));
                     }
                 } else if (!item.isNull("source")) {
                     Artwork art = loadArtwork(folder, item.optString("source"), cache);
                     if (art != null && opacity > 0) {
                         int index = item.optInt("index", -1);
-                        images.add(Picture.image(art, left, top, index >= 0 && index < options ? index : -1, opacity));
+                        images.add(Picture.image(art, left, top,
+                                index >= 0 && index < options ? index : -1, opacity, clip));
                     }
                 }
             }
@@ -634,17 +651,21 @@ final class StageView extends ImageView {
         final int index;
         final int color;
         final int opacity;
+        final RectF clip;
 
-        Picture(Bitmap bitmap, int left, int top, int width, int height, int index, int color, int opacity) {
+        Picture(Bitmap bitmap, int left, int top, int width, int height, int index, int color,
+                int opacity, RectF clip) {
             this.bitmap = bitmap;
             this.area = new RectF(left, top, (float) left + width, (float) top + height);
             this.index = index;
             this.color = color;
             this.opacity = opacity;
+            this.clip = clip;
         }
 
-        static Picture image(Artwork art, int left, int top, int index, int opacity) {
-            return new Picture(art.bitmap, left, top, art.width, art.height, index, Color.WHITE, opacity);
+        static Picture image(Artwork art, int left, int top, int index, int opacity, RectF clip) {
+            return new Picture(art.bitmap, left, top, art.width, art.height, index, Color.WHITE,
+                    opacity, clip);
         }
     }
 
