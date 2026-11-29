@@ -29,6 +29,7 @@ const CALL_LIMIT: usize = 64;
 const CHOICE_LIMIT: usize = 64;
 const OBJECT_LIMIT: usize = 256;
 const TIMED_FRAME_LIMIT: usize = 64;
+const WARNING_LIMIT: usize = 64;
 const TIMED_DURATION_LIMIT_MS: u64 = 300_000;
 const TIMER_QUANTUM_MS: u64 = 15;
 const TIMER_DELAY: usize = 0x1b;
@@ -91,6 +92,9 @@ pub struct Scene {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub audio_events: Vec<AudioEvent>,
     pub audio_sequence: u64,
+    /// Non-fatal degradation diagnostics, deduplicated and stable for replay.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub finished: bool,
 }
 
@@ -258,6 +262,8 @@ struct TextRun {
     clear_before: bool,
     wait_at_end: bool,
     target: String,
+    /// Whether this page has produced visible text since the last commit.
+    wrote: bool,
 }
 
 #[derive(Debug)]
@@ -438,6 +444,12 @@ pub struct Vm {
     clock_ms: u64,
     random_state: u32,
     sequence: usize,
+    /// Project settings re-applied after a full Reset.
+    project_values: Vec<(String, Value)>,
+    /// Non-fatal degradation diagnostics (deduplicated, replay-stable).
+    warnings: Vec<String>,
+    /// Number of message pages committed to the on-screen backlog.
+    history_count: i32,
     failed: bool,
 }
 
@@ -445,20 +457,7 @@ impl Vm {
     pub fn new(entry: &str) -> Result<Self, ScriptError> {
         let entry = key(entry).map_err(fail)?;
         let mut variables = Variables::default();
-        for name in ["@KeyPush", "@KeyClick", "@KeyRepeat"] {
-            variables.assign(name.into(), Value::Array(Arc::new(Vec::new())))?;
-        }
-        for name in [
-            "@LClick",
-            "@RClick",
-            "@HistoryCount",
-            "@ParamCount",
-            "@StackCount",
-            "@TickCount",
-        ] {
-            variables.assign(name.into(), Value::Int(0))?;
-        }
-        variables.assign("@ParamStr".into(), Value::Array(Arc::new(Vec::new())))?;
+        init_variables(&mut variables)?;
         Ok(Self {
             scripts: HashMap::new(),
             previews: HashMap::new(),
@@ -480,8 +479,22 @@ impl Vm {
             clock_ms: 0,
             random_state: 1,
             sequence: 0,
+            project_values: Vec::new(),
+            warnings: Vec::new(),
+            history_count: 0,
             failed: false,
         })
+    }
+
+    /// Record a non-fatal diagnostic once. Messages carry no timestamps so input
+    /// history replay produces byte-identical scenes.
+    fn warn(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        if self.warnings.len() < WARNING_LIMIT
+            && !self.warnings.iter().any(|existing| *existing == message)
+        {
+            self.warnings.push(message);
+        }
     }
 
     pub fn insert_preview_menu(
@@ -522,6 +535,14 @@ impl Vm {
             ProjectValue::Flag(value) => Value::Flag(value),
             ProjectValue::String(value) => Value::Str(value),
         };
+        match self
+            .project_values
+            .iter_mut()
+            .find(|(existing, _)| existing == name)
+        {
+            Some((_, stored)) => *stored = value.clone(),
+            None => self.project_values.push((name.to_owned(), value.clone())),
+        }
         self.variables.assign(name.into(), value)
     }
 
@@ -630,22 +651,35 @@ impl Vm {
         self.scene.audio = self.audio.loops();
         self.scene.audio_events = std::mem::take(&mut self.audio.events);
         self.scene.audio_sequence = self.audio.sequence;
+        self.scene.warnings = self.warnings.clone();
         Ok(&self.scene)
     }
 
     fn program(&mut self, path: &str) -> Result<Arc<Program>, ScriptError> {
-        let script = self
-            .scripts
-            .get_mut(path)
-            .ok_or_else(|| fail(format!("missing compiled script {path:?}")))?;
-        if let Script::Unloaded(bytes) = script {
-            let program = Program::parse(bytes).map_err(|err| fail(format!("{path}: {err}")))?;
-            *script = Script::Loaded(Arc::new(program));
-        }
-        let Script::Loaded(program) = script else {
-            unreachable!()
+        let warnings = {
+            let script = self
+                .scripts
+                .get_mut(path)
+                .ok_or_else(|| fail(format!("missing compiled script {path:?}")))?;
+            if let Script::Unloaded(bytes) = script {
+                let mut program =
+                    Program::parse(bytes).map_err(|err| fail(format!("{path}: {err}")))?;
+                let warnings = std::mem::take(&mut program.warnings);
+                *script = Script::Loaded(Arc::new(program));
+                Some(warnings)
+            } else {
+                None
+            }
         };
-        Ok(Arc::clone(program))
+        if let Some(warnings) = warnings {
+            for warning in warnings {
+                self.warn(warning);
+            }
+        }
+        match self.scripts.get(path) {
+            Some(Script::Loaded(program)) => Ok(Arc::clone(program)),
+            _ => unreachable!(),
+        }
     }
 
     fn run(&mut self) -> Result<(), ScriptError> {
@@ -1127,6 +1161,7 @@ impl Vm {
                     clear_before: false,
                     wait_at_end,
                     target,
+                    wrote: false,
                 };
                 if !instruction.not_update {
                     self.update_background();
@@ -1183,7 +1218,13 @@ impl Vm {
                 let targets = self.object_names(targets)?;
                 self.cabinet(instruction.opcode == 60, name, invert, &targets)?;
             }
-            Command::Unsupported => return Err(fail("opcode execution is outside this player")),
+            Command::Ignored(reason) => self.warn(*reason),
+            Command::Directive => {}
+            Command::Reset {
+                target,
+                all_clear,
+                full,
+            } => self.reset(target, *all_clear, *full)?,
         }
         if !instruction.not_update {
             self.update_background();
@@ -2103,6 +2144,72 @@ impl Vm {
         Ok(())
     }
 
+    /// Count one message page as committed (drives GetHistoryCount).
+    fn commit_history(&mut self) -> Result<(), ScriptError> {
+        self.history_count = self.history_count.saturating_add(1);
+        self.variables
+            .assign("@HistoryCount".into(), Value::Int(self.history_count))
+    }
+
+    /// PCReset (0x28) / Reset (0x29). Both jump to the target page; `full` (0x29)
+    /// drops every component, variable and stack frame, while `all_clear` (either
+    /// opcode) only drops the call stack and its local variable frames.
+    fn reset(
+        &mut self,
+        target: &Target,
+        all_clear: bool,
+        full: bool,
+    ) -> Result<(), ScriptError> {
+        let (path, pc) = self.destination(target)?;
+        if full {
+            self.calls.clear();
+            self.variables.clear();
+            self.objects.clear();
+            self.menus.clear();
+            self.timers.clear();
+            self.motions.clear();
+            self.presented_menu = None;
+            self.presented_text_input = None;
+            self.audio.stop_all();
+            self.scene.title = None;
+            self.scene.text.clear();
+            self.scene.message_layers = None;
+            self.scene.image_layers.clear();
+            self.scene.background = None;
+            self.scene.choices.clear();
+            self.scene.choice_images.clear();
+            self.scene.choice_menu = None;
+            self.scene.timed_frames.clear();
+            self.history_count = 0;
+            init_variables(&mut self.variables)?;
+            for (name, value) in self.project_values.clone() {
+                self.variables.assign(name, value)?;
+            }
+            self.variables.assign(
+                "@ScrWidth".into(),
+                Value::Int(self.scene.canvas_width),
+            )?;
+            self.variables.assign(
+                "@ScrHeight".into(),
+                Value::Int(self.scene.canvas_height),
+            )?;
+            self.frame.args = Arc::new(Vec::new());
+            self.frame.result.clear();
+            self.set_arguments()?;
+        } else if all_clear {
+            self.calls.clear();
+            self.variables.clear_frames();
+            self.set_arguments()?;
+        }
+        self.frame.path = path;
+        self.frame.pc = pc;
+        self.frame.branches.clear();
+        self.frame.writing = None;
+        self.frame.pending_callback = None;
+        self.frame.wait_deadline = None;
+        Ok(())
+    }
+
     fn write(&mut self, mut run: TextRun, text: &[Word]) -> Result<bool, ScriptError> {
         if run.clear_before {
             self.clear_text(&run.target);
@@ -2116,15 +2223,29 @@ impl Vm {
                 word => word,
             };
             match word {
-                Word::Text(value) => self.append_text(&run.target, value)?,
+                Word::Text(value) => {
+                    self.append_text(&run.target, value)?;
+                    run.wrote = true;
+                }
                 Word::Variable(name) => {
                     let value = self.variables.read(name)?.string()?;
                     self.append_text(&run.target, &value)?;
+                    run.wrote = true;
                 }
-                Word::Line => self.append_text(&run.target, "\n")?,
-                Word::Clear => self.clear_text(&run.target),
+                Word::Line => {
+                    self.append_text(&run.target, "\n")?;
+                    run.wrote = true;
+                }
+                Word::Clear => {
+                    self.clear_text(&run.target);
+                    run.wrote = false;
+                }
                 Word::Page if self.scene.text.is_empty() => {}
                 Word::Page | Word::Pause => {
+                    if run.wrote {
+                        self.commit_history()?;
+                        run.wrote = false;
+                    }
                     run.clear_before = matches!(word, Word::Page);
                     if run.next == text.len() {
                         run.wait_at_end = false;
@@ -2152,13 +2273,27 @@ impl Vm {
                     }
                 }
                 Word::Event(_) => {}
-                Word::Conditional(_, _) => {
-                    return Err(fail("targeted text is outside this player"))
+                // History-only glyphs (0x0A) must never leak into the main box.
+                // The variable is still resolved so malformed names stay diagnosable.
+                Word::History(name) => {
+                    let _ = self.variables.read(name).ok();
                 }
+                // Row attributes and undent have no glyph of their own; keep the run.
+                Word::Div { .. } | Word::Undent => {}
+                Word::Indent => {
+                    // Approximate indentation with a space until layout support exists.
+                    self.append_text(&run.target, " ")?;
+                    run.wrote = true;
+                }
+                Word::Conditional(_, _) => {}
                 Word::Unsupported(feature) => {
-                    return Err(fail(format!("TpWord {feature} is outside this player")))
+                    self.warn(format!("TpWord {feature} ignored in message text"));
                 }
             }
+        }
+        if run.wrote {
+            self.commit_history()?;
+            run.wrote = false;
         }
         if run.wait_at_end {
             run.wait_at_end = false;
@@ -2191,6 +2326,24 @@ impl Vm {
         }
         Ok(())
     }
+}
+
+fn init_variables(variables: &mut Variables) -> Result<(), ScriptError> {
+    for name in ["@KeyPush", "@KeyClick", "@KeyRepeat"] {
+        variables.assign(name.into(), Value::Array(Arc::new(Vec::new())))?;
+    }
+    for name in [
+        "@LClick",
+        "@RClick",
+        "@HistoryCount",
+        "@ParamCount",
+        "@StackCount",
+        "@TickCount",
+    ] {
+        variables.assign(name.into(), Value::Int(0))?;
+    }
+    variables.assign("@ParamStr".into(), Value::Array(Arc::new(Vec::new())))?;
+    Ok(())
 }
 
 fn script_key(path: &str) -> Result<String, ScriptError> {
@@ -2488,6 +2641,7 @@ mod tests {
                 version: 117,
                 flags: 0,
                 labels: HashMap::new(),
+                warnings: Vec::new(),
                 instructions: commands
                     .into_iter()
                     .enumerate()
@@ -2607,6 +2761,7 @@ mod tests {
                 })
                 .collect(),
             labels: HashMap::new(),
+            warnings: Vec::new(),
         };
         let mut vm = Vm::new("start.lsb").unwrap();
         vm.scripts
@@ -2675,6 +2830,7 @@ mod tests {
             flags: 0,
             instructions: Vec::new(),
             labels: HashMap::new(),
+            warnings: Vec::new(),
         };
         vm.scripts
             .insert(callback.clone(), Script::Loaded(Arc::new(program)));
@@ -2817,6 +2973,7 @@ mod tests {
                     flags: 0,
                     instructions,
                     labels: HashMap::new(),
+                    warnings: Vec::new(),
                 })),
             );
         };

@@ -150,6 +150,17 @@ impl Variables {
         Ok(())
     }
 
+    /// Drop every global and call-frame variable (Reset).
+    pub fn clear(&mut self) {
+        self.globals.clear();
+        self.frames.clear();
+    }
+
+    /// Drop only call-frame scopes, keeping globals (PCReset with AllClear).
+    pub fn clear_frames(&mut self) {
+        self.frames.clear();
+    }
+
     pub fn enter_frame(&mut self) {
         self.frames.push(HashMap::new());
     }

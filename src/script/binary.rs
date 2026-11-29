@@ -12,6 +12,9 @@ const MAX_COMMANDS: usize = 200_000;
 const MAX_EXPRESSIONS: usize = 100_000;
 const MAX_WORDS: usize = 500_000;
 const MAX_STRING_BYTES: usize = 1_048_576;
+const MAX_WARNINGS: usize = 64;
+/// Highest property id defined by LiveMaker 3 (PR_PADDING_RIGHT).
+const MAX_PROPERTY: usize = 0xad;
 
 #[derive(Debug)]
 pub struct Program {
@@ -19,6 +22,8 @@ pub struct Program {
     pub flags: u8,
     pub(super) instructions: Vec<Instruction>,
     pub(super) labels: HashMap<u32, usize>,
+    /// Stable parse-time diagnostics (no timestamps) surfaced through `Scene::warnings`.
+    pub(super) warnings: Vec<String>,
 }
 
 impl Program {
@@ -68,6 +73,7 @@ impl Program {
             flags,
             instructions,
             labels,
+            warnings: input.warnings,
         })
     }
 
@@ -79,6 +85,11 @@ impl Program {
         self.instructions
             .iter()
             .map(|item| (item.line, item.opcode))
+    }
+
+    /// Deterministic parse diagnostics (unknown glyphs, undefined property ids).
+    pub fn warnings(&self) -> impl Iterator<Item = &str> + '_ {
+        self.warnings.iter().map(String::as_str)
     }
 
     pub fn labels(&self) -> impl Iterator<Item = (u32, &str)> + '_ {
@@ -206,7 +217,16 @@ pub(super) enum Command {
     Comment,
     ClearText(Expression),
     Terminate,
-    Unsupported,
+    /// A parsed instruction with no runtime behavior. The reason is shown once.
+    Ignored(&'static str),
+    /// Compiler directive (IFDEF/IFNDEF/ENDIF): parsed and silently skipped.
+    Directive,
+    /// PCReset (0x28) / Reset (0x29): jump to a page, optionally clearing state.
+    Reset {
+        target: Target,
+        all_clear: bool,
+        full: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -219,17 +239,42 @@ pub(super) enum Word {
     Clear,
     Conditional(Arc<str>, Box<Word>),
     Event(String),
+    /// History-only text (TpWord glyph 0x0A); never shown in the main message box.
+    History(String),
+    /// Row attributes (TpWord glyph 0x02). Retained for future layout work.
+    #[allow(dead_code)]
+    Div {
+        align: u8,
+        padleft: i32,
+        padright: i32,
+        noheight: i32,
+    },
+    Indent,
+    Undent,
     Unsupported(&'static str),
 }
 
 struct Reader<'a> {
     bytes: &'a [u8],
     offset: usize,
+    warnings: Vec<String>,
 }
 
 impl<'a> Reader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, offset: 0 }
+        Self {
+            bytes,
+            offset: 0,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Record one deterministic diagnostic, deduplicated and bounded.
+    fn warn(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        if self.warnings.len() < MAX_WARNINGS && !self.warnings.iter().any(|item| *item == message) {
+            self.warnings.push(message);
+        }
     }
 
     fn error(&self, message: impl std::fmt::Display) -> ScriptError {
@@ -364,7 +409,13 @@ impl<'a> Reader<'a> {
         for (position, flags) in table[start..start + width].iter().enumerate() {
             for bit in 0..8 {
                 if flags & (1 << bit) != 0 {
-                    properties.insert(position * 8 + bit + 1, self.expression()?);
+                    let index = position * 8 + bit + 1;
+                    if index > MAX_PROPERTY {
+                        self.warn(format!(
+                            "opcode {opcode:#04x} uses undefined property {index} (max {MAX_PROPERTY})"
+                        ));
+                    }
+                    properties.insert(index, self.expression()?);
                 }
             }
         }
@@ -440,8 +491,12 @@ impl<'a> Reader<'a> {
             19 => Command::DeleteObject(self.expression()?),
             20 => {
                 let length = self.u32()? as usize;
+                let mut body = Reader::new(self.take(length)?);
+                let text = body.words()?;
+                self.warnings.append(&mut body.warnings);
+                self.warnings.truncate(MAX_WARNINGS);
                 Command::Text {
-                    text: Reader::new(self.take(length)?).words()?,
+                    text,
                     target: self.expression()?,
                     history: self.expression()?,
                     wait: self.expression()?,
@@ -459,12 +514,19 @@ impl<'a> Reader<'a> {
             24 => Command::Caption(self.properties(opcode, table, rows, width)?),
             25 => Command::Menu(self.properties(opcode, table, rows, width)?),
             26 => Command::CloseMenu(self.expression()?),
+            12 => {
+                self.properties(opcode, table, rows, width)?;
+                Command::Ignored("Movie playback (0x0C) is not supported; movie ignored")
+            }
             27 => {
                 self.discard_string()?;
                 Command::Comment
             }
             28 => Command::ClearText(self.expression()?),
-            29 => self.unsupported_expressions(5)?,
+            29 => self.unsupported_expressions(
+                5,
+                "CallHist (0x1D) history backlog is not supported; ignored",
+            )?,
             30 => Command::Button(self.properties(opcode, table, rows, width)?),
             31 | 33 | 34 | 35 => {
                 let expression = self.expression()?;
@@ -483,19 +545,53 @@ impl<'a> Reader<'a> {
                 self.expression()?;
                 self.discard_string()?;
                 self.u32()?;
-                self.unsupported_expressions(1)?
+                self.unsupported_expressions(
+                    1,
+                    "GameSave (0x26): the original save UI is unsupported; ignored \
+                     (the module menu save/load still works)",
+                )?
             }
-            39 => self.unsupported_expressions(1)?,
-            40 | 41 => {
-                self.target()?;
-                self.byte()?;
-                Command::Unsupported
-            }
+            39 => self.unsupported_expressions(
+                1,
+                "GameLoad (0x27): the original load UI is unsupported; ignored \
+                 (the module menu save/load still works)",
+            )?,
+            40 | 41 => Command::Reset {
+                target: self.target()?,
+                all_clear: self.byte()? != 0,
+                full: opcode == 41,
+            },
             42 => Command::Sound(self.properties(opcode, table, rows, width)?),
             43 => Command::Edit(self.properties(opcode, table, rows, width)?),
+            44 => {
+                self.properties(opcode, table, rows, width)?;
+                Command::Ignored("Memo (0x2C) is not supported; ignored")
+            }
             45 => Command::Terminate,
+            46 => Command::Ignored("DoEvent (0x2E) deferred events are not supported; ignored"),
+            47 => Command::Ignored("ClrRead (0x2F) read-state clearing is not supported; ignored"),
+            48 => {
+                self.properties(opcode, table, rows, width)?;
+                Command::Ignored("MapImgNew (0x30) map surfaces are not supported; ignored")
+            }
+            49 => {
+                self.properties(opcode, table, rows, width)?;
+                Command::Ignored("WaveNew (0x31) wave surfaces are not supported; ignored")
+            }
             50 => Command::Tile(self.properties(opcode, table, rows, width)?),
+            51 => {
+                self.properties(opcode, table, rows, width)?;
+                Command::Ignored("SliderNew (0x33) is not supported; ignored")
+            }
             52 => Command::Scrollbar(self.properties(opcode, table, rows, width)?),
+            53 => {
+                self.properties(opcode, table, rows, width)?;
+                Command::Ignored("GaugeNew (0x35) is not supported; ignored")
+            }
+            54 => {
+                self.properties(opcode, table, rows, width)?;
+                Command::Ignored("CGCaption (0x36) is not supported; ignored")
+            }
             55 => Command::MediaPlay(self.expression()?),
             56 => Command::PreviewMenu(self.properties(opcode, table, rows, width)?),
             57 => Command::PropertyMotion {
@@ -515,20 +611,31 @@ impl<'a> Reader<'a> {
             ),
             // Component instructions share the property table even where their behavior
             // is outside this player. Keeping record boundaries allows branch-over.
-            12 | 36 | 37 | 44 | 48..=49 | 51 | 53..=54 => {
+            36 | 37 => {
                 self.properties(opcode, table, rows, width)?;
-                Command::Unsupported
+                Command::Ignored(if opcode == 36 {
+                    "ParticleNew (0x24) particle effects are not supported; ignored"
+                } else {
+                    "FireNew (0x25) flame effects are not supported; ignored"
+                })
             }
-            46 | 47 | 61..=63 => Command::Unsupported,
+            // Compiler directives are removed from the scenario by LiveMaker itself.
+            61..=63 => Command::Directive,
+            // An unknown record has an unknown length: failing the parse keeps the
+            // instruction stream consistent instead of guessing a payload size.
             _ => return Err(self.error(format!("unsupported LSB opcode {opcode:#04x}"))),
         })
     }
 
-    fn unsupported_expressions(&mut self, count: usize) -> Result<Command, ScriptError> {
+    fn unsupported_expressions(
+        &mut self,
+        count: usize,
+        reason: &'static str,
+    ) -> Result<Command, ScriptError> {
         for _ in 0..count {
             self.expression()?;
         }
-        Ok(Command::Unsupported)
+        Ok(Command::Ignored(reason))
     }
 
     fn words(&mut self) -> Result<Vec<Word>, ScriptError> {
@@ -543,6 +650,7 @@ impl<'a> Reader<'a> {
             )));
         }
         let new_links = version == b"105";
+        // Decorators are not rendered yet, but their payload must be consumed exactly.
         for _ in 0..self.count(38, MAX_WORDS)? {
             self.take(22)?;
             self.discard_string()?;
@@ -568,6 +676,15 @@ impl<'a> Reader<'a> {
         let mut run = String::new();
         for _ in 0..count {
             let kind = self.byte()?;
+            // LiveMaker silently ignores an unknown glyph: the type byte is the
+            // whole record, so skipping it cannot desynchronize the stream.
+            if !matches!(kind, 1..=7 | 9 | 10) {
+                self.warn(format!(
+                    "TpWord glyph kind {kind:#04x} ignored (at byte {:#x})",
+                    self.offset - 1
+                ));
+                continue;
+            }
             let condition = self.u32()? as i32;
             let word = match kind {
                 1 => {
@@ -582,36 +699,53 @@ impl<'a> Reader<'a> {
                     let piece = self.decode(&ch[width..])?;
                     self.u32()?; // decorator index
                     if linked {
-                        Word::Unsupported("interactive text link")
-                    } else {
-                        Word::Text(piece)
+                        // Links need hit-testing that this player does not implement yet;
+                        // keep the text instead of losing the line.
+                        self.warn("TpWord text links are displayed without click behavior");
                     }
+                    Word::Text(piece)
                 }
                 2 => {
-                    self.byte()?;
-                    if new_links {
-                        self.take(9)?;
+                    let align = self.byte()?;
+                    let (padleft, padright, noheight) = if new_links {
+                        (
+                            self.u32()? as i32,
+                            self.u32()? as i32,
+                            self.byte()? as i32,
+                        )
+                    } else {
+                        (0, 0, 0)
+                    };
+                    Word::Div {
+                        align,
+                        padleft,
+                        padright,
+                        noheight,
                     }
-                    continue;
                 }
                 3 => match self.byte()? {
                     0 => Word::Line,
                     1 => Word::Page,
                     2 => Word::Pause,
                     3 => Word::Clear,
-                    other => return Err(self.error(format!("unknown TpWord break type {other}"))),
+                    _ => Word::Unsupported("TpWord unknown break type"),
                 },
-                4 | 5 => continue,
+                4 => Word::Indent,
+                5 => Word::Undent,
                 6 => Word::Event(self.string()?),
                 7 | 10 => {
-                    self.take(8)?;
+                    self.take(8)?; // decorator + unknown field
                     if new_links {
                         self.u32()?;
                     } else {
                         self.discard_string()?;
                     }
                     let variable = self.string()?;
-                    Word::Variable(variable)
+                    if kind == 10 {
+                        Word::History(variable)
+                    } else {
+                        Word::Variable(variable)
+                    }
                 }
                 9 => {
                     if new_links {
@@ -619,17 +753,18 @@ impl<'a> Reader<'a> {
                     } else {
                         self.discard_string()?;
                     }
-                    self.u32()?;
-                    self.discard_string()?;
-                    self.byte()?;
-                    self.discard_string()?;
+                    self.u32()?; // text speed
+                    self.discard_string()?; // source
+                    self.byte()?; // align
+                    self.discard_string()?; // hover source
                     if new_links {
-                        self.take(16)?;
-                        self.discard_string()?;
+                        self.take(16)?; // margins
+                        self.discard_string()?; // down source
                     }
                     Word::Unsupported("inline image")
                 }
-                other => return Err(self.error(format!("unsupported TpWord glyph {other:#04x}"))),
+                // The guard above rejects anything else.
+                _ => unreachable!(),
             };
             if let Some(target) = conditions
                 .get(condition as usize)
@@ -653,5 +788,235 @@ impl<'a> Reader<'a> {
         }
         self.end()?;
         Ok(words)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_string(out: &mut Vec<u8>, value: &str) {
+        out.extend((value.len() as u32).to_le_bytes());
+        out.extend(value.as_bytes());
+    }
+
+    fn push_expr_literal(out: &mut Vec<u8>, value: i32) {
+        out.extend(1u32.to_le_bytes()); // one operation
+        out.push(1); // assignment operator
+        push_string(out, ""); // destination
+        out.extend(1u32.to_le_bytes()); // arity
+        out.push(1); // integer literal operand
+        out.extend(value.to_le_bytes());
+    }
+
+    fn push_empty_expr(out: &mut Vec<u8>) {
+        out.extend(0u32.to_le_bytes());
+    }
+
+    fn push_target(out: &mut Vec<u8>, path: &str, line: u32) {
+        push_string(out, path);
+        out.extend(line.to_le_bytes());
+    }
+
+    fn push_instruction(out: &mut Vec<u8>, opcode: u8, line: u32, payload: &[u8]) {
+        out.push(opcode);
+        out.extend(0u32.to_le_bytes()); // indent
+        out.push(0); // muted
+        out.push(0); // not_update
+        out.extend(line.to_le_bytes());
+        out.extend(payload);
+    }
+
+    fn program(rows: u32, width: u32, table: Vec<u8>, body: &[u8], count: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(117u32.to_le_bytes());
+        out.push(0); // flags
+        out.extend(rows.to_le_bytes());
+        out.extend(width.to_le_bytes());
+        out.extend(table);
+        out.extend(count.to_le_bytes());
+        out.extend(body);
+        out
+    }
+
+    fn char_payload(text: &str, version_105: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(0i32.to_le_bytes()); // condition
+        if version_105 {
+            out.extend(0i32.to_le_bytes()); // link index
+        } else {
+            push_string(&mut out, "");
+        }
+        out.extend(0u32.to_le_bytes()); // text speed
+        let mut encoded = [0u8; 2];
+        for (index, byte) in text.bytes().enumerate().take(2) {
+            encoded[index] = byte;
+        }
+        out.extend(u16::from_le_bytes(encoded).to_le_bytes());
+        out.extend(0i32.to_le_bytes()); // decorator
+        out
+    }
+
+    fn words_blob(version: &str, body: &[u8], count: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(b"TpWord");
+        out.extend(version.as_bytes());
+        out.extend(0u32.to_le_bytes()); // decorators
+        out.extend(0u32.to_le_bytes()); // conditions
+        out.extend(0u32.to_le_bytes()); // links
+        out.extend(count.to_le_bytes());
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn every_formerly_fatal_opcode_keeps_its_record_boundary() {
+        let mut body = Vec::new();
+        let mut line = 0u32;
+        let mut instruction = |payload: Vec<u8>, opcode: u8| {
+            push_instruction(&mut body, opcode, line, &payload);
+            line += 1;
+        };
+        // Movie (props only), CallHist (5 exprs), GameSave/GameLoad, PCReset/Reset.
+        instruction(Vec::new(), 0x0c);
+        let mut payload = Vec::new();
+        for _ in 0..5 {
+            push_empty_expr(&mut payload);
+        }
+        instruction(payload, 0x1d);
+        let mut payload = Vec::new();
+        push_expr_literal(&mut payload, 0);
+        push_string(&mut payload, "save.lsb");
+        payload.extend(0u32.to_le_bytes());
+        push_empty_expr(&mut payload);
+        instruction(payload, 0x26);
+        let mut payload = Vec::new();
+        push_expr_literal(&mut payload, 1);
+        instruction(payload, 0x27);
+        let mut payload = Vec::new();
+        push_target(&mut payload, "start.lsb", 0);
+        payload.push(1);
+        instruction(payload, 0x28);
+        let mut payload = Vec::new();
+        push_target(&mut payload, "start.lsb", 0);
+        payload.push(0);
+        instruction(payload, 0x29);
+        // DoEvent/ClrRead and the IFDEF family have no payload at all.
+        instruction(Vec::new(), 0x2e);
+        instruction(Vec::new(), 0x2f);
+        instruction(Vec::new(), 0x3d);
+        instruction(Vec::new(), 0x3e);
+        instruction(Vec::new(), 0x3f);
+        // Component commands whose properties are all disabled.
+        for opcode in [0x24, 0x25, 0x2c, 0x30, 0x31, 0x32, 0x33, 0x35, 0x36] {
+            instruction(Vec::new(), opcode);
+        }
+        let count = line;
+        let bytes = program(64, 1, vec![0; 64], &body, count);
+        let parsed = Program::parse(&bytes).unwrap();
+        assert_eq!(parsed.command_count(), count as usize);
+        let ignored = parsed
+            .instructions
+            .iter()
+            .filter(|item| matches!(item.command, Command::Ignored(_)))
+            .count();
+        assert_eq!(
+            ignored, 14,
+            "Movie, CallHist, GameSave/Load, DoEvent/ClrRead and the effects/components"
+        );
+        assert!(parsed
+            .instructions
+            .iter()
+            .any(|item| matches!(item.command, Command::Reset { full: false, .. })));
+        assert!(parsed
+            .instructions
+            .iter()
+            .any(|item| matches!(item.command, Command::Reset { full: true, .. })));
+        assert_eq!(
+            parsed
+                .instructions
+                .iter()
+                .filter(|item| matches!(item.command, Command::Directive))
+                .count(),
+            3
+        );
+        assert!(parsed.warnings().next().is_none());
+    }
+
+    #[test]
+    fn unknown_and_history_only_glyphs_degrade_without_desync() {
+        let mut body = Vec::new();
+        body.push(0x08); // unknown glyph: one byte, no condition field
+        body.push(0x01); // Char
+        body.extend(char_payload("A", true));
+        body.push(0x0a); // HistChar (TWdOpeVar layout)
+        body.extend(0i32.to_le_bytes()); // condition
+        body.extend(0i32.to_le_bytes()); // decorator
+        body.extend(0u32.to_le_bytes()); // unknown
+        body.extend(0i32.to_le_bytes()); // link
+        push_string(&mut body, "Name");
+        body.push(0x02); // Div
+        body.extend(0i32.to_le_bytes()); // condition
+        body.push(1); // align
+        body.extend(4i32.to_le_bytes());
+        body.extend(5i32.to_le_bytes());
+        body.push(0); // noheight
+        body.push(0x04); // Indent
+        body.extend(0i32.to_le_bytes()); // condition
+        body.push(0x05); // Undent
+        body.extend(0i32.to_le_bytes()); // condition
+        body.push(0x03); // Break
+        body.extend(0i32.to_le_bytes()); // condition
+        body.push(0); // line break
+        // Seven glyph records; the unknown one is skipped without a condition field.
+        let blob = words_blob("105", &body, 7);
+        let mut reader = Reader::new(&blob);
+        let words = reader.words().unwrap();
+        assert_eq!(words.len(), 6, "{words:?}");
+        assert!(matches!(&words[0], Word::Text(text) if text == "A"));
+        assert!(matches!(&words[1], Word::History(name) if name == "Name"));
+        assert!(matches!(&words[2], Word::Div { align: 1, padleft: 4, padright: 5, noheight: 0 }));
+        assert!(matches!(words[3], Word::Indent));
+        assert!(matches!(words[4], Word::Undent));
+        assert!(matches!(words[5], Word::Line));
+        assert!(reader.warnings.iter().any(|item| item.contains("glyph kind 0x08")));
+        assert!(!reader.warnings.iter().any(|item| item.contains("break")));
+    }
+
+    #[test]
+    fn version_104_history_glyphs_use_link_names() {
+        let mut body = Vec::new();
+        body.push(0x0a); // HistChar
+        body.extend(0i32.to_le_bytes()); // condition
+        body.extend(0i32.to_le_bytes()); // decorator
+        body.extend(0u32.to_le_bytes()); // unknown
+        push_string(&mut body, ""); // link name
+        push_string(&mut body, "Seen");
+        let mut blob = Vec::new();
+        blob.extend(b"TpWord104");
+        blob.extend(0u32.to_le_bytes()); // decorators
+        blob.extend(0u32.to_le_bytes()); // conditions
+        blob.extend(1u32.to_le_bytes()); // glyphs (no links section before v105)
+        blob.extend(&body);
+        let mut reader = Reader::new(&blob);
+        let words = reader.words().unwrap();
+        assert!(matches!(&words[0], Word::History(name) if name == "Seen"));
+        assert!(reader.warnings.is_empty());
+    }
+
+    #[test]
+    fn undefined_property_ids_warn_but_still_parse() {
+        // Row 8 (Box) enables property 175 (21*8+6+1), above PR_PADDING_RIGHT.
+        let mut table = vec![0u8; 64 * 22];
+        table[8 * 22 + 21] = 1 << 6;
+        let mut body = Vec::new();
+        let mut payload = Vec::new();
+        push_expr_literal(&mut payload, 0);
+        push_instruction(&mut body, 8, 0, &payload);
+        let bytes = program(64, 22, table, &body, 1);
+        let parsed = Program::parse(&bytes).unwrap();
+        let warnings: Vec<_> = parsed.warnings().collect();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("property 175"), "{warnings:?}");
     }
 }
