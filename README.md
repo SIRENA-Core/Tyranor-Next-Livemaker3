@@ -79,7 +79,7 @@ Rust 的封包、脚本和安卓桥接代码在 [src](src)，模块描述、Andr
 
 ### 0.7.0 桌面与 APK
 
-- 桌面：`tools/cargo-local test --locked` 共 65 项通过，`check --all-targets` 无警告。用真实封包复验《タマシイ横丁》Ver.1.02 标题与开场、《彼のおもいで》Ver.1.01 标题；设置/继续等系统菜单路径不再因 `SaveScreen` 等指令中断，而是记录警告继续。
+- 桌面：`tools/cargo-local test --locked` 共 64 项通过，`check --all-targets` 无警告。用真实封包复验《タマシイ横丁》Ver.1.02 标题与开场、《彼のおもいで》Ver.1.01 标题；设置/继续等系统菜单路径不再因 `SaveScreen` 等指令中断，而是记录警告继续。
 - APK：`LiveMakerRuntime.apk`，versionName 0.7.0 / versionCode 9，约 3.5 MiB，含 arm64-v8a 与 x86_64 库，APK Signature Scheme v2/v3 校验通过、16 KB ZIP 对齐通过。
 - Android 15（arm64 模拟器）：原创样例两个结局均走通；在选项处存档后强制停止进程，重新启动并从槽位 2 读档可恢复选项。标题淡入的录屏逐帧亮度由约 3 升到 137，确认 `Flip` 交叉淡入生效；《タマシイ横丁》标题、开场对白和《彼のおもいで》标题、设置菜单均正常显示。
 - 已知差异：设置菜单在 `SaveScreen` 被跳过后黑底（提示 `mem:__workscr.gal` 不可用），但文字与滑条图层仍可操作。
