@@ -913,7 +913,7 @@ impl Vm {
         let history_limits = &mut self.history_limits;
         let random_state = &mut self.random_state;
         let history_count = self.history_count;
-        let mut notes: Vec<&'static str> = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
         let result =
             self.variables
                 .evaluate(expression, &mut |opcode, args| match (opcode, args) {
@@ -1101,36 +1101,41 @@ impl Vm {
                     // Desktop/system functions that cannot work in this runtime degrade
                     // to a warning plus a safe return value instead of killing the scene.
                     (0x89, _) => {
-                        notes.push("SaveScreen (0x89) is not supported; screenshot skipped");
+                        notes.push("SaveScreen (0x89) is not supported; screenshot skipped".to_string());
                         Ok(Value::Flag(false))
                     }
                     (0x87, _) => {
-                        notes.push("OpenUrl (0x87) is not supported; URL ignored");
+                        notes.push("OpenUrl (0x87) is not supported; URL ignored".to_string());
                         Ok(Value::Empty)
                     }
                     (0x7d, _) => {
-                        notes.push("SetWallPaper (0x7D) is not supported; ignored");
+                        notes.push("SetWallPaper (0x7D) is not supported; ignored".to_string());
                         Ok(Value::Flag(false))
                     }
                     // Original save-slot UI is unavailable; report an empty caption list.
                     (0x1b, _) => {
-                        notes.push("GetSaveCaption (0x1B) needs the original save UI; ignored");
+                        notes.push("GetSaveCaption (0x1B) needs the original save UI; ignored".to_string());
                         Ok(Value::Str(String::new()))
                     }
                     (0x86, _) => {
-                        notes.push("ListSaveCaption (0x86) needs the original save UI; ignored");
+                        notes.push("ListSaveCaption (0x86) needs the original save UI; ignored".to_string());
                         Ok(Value::Array(Arc::new(Vec::new())))
                     }
                     (0x94..=0x96, _) => {
-                        notes.push("File dialogs (0x94-0x96) are not supported; ignored");
+                        notes.push("File dialogs (0x94-0x96) are not supported; ignored".to_string());
                         Ok(Value::Flag(false))
                     }
-                    _ => database.evaluate(opcode, args, resources)?.ok_or_else(|| {
-                        fail(format!(
-                            "unsupported expression function {opcode:#04x} with {} operands",
-                            args.len()
-                        ))
-                    }),
+                    _ => match database.evaluate(opcode, args, resources)? {
+                        Some(value) => Ok(value),
+                        None => {
+                            notes.push(format!(
+                                "unsupported expression function {opcode:#04x} with {} operands; \
+                                 treated as an empty value",
+                                args.len()
+                            ));
+                            Ok(Value::Empty)
+                        }
+                    },
                 });
         for note in notes {
             self.warn(note);
@@ -4162,6 +4167,23 @@ mod transition_tests {
         assert!(!crossfade_requested(1, 0));
         assert!(crossfade_requested(1, 500));
         assert!(crossfade_requested(999, 500));
+    }
+
+    #[test]
+    fn unknown_expression_functions_degrade_to_empty_values() {
+        use super::expression::{Operand, Operation};
+        let expression = Expression(vec![Operation {
+            opcode: 0x0b,
+            destination: String::new(),
+            function: Some(0x54),
+            args: vec![Operand::Literal(Value::Int(1))],
+        }]);
+        let mut vm = Vm::new("start.lsb").unwrap();
+        assert!(matches!(vm.eval(&expression).unwrap(), Value::Empty));
+        assert!(vm
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("0x54")));
     }
 
     #[test]
