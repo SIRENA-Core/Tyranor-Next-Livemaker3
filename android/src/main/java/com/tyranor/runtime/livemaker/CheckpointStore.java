@@ -17,18 +17,37 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Objects;
 
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 import org.json.JSONTokener;
 
-/** Per-game replay checkpoints for the runtime's deterministic input model. */
+/**
+ * Per-game replay checkpoints for the runtime's deterministic input model.
+ *
+ * <p>Format 3 adds the timed-frame index and a stronger scene identity. Version 1 and 2 files
+ * are still readable; they predate timed-frame bookkeeping, so they resume the current scene's
+ * timed sequence from index 0 instead of skipping it. The archive digest is cached per store
+ * instance by member identity (canonical path, size, mtime, inode) because hashing a large
+ * game takes seconds on a phone.
+ *
+ * <p>Manual verification (this build has no JVM test harness): compile this file and
+ * {@code InputHistory.java} against an {@code org.json} jar plus the desktop JDK, then exercise
+ * save/read round trips, v1/v2 fixtures, oversized writes, a truncated file, and modifying
+ * {@code game.dat} between a save and a read to observe a fresh digest. The same checks run
+ * end to end through the emulator save/load menu.
+ */
 final class CheckpointStore {
     static final int SLOTS = 3;
+    static final int FORMAT = 3;
     private static final int MAX_FILE_BYTES = InputHistory.MAX_BYTES + 1024;
+    private static final int MAX_TIMED_INDEX = 1_000_000;
     private final File game;
     private final Path directory;
+    /** Digest of the current game members plus the stamps it was computed from. */
+    private ArchiveHash archive;
 
     CheckpointStore(File game) {
         this.game = game;
@@ -38,12 +57,18 @@ final class CheckpointStore {
     static final class Checkpoint {
         final InputHistory inputs;
         final String sceneHash;
-        final boolean legacy;
+        final int version;
+        final int timedIndex;
 
-        Checkpoint(InputHistory inputs, String sceneHash, boolean legacy) {
+        Checkpoint(InputHistory inputs, String sceneHash, int version, int timedIndex) {
             this.inputs = inputs;
             this.sceneHash = sceneHash;
-            this.legacy = legacy;
+            this.version = version;
+            this.timedIndex = timedIndex;
+        }
+
+        boolean legacy() {
+            return version == 1;
         }
     }
 
@@ -78,13 +103,24 @@ final class CheckpointStore {
         return dates;
     }
 
-    void save(int slot, InputHistory inputs, String sceneHash) throws IOException, JSONException {
+    void save(int slot, InputHistory inputs, String sceneHash, int timedIndex)
+            throws IOException, JSONException {
+        if (timedIndex < 0 || timedIndex > MAX_TIMED_INDEX) {
+            throw new IOException("Invalid timed frame index");
+        }
+        if (sceneHash == null || !sceneHash.matches("[0-9a-f]{64}")) {
+            throw new IOException("Invalid scene hash");
+        }
         JSONObject json = new JSONObject();
-        json.put("version", 2);
+        json.put("version", FORMAT);
         json.put("archive", archiveHash());
         json.put("scene", sceneHash);
         json.put("inputs", inputs.toJson());
+        json.put("timed_index", timedIndex);
         byte[] data = json.toString().getBytes(StandardCharsets.UTF_8);
+        // Reads already cap at MAX_FILE_BYTES; reject an oversized write before touching disk
+        // so a checkpoint can never become unreadable by its own writer.
+        if (data.length > MAX_FILE_BYTES) throw new IOException("Oversized checkpoint");
         if (!directoryExists()) {
             try {
                 Files.createDirectory(directory);
@@ -125,52 +161,142 @@ final class CheckpointStore {
             throw new IOException("Invalid checkpoint");
         }
         JSONObject json = (JSONObject) value;
-        Object version = json.opt("version");
-        boolean legacy = Integer.valueOf(1).equals(version);
-        if (!legacy && !Integer.valueOf(2).equals(version)) throw new IOException("Unknown checkpoint format");
+        Object versionValue = json.opt("version");
+        int version;
+        if (Integer.valueOf(1).equals(versionValue)) {
+            version = 1;
+        } else if (Integer.valueOf(2).equals(versionValue)) {
+            version = 2;
+        } else if (Integer.valueOf(FORMAT).equals(versionValue)) {
+            version = FORMAT;
+        } else {
+            throw new IOException("Unknown checkpoint format");
+        }
         Object archive = json.opt("archive");
         Object scene = json.opt("scene");
         JSONArray actions = json.optJSONArray("inputs");
-        if (json.length() != 4 || !(archive instanceof String) || !(scene instanceof String)
+        int timedIndex = 0;
+        if (version >= FORMAT) {
+            if (json.length() != 5) throw new IOException("Invalid checkpoint members");
+            Object timed = json.opt("timed_index");
+            if (!(timed instanceof Integer) || (Integer) timed < 0
+                    || (Integer) timed > MAX_TIMED_INDEX) {
+                throw new IOException("Invalid timed frame index");
+            }
+            timedIndex = (Integer) timed;
+        } else if (json.length() != 4) {
+            throw new IOException("Invalid checkpoint members");
+        }
+        if (!(archive instanceof String) || !(scene instanceof String)
                 || !((String) scene).matches("[0-9a-f]{64}") || actions == null) {
             throw new IOException("Invalid checkpoint members");
         }
-        InputHistory history = InputHistory.decode(actions, legacy);
+        // Version 1 stored bare integer actions; versions 2 and 3 may also carry text input.
+        InputHistory history = InputHistory.decode(actions, version == 1);
         if (!archiveHash().equals(archive)) throw new IOException("Archive has changed");
-        return new Checkpoint(history, (String) scene, legacy);
+        return new Checkpoint(history, (String) scene, version, timedIndex);
+    }
+
+    /**
+     * Identity of one game member: canonical path, size, mtime, and inode when available.
+     * Same-size, same-mtime replacements on a different inode are still caught.
+     */
+    private static final class Stamp {
+        final Path path;
+        final long size;
+        final long modified;
+        final Object key;
+
+        private Stamp(Path path, long size, long modified, Object key) {
+            this.path = path;
+            this.size = size;
+            this.modified = modified;
+            this.key = key;
+        }
+
+        static Stamp read(Path member) throws IOException {
+            Path path = member.toRealPath();
+            BasicFileAttributes info = Files.readAttributes(path, BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS);
+            if (!info.isRegularFile()) throw new IOException("Invalid game file");
+            return new Stamp(path, info.size(), info.lastModifiedTime().toMillis(),
+                    info.fileKey());
+        }
+
+        boolean matches(Stamp other) {
+            return other != null && path.equals(other.path) && size == other.size
+                    && modified == other.modified && Objects.equals(key, other.key);
+        }
+    }
+
+    private static final class ArchiveHash {
+        final Stamp dat;
+        final Stamp ext;
+        final String digest;
+
+        ArchiveHash(Stamp dat, Stamp ext, String digest) {
+            this.dat = dat;
+            this.ext = ext;
+            this.digest = digest;
+        }
+
+        boolean matches(Stamp dat, Stamp ext) {
+            if (!this.dat.matches(dat)) return false;
+            return this.ext == null ? ext == null : this.ext.matches(ext);
+        }
+    }
+
+    private Path member(String name, boolean required) throws IOException {
+        File[] members = game.listFiles();
+        if (members == null) throw new IOException("Game directory unreadable");
+        File match = null;
+        for (File file : members) {
+            if (file.getName().equalsIgnoreCase(name)) {
+                if (match != null) throw new IOException("Ambiguous game file");
+                match = file;
+            }
+        }
+        if (match == null) {
+            if (required) throw new IOException("Missing " + name);
+            return null;
+        }
+        return match.toPath();
     }
 
     // Include semantically separate DAT and EXT files in an unambiguous order.
-    private String archiveHash() throws IOException {
-        File[] members = game.listFiles();
-        if (members == null) throw new IOException("Game directory unreadable");
+    private synchronized String archiveHash() throws IOException {
+        Path datPath = member("game.dat", true);
+        Path extPath = member("game.ext", false);
+        Stamp dat = Stamp.read(datPath);
+        Stamp ext = extPath == null ? null : Stamp.read(extPath);
+        ArchiveHash cached = archive;
+        if (cached != null && cached.matches(dat, ext)) return cached.digest;
+        String digest = computeArchiveHash(dat, ext);
+        archive = new ArchiveHash(dat, ext, digest);
+        return digest;
+    }
+
+    private static String computeArchiveHash(Stamp dat, Stamp ext) throws IOException {
         MessageDigest sum = digest();
-        for (String expected : new String[]{"game.dat", "game.ext"}) {
-            File match = null;
-            for (File file : members) {
-                if (file.getName().equalsIgnoreCase(expected)) {
-                    if (match != null) throw new IOException("Ambiguous game file");
-                    match = file;
-                }
-            }
-            if (match == null) {
-                if (expected.equals("game.dat")) throw new IOException("Missing game.dat");
+        for (Stamp stamp : new Stamp[]{dat, ext}) {
+            if (stamp == null) {
                 sum.update((byte) 0);
                 continue;
             }
-            Path p = match.toPath();
-            BasicFileAttributes info = Files.readAttributes(p, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            if (!info.isRegularFile()) throw new IOException("Invalid game file");
             sum.update((byte) 1);
-            sum.update(ByteBuffer.allocate(8).putLong(info.size()).array());
-            try (InputStream in = Files.newInputStream(p, LinkOption.NOFOLLOW_LINKS)) {
+            sum.update(ByteBuffer.allocate(8).putLong(stamp.size).array());
+            try (InputStream in = Files.newInputStream(stamp.path, LinkOption.NOFOLLOW_LINKS)) {
                 byte[] block = new byte[65536];
                 long length = 0;
                 for (int n; (n = in.read(block)) != -1;) {
                     sum.update(block, 0, n);
                     length += n;
                 }
-                if (length != info.size()) throw new IOException("Game changed during read");
+                if (length != stamp.size) throw new IOException("Game changed during read");
+            }
+            // Refuse to cache a digest that may describe a mixture of two file versions.
+            if (!stamp.matches(Stamp.read(stamp.path))) {
+                throw new IOException("Game changed during read");
             }
         }
         return hex(sum.digest());
