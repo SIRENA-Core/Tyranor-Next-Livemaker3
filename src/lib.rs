@@ -75,8 +75,10 @@ impl GameSession {
                 continue;
             };
             if ext == "gal" {
-                if let Ok((width, height)) = image_dimensions(archive, &path) {
+                if let Ok((width, height, frames)) = image_dimensions(archive, &path) {
                     vm.insert_image_size(&path, width as i32, height as i32)
+                        .map_err(|e| e.to_string())?;
+                    vm.insert_image_frames(&path, frames)
                         .map_err(|e| e.to_string())?;
                 }
                 continue;
@@ -171,24 +173,27 @@ pub fn evaluate(archive: &mut Archive, inputs: &[i32]) -> Result<script::Scene> 
 }
 
 // Image dimensions are used to place anchored components before any pixels are decoded.
-fn image_dimensions(archive: &mut Archive, path: &str) -> Result<(u32, u32)> {
-    let mut header = archive.prefix(path, 23)?;
-    if header.starts_with(b"GaleX200") {
-        let length = header.get(8..12).ok_or("Truncated GAL/X header")?;
-        let length = u32::from_le_bytes(length.try_into().unwrap()) as usize;
-        if length > 2 * 1024 * 1024 {
-            return Err("Oversized GAL/X header".into());
-        }
-        header = archive.prefix(path, length + 12)?;
+// The frame count tells the script layer whether the image is animated.
+fn image_dimensions(archive: &mut Archive, path: &str) -> Result<(u32, u32, u32)> {
+    let raw = archive.read(path)?;
+    if raw.starts_with(b"LiveCinema") {
+        let width = raw.get(13..17).ok_or("Truncated LiveCinema header")?;
+        let height = raw.get(17..21).ok_or("Truncated LiveCinema header")?;
+        let width = u32::from_le_bytes(width.try_into().unwrap());
+        let height = u32::from_le_bytes(height.try_into().unwrap());
+        return Ok((width, height, 1));
     }
-    gal::dimensions(&header)
+    let (width, height) = gal::dimensions(&raw)?;
+    // An unsupported frame table degrades to a static image instead of hiding it.
+    let frames = gal::frame_count(&raw).unwrap_or(1);
+    Ok((width, height, frames))
 }
 
-pub fn artwork(archive: &mut Archive, path: &str) -> Result<gal::GalImage> {
+pub fn artwork(archive: &mut Archive, path: &str, frame: u32) -> Result<gal::GalImage> {
     let raw = archive.read(path)?;
     if raw.starts_with(b"LiveCinema") {
         cinema::poster(archive, path, &raw)
     } else {
-        gal::decode(&raw)
+        gal::decode_frame(&raw, frame)
     }
 }

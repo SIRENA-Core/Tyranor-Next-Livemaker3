@@ -276,7 +276,8 @@ impl<'a> Reader<'a> {
     /// Record one deterministic diagnostic, deduplicated and bounded.
     fn warn(&mut self, message: impl Into<String>) {
         let message = message.into();
-        if self.warnings.len() < MAX_WARNINGS && !self.warnings.iter().any(|item| *item == message) {
+        if self.warnings.len() < MAX_WARNINGS && !self.warnings.iter().any(|item| *item == message)
+        {
             self.warnings.push(message);
         }
     }
@@ -700,11 +701,7 @@ impl<'a> Reader<'a> {
                 2 => {
                     let align = self.byte()?;
                     let (padleft, padright, noheight) = if new_links {
-                        (
-                            self.u32()? as i32,
-                            self.u32()? as i32,
-                            self.byte()? as i32,
-                        )
+                        (self.u32()? as i32, self.u32()? as i32, self.byte()? as i32)
                     } else {
                         (0, 0, 0)
                     };
@@ -960,18 +957,29 @@ mod tests {
         body.push(0x03); // Break
         body.extend(0i32.to_le_bytes()); // condition
         body.push(0); // line break
-        // Seven glyph records; the unknown one is skipped without a condition field.
+                      // Seven glyph records; the unknown one is skipped without a condition field.
         let blob = words_blob("105", &body, 7);
         let mut reader = Reader::new(&blob);
         let words = reader.words().unwrap();
         assert_eq!(words.len(), 6, "{words:?}");
         assert!(matches!(&words[0], Word::Text(text) if text == "A"));
         assert!(matches!(&words[1], Word::History(name) if name == "Name"));
-        assert!(matches!(&words[2], Word::Div { align: 1, padleft: 4, padright: 5, noheight: 0 }));
+        assert!(matches!(
+            &words[2],
+            Word::Div {
+                align: 1,
+                padleft: 4,
+                padright: 5,
+                noheight: 0
+            }
+        ));
         assert!(matches!(words[3], Word::Indent));
         assert!(matches!(words[4], Word::Undent));
         assert!(matches!(words[5], Word::Line));
-        assert!(reader.warnings.iter().any(|item| item.contains("glyph kind 0x08")));
+        assert!(reader
+            .warnings
+            .iter()
+            .any(|item| item.contains("glyph kind 0x08")));
         assert!(!reader.warnings.iter().any(|item| item.contains("break")));
     }
 

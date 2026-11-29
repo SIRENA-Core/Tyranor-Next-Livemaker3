@@ -156,7 +156,7 @@ fn load(scene: Vec<u8>, extra: &[(&str, Vec<u8>)]) -> (Archive, PathBuf) {
 
 fn render(scene: Vec<u8>) -> GalImage {
     let (mut archive, directory) = load(scene, &[]);
-    let poster = artwork(&mut archive, "scene/history.lcm").unwrap();
+    let poster = artwork(&mut archive, "scene/history.lcm", 0).unwrap();
     std::fs::remove_dir_all(directory).ok();
     poster
 }
@@ -219,7 +219,7 @@ fn rejects_bad_signatures_and_truncated_tracks() {
         ),
         &[],
     );
-    assert!(artwork(&mut archive, "scene/history.lcm").is_err());
+    assert!(artwork(&mut archive, "scene/history.lcm", 0).is_err());
     std::fs::remove_dir_all(directory).ok();
 
     let scene = cinema(
@@ -229,7 +229,7 @@ fn rejects_bad_signatures_and_truncated_tracks() {
         b"LiveCinema108",
     );
     let (mut archive, directory) = load(scene[..scene.len() - 1].to_vec(), &[]);
-    assert!(artwork(&mut archive, "scene/history.lcm").is_err());
+    assert!(artwork(&mut archive, "scene/history.lcm", 0).is_err());
     std::fs::remove_dir_all(directory).ok();
 
     let mut scene = cinema(
@@ -240,7 +240,7 @@ fn rejects_bad_signatures_and_truncated_tracks() {
     );
     scene[13..17].copy_from_slice(&0u32.to_le_bytes());
     let (mut archive, directory) = load(scene, &[]);
-    assert!(artwork(&mut archive, "scene/history.lcm").is_err());
+    assert!(artwork(&mut archive, "scene/history.lcm", 0).is_err());
     std::fs::remove_dir_all(directory).ok();
 }
 
@@ -255,6 +255,6 @@ fn missing_scene_member_is_an_error() {
         ),
         &[],
     );
-    assert!(artwork(&mut archive, "scene/missing.lcm").is_err());
+    assert!(artwork(&mut archive, "scene/missing.lcm", 0).is_err());
     std::fs::remove_dir_all(directory).ok();
 }
