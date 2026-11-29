@@ -27,17 +27,44 @@ fail() {
     exit 1
 }
 
+# Resolve symlinks and relative paths without GNU realpath -m, which macOS
+# lacks. Missing trailing components are kept as-is.
+resolve_path() {
+    local path=$1 parent name
+    case "$path" in
+        /*) ;;
+        *) path=$PWD/$path ;;
+    esac
+    if [[ -d "$path" ]]; then
+        (cd -- "$path" && pwd -P)
+        return 0
+    fi
+    parent=$(dirname -- "$path")
+    name=$(basename -- "$path")
+    if [[ -d "$parent" ]]; then
+        printf '%s/%s\n' "$(cd -- "$parent" && pwd -P)" "$name"
+    else
+        printf '%s/%s\n' "$(resolve_path "$parent")" "$name"
+    fi
+}
+
 sdk=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}
 [[ -n "$sdk" ]] || fail 'Set ANDROID_SDK_ROOT or ANDROID_HOME to an installed Android SDK.'
-sdk=$(realpath -- "$sdk")
+sdk=$(resolve_path "$sdk")
 android_jar="$sdk/platforms/android-${LIVEMAKER_COMPILE_API:-36}/android.jar"
 tools="$sdk/build-tools/${LIVEMAKER_BUILD_TOOLS:-36.0.0}"
 jdk=${JAVA_HOME:-}
 if [[ -z "$jdk" ]]; then
-    javac_path=$(command -v javac) || fail 'Set JAVA_HOME or put the JDK on PATH.'
-    jdk=$(dirname -- "$(dirname -- "$(realpath -- "$javac_path")")")
+    if [[ "$(uname -s)" == Darwin && -x /usr/libexec/java_home ]]; then
+        jdk=$(/usr/libexec/java_home 2>/dev/null) || jdk=
+    fi
 fi
-jdk=$(realpath -- "$jdk")
+if [[ -z "$jdk" ]]; then
+    javac_path=$(command -v javac) || fail 'Set JAVA_HOME or put the JDK on PATH.'
+    javac_path=$(resolve_path "$javac_path")
+    jdk=$(dirname -- "$(dirname -- "$javac_path")")
+fi
+jdk=$(resolve_path "$jdk")
 [[ -f "$android_jar" ]] || fail "Android platform not found: $android_jar"
 for executable in "$tools/aapt2" "$tools/zipalign" "$jdk/bin/javac" "$jdk/bin/java" \
         "$jdk/bin/jar" "$jdk/bin/keytool"; do
@@ -48,13 +75,13 @@ for tool_jar in "$tools/lib/d8.jar" "$tools/lib/apksigner.jar"; do
 done
 
 if [[ "$release" == true ]]; then
-    keystore=$(realpath -- "${LIVEMAKER_KEYSTORE:?Provide a distribution keystore}")
-    passfile=$(realpath -- "${LIVEMAKER_KEYSTORE_PASSWORD_FILE:?Provide its password file}")
+    keystore=$(resolve_path "${LIVEMAKER_KEYSTORE:?Provide a distribution keystore}")
+    passfile=$(resolve_path "${LIVEMAKER_KEYSTORE_PASSWORD_FILE:?Provide its password file}")
     alias_name=${LIVEMAKER_KEY_ALIAS:-livemaker}
     [[ -r "$keystore" && -r "$passfile" ]] || fail 'Distribution signing files are unreadable.'
 fi
 
-libs=$(realpath -m -- "${LIVEMAKER_JNI_LIBS:-$build/jniLibs}")
+libs=$(resolve_path "${LIVEMAKER_JNI_LIBS:-$build/jniLibs}")
 mkdir -p -- "$build"
 work=$(mktemp -d "$build/apk.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -69,7 +96,12 @@ cd -- "$work"
     --java generated --min-sdk-version "$min_api" --target-sdk-version "$target_api" \
     --version-code 8 --version-name 0.6.0 -o unsigned.apk resources.zip
 
-mapfile -t java_files < <(find "$source/java" generated -name '*.java' -type f | sort)
+# macOS ships bash 3.2, which has no mapfile.
+java_files=()
+while IFS= read -r java_file; do
+    java_files+=("$java_file")
+done < <(find "$source/java" generated -name '*.java' -type f | sort)
+(( ${#java_files[@]} > 0 )) || fail 'No Java sources found.'
 "$jdk/bin/javac" -encoding UTF-8 -source 8 -target 8 -Xlint:-options \
     -bootclasspath "$android_jar" -classpath "$tools/core-lambda-stubs.jar" \
     -d classes "${java_files[@]}"
@@ -121,7 +153,7 @@ else
             -storepass android -keypass android -alias androiddebugkey \
             -dname 'CN=Android Debug,O=LiveMaker Runtime,C=US' \
             -keyalg RSA -keysize 2048 -validity 10000
-        ln -- debug.keystore "$keystore" || [[ -f "$keystore" ]]
+        ln -f debug.keystore "$keystore" 2>/dev/null || [[ -f "$keystore" ]]
     fi
 fi
 
