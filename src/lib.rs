@@ -5,6 +5,7 @@ mod cinema;
 pub mod gal;
 pub mod menu;
 pub mod project;
+pub mod save;
 #[cfg(any(target_os = "android", test))]
 mod replay;
 pub mod script;
@@ -59,6 +60,11 @@ impl GameSession {
     pub fn open(archive: &mut Archive) -> Result<Self> {
         let project = project::Project::parse(&archive.read("live.lpb")?)?;
         let mut vm = script::Vm::new(&project.entry).map_err(|e| e.to_string())?;
+        // The container's parent is the game folder holding livemaker-saves/.
+        // A bare relative file name has no usable parent; keep the slot bridge off.
+        if let Some(folder) = archive.source().parent().filter(|path| !path.as_os_str().is_empty()) {
+            vm.set_game_folder(folder);
+        }
         let width = project.width;
         let height = project.height;
         vm.set_screen_size(width, height)

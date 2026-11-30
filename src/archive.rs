@@ -4,7 +4,7 @@ use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -26,6 +26,8 @@ pub struct Archive {
     reader: BufReader<File>,
     pub version: u32,
     entries: BTreeMap<String, Entry>,
+    /// Container path the archive was opened from; its parent is the game folder.
+    source: PathBuf,
 }
 
 pub fn key(name: &str) -> Result<String> {
@@ -322,7 +324,13 @@ impl Archive {
             reader: r,
             version,
             entries,
+            source: path.to_owned(),
         })
+    }
+
+    /// The container file this archive was opened from (a DAT or the game EXE).
+    pub fn source(&self) -> &Path {
+        &self.source
     }
 
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {

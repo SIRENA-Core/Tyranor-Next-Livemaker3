@@ -220,6 +220,17 @@ pub(super) enum Command {
     Cabinet(Properties, Expression, Vec<Expression>),
     Comment,
     ClearText(Expression),
+    /// Original save slot write (0x26): slot number, save-page/label, caption.
+    /// The interpreter has no persistent save data; the request is handed to the
+    /// host on the next scene while the VM stays deterministic.
+    GameSave {
+        slot: Expression,
+        page: String,
+        label: u32,
+        caption: Expression,
+    },
+    /// Original save slot load (0x27).
+    GameLoad(Expression),
     Terminate,
     /// A parsed instruction with no runtime behavior. The reason is shown once.
     Ignored(&'static str),
@@ -546,21 +557,15 @@ impl<'a> Reader<'a> {
                 }
             }
             32 => Command::Calc(self.expression()?),
-            38 => {
-                self.expression()?;
-                self.discard_string()?;
-                self.u32()?;
-                self.unsupported_expressions(
-                    1,
-                    "GameSave (0x26): the original save UI is unsupported; ignored \
-                     (the module menu save/load still works)",
-                )?
-            }
-            39 => self.unsupported_expressions(
-                1,
-                "GameLoad (0x27): the original load UI is unsupported; ignored \
-                 (the module menu save/load still works)",
-            )?,
+            // GameSave(No, Page, Label, Caption): the slot/caption are expressions,
+            // the resume page and label identify where a loaded save continues.
+            38 => Command::GameSave {
+                slot: self.expression()?,
+                page: self.string()?,
+                label: self.u32()?,
+                caption: self.expression()?,
+            },
+            39 => Command::GameLoad(self.expression()?),
             40 | 41 => Command::Reset {
                 target: self.target()?,
                 all_clear: self.byte()? != 0,
@@ -893,7 +898,7 @@ mod tests {
         let mut payload = Vec::new();
         push_expr_literal(&mut payload, 0);
         push_string(&mut payload, "save.lsb");
-        payload.extend(0u32.to_le_bytes());
+        payload.extend(46u32.to_le_bytes());
         push_empty_expr(&mut payload);
         instruction(payload, 0x26);
         let mut payload = Vec::new();
@@ -926,10 +931,15 @@ mod tests {
             .iter()
             .filter(|item| matches!(item.command, Command::Ignored(_)))
             .count();
-        assert_eq!(
-            ignored, 9,
-            "Movie, CallHist, GameSave/Load, ClrRead and the effects"
-        );
+        assert_eq!(ignored, 7, "Movie, CallHist, ClrRead and the effects");
+        assert!(parsed.instructions.iter().any(|item| matches!(
+            &item.command,
+            Command::GameSave { page, label: 46, .. } if page == "save.lsb"
+        )));
+        assert!(parsed
+            .instructions
+            .iter()
+            .any(|item| matches!(&item.command, Command::GameLoad(_))));
         assert!(parsed
             .instructions
             .iter()
