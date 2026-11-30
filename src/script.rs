@@ -19,7 +19,7 @@ use crate::project::ProjectValue;
 use audio::{volume_percent, Audio, AUTOSCRAP, PAUSED, PLAYING, REPEAT, VOLUME};
 use binary::{Command, Instruction, Properties, Target, Word};
 use database::Database;
-use expression::{append, Expression, Value, Variables};
+use expression::{append, Expression, NameExpression, Value, Variables};
 
 pub use audio::{AudioEvent, AudioTrack};
 pub use binary::Program;
@@ -2721,10 +2721,16 @@ impl Vm {
                 }
                 Word::Variable(name) => {
                     // A missing inline variable must not abort the dialogue page.
-                    match self.variables.read(name).and_then(|value| value.string()) {
+                    // Dynamic names (the name-database lookups this game uses for
+                    // character names) evaluate the stored LiveNovel expression.
+                    let dynamic = name.contains('(');
+                    match self.resolve_word_value(name).string() {
                         Ok(value) => {
-                            self.append_text(&run.target, &value)?;
-                            run.wrote = true;
+                            let value = word_name_text(value, dynamic);
+                            if !value.is_empty() {
+                                self.append_text(&run.target, &value)?;
+                                run.wrote = true;
+                            }
                         }
                         Err(error) => {
                             self.warn(format!("inline variable {name:?} ignored: {error}"))
@@ -2773,9 +2779,20 @@ impl Vm {
                 }
                 Word::Event(_) => {}
                 // History-only glyphs (0x0A) must never leak into the main box.
-                // The variable is still resolved so malformed names stay diagnosable.
+                // The name is still resolved so malformed names stay diagnosable;
+                // this game's localized character names arrive as database calls.
+                // The runtime has no backlog display yet, so a resolved dynamic
+                // name is promoted to the visible text instead of staying empty.
                 Word::History(name) => {
-                    let _ = self.variables.read(name).ok();
+                    let dynamic = name.contains('(');
+                    let text = word_name_text(
+                        self.resolve_word_value(name).string().unwrap_or_default(),
+                        dynamic,
+                    );
+                    if dynamic && !text.is_empty() {
+                        self.append_text(&run.target, &text)?;
+                        run.wrote = true;
+                    }
                 }
                 // Row attributes and undent have no glyph of their own; keep the run.
                 Word::Div { .. } | Word::Undent => {}
@@ -2806,6 +2823,42 @@ impl Vm {
         Ok(false)
     }
 
+    /// Resolve a TpWord VAR/HISTCHAR name. A plain name is a variable (including
+    /// a subscripted reference); a dynamic name is a LiveNovel expression whose
+    /// value is the text to display, such as the DBDirectGetStr name-database
+    /// lookups this game's localized scripts store in TpWord names.
+    fn resolve_word_value(&mut self, name: &str) -> Value {
+        let value = self.resolve_word_value_inner(name);
+        for note in self.variables.take_pending() {
+            self.warn(note);
+        }
+        value
+    }
+
+    fn resolve_word_value_inner(&mut self, name: &str) -> Value {
+        if let Ok(value) = self.variables.get(name) {
+            return value.clone();
+        }
+        if let Some(expression) = NameExpression::parse(name) {
+            let variables = &self.variables;
+            let database = &mut self.database;
+            let resources = &self.text_resources;
+            let mut engine = |opcode: u8, args: &[Value]| -> Result<Value, ScriptError> {
+                match database.evaluate(opcode, args, resources)? {
+                    Some(value) => Ok(value),
+                    None => Err(fail(format!(
+                        "unsupported TpWord name function {opcode:#04x}"
+                    ))),
+                }
+            };
+            if let Ok(value) = expression.eval(variables, &mut engine) {
+                return value;
+            }
+        }
+        // Fall back to the legacy literal lookup, which warns for unknown names.
+        self.variables.read(name).unwrap_or_default()
+    }
+
     fn clear_text(&mut self, target: &str) {
         self.scene.text.clear();
         if let Some(object) = self.objects.get_mut(target) {
@@ -2824,6 +2877,16 @@ impl Vm {
             append(&mut object.message_text, value)?;
         }
         Ok(())
+    }
+}
+
+/// Name-database text rows end with a literal `\n` escape; strip it (and the
+/// surrounding whitespace) from dynamic TpWord names before display.
+fn word_name_text(text: String, dynamic: bool) -> String {
+    if dynamic {
+        text.trim_end_matches("\\n").trim_end().to_owned()
+    } else {
+        text
     }
 }
 
@@ -4063,6 +4126,97 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("inline image ignored")));
+    }
+
+    fn name_database_vm(name_expression: &str, command: impl FnOnce(Vec<Word>) -> Command) -> Vm {
+        let source = "画像\t文字列\r\n101test.gal\t海\\n\r\n";
+        let (encoded, _, errors) = encoding_rs::SHIFT_JIS.encode(source);
+        assert!(!errors);
+        let mut vm = program_vm(vec![
+            Command::Calc(function(
+                0x57,
+                vec![Value::Str("DB名前代替".into()), Value::Flag(false)],
+            )),
+            Command::Calc(function(0x6b, vec![Value::Str("名前.tsv".into())])),
+            command(vec![Word::Variable(name_expression.into())]),
+            Command::Terminate,
+        ]);
+        vm.insert_text_resource("名前.tsv", &encoded).unwrap();
+        vm
+    }
+
+    #[test]
+    fn tpword_dynamic_database_names_resolve_into_message_text() {
+        let expression =
+            "DBDirectGetStr(\"DB名前代替\",\"画像\",\"101test.gal\",FALSE,FALSE,\"文字列\",\"\")";
+        let mut vm = name_database_vm(expression, text_command);
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text, "海");
+        assert!(scene.warnings.is_empty(), "{:?}", scene.warnings);
+        // The history-only variant resolves the same name into the visible text
+        // until a backlog renderer consumes it.
+        let mut history_vm = program_vm(vec![
+            Command::Calc(function(
+                0x57,
+                vec![Value::Str("DB名前代替".into()), Value::Flag(false)],
+            )),
+            Command::Calc(function(0x6b, vec![Value::Str("名前.tsv".into())])),
+            text_command(vec![Word::History(expression.into()), Word::Text("B".into())]),
+            Command::Terminate,
+        ]);
+        let source = "画像\t文字列\r\n101test.gal\t海\\n\r\n";
+        let (encoded, _, errors) = encoding_rs::SHIFT_JIS.encode(source);
+        assert!(!errors);
+        history_vm.insert_text_resource("名前.tsv", &encoded).unwrap();
+        let scene = history_vm.advance(None).unwrap();
+        assert_eq!(scene.text, "海B");
+        assert!(scene.warnings.is_empty(), "{:?}", scene.warnings);
+    }
+
+    #[test]
+    fn tpword_name_expressions_handle_arithmetic_and_arrays() {
+        let mut vm = program_vm(vec![
+            Command::Calc(function(
+                0x57,
+                vec![Value::Str("DB名前代替".into()), Value::Flag(false)],
+            )),
+            Command::Calc(function(0x6b, vec![Value::Str("名前.tsv".into())])),
+            text_command(vec![
+                Word::Text("HP:".into()),
+                Word::Variable("DBDirectGetInt(\"DB名前代替\",\"画像\",\"101test.gal\",FALSE,FALSE,\"数値\",-1)".into()),
+                Word::Text("/".into()),
+                Word::Variable("DBDirectGetInt(\"DB名前代替\",\"画像\",[\"101test.gal\"],FALSE,FALSE,\"数値\",-1) * 2".into()),
+                Word::Text("/".into()),
+                Word::Variable("HP - 3".into()),
+            ]),
+            Command::Terminate,
+        ]);
+        let source = "画像\t文字列\t数値 int\r\n101test.gal\t海\\n\t7\r\n";
+        let (encoded, _, errors) = encoding_rs::SHIFT_JIS.encode(source);
+        assert!(!errors);
+        vm.insert_text_resource("名前.tsv", &encoded).unwrap();
+        vm.variables.assign("HP".into(), Value::Int(10)).unwrap();
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text, "HP:7/14/7");
+        assert!(scene.warnings.is_empty(), "{:?}", scene.warnings);
+    }
+
+    #[test]
+    fn malformed_tpword_name_expressions_fall_back_with_a_warning() {
+        let mut vm = program_vm(vec![
+            text_command(vec![
+                Word::Text("A".into()),
+                Word::Variable("DBDirectGetStr(\"閉じない".into()),
+                Word::Text("B".into()),
+            ]),
+            Command::Terminate,
+        ]);
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text, "AB");
+        assert!(scene
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("undefined variable")));
     }
 
     #[test]
