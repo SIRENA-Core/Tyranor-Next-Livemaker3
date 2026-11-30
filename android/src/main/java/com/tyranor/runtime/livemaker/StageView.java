@@ -143,12 +143,30 @@ final class StageView extends ImageView {
         canvas.translate(originX, originY);
         canvas.scale(scale, scale);
         canvas.clipRect(0, 0, content.width, content.height);
-        if (content.base != null) {
+        drawStage(canvas, content);
+        if (content.animated) postInvalidateOnAnimation();
+        canvas.restoreToCount(save);
+        if (hasFocus() && !isInTouchMode() && actionable(keyboardFocus)) {
+            Rect bounds = nodeBounds(keyboardFocus);
+            if (!bounds.isEmpty()) {
+                paint.setColor(Color.WHITE);
+                paint.setStrokeWidth(2 * getResources().getDisplayMetrics().density);
+                paint.setStyle(Paint.Style.STROKE);
+                bounds.inset(2, 2);
+                canvas.drawRect(bounds, paint);
+                paint.setStyle(Paint.Style.FILL);
+            }
+        }
+    }
+
+    /** Paints one composited stage at logical coordinates (no letterbox or focus ring). */
+    private void drawStage(Canvas canvas, Content stage) {
+        if (stage.base != null) {
             paint.setColor(Color.WHITE);
             paint.setAlpha(255);
-            canvas.drawBitmap(content.base, null, content.baseArea, paint);
+            canvas.drawBitmap(stage.base, null, stage.baseArea, paint);
         }
-        for (Picture picture : content.pictures) {
+        for (Picture picture : stage.pictures) {
             paint.setColor(picture.color);
             paint.setAlpha(picture.opacity);
             int saved = picture.clip == null ? -1 : canvas.save();
@@ -162,21 +180,29 @@ final class StageView extends ImageView {
             if (saved != -1) canvas.restoreToCount(saved);
         }
         paint.setAlpha(255);
-        if (content.animated) postInvalidateOnAnimation();
-        for (StageText message : content.messages) message.draw(canvas, paint);
-        if (content.menu != null) content.menu.draw(canvas, paint, scroll);
-        canvas.restoreToCount(save);
-        if (hasFocus() && !isInTouchMode() && actionable(keyboardFocus)) {
-            Rect bounds = nodeBounds(keyboardFocus);
-            if (!bounds.isEmpty()) {
-                paint.setColor(Color.WHITE);
-                paint.setStrokeWidth(2 * getResources().getDisplayMetrics().density);
-                paint.setStyle(Paint.Style.STROKE);
-                bounds.inset(2, 2);
-                canvas.drawRect(bounds, paint);
-                paint.setStyle(Paint.Style.FILL);
-            }
-        }
+        for (StageText message : stage.messages) message.draw(canvas, paint);
+        if (stage.menu != null) stage.menu.draw(canvas, paint, scroll);
+    }
+
+    /**
+     * Renders the currently displayed stage into a new bitmap for {@code SaveScreen}.
+     *
+     * <p>Only the composited game canvas is captured (no letterbox bars, menu chrome or focus
+     * indicator), which is what the original LiveMaker screen grab contains. Width or height
+     * of 0 keeps that dimension at the stage's original size.
+     */
+    Bitmap capture(int width, int height) {
+        Content current = content;
+        if (current == null || scale <= 0) return null;
+        int targetWidth = width > 0 ? width : current.width;
+        int targetHeight = height > 0 ? height : current.height;
+        if (targetWidth <= 0 || targetHeight <= 0) return null;
+        Bitmap bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        canvas.drawColor(Color.BLACK);
+        canvas.scale((float) targetWidth / current.width, (float) targetHeight / current.height);
+        drawStage(canvas, current);
+        return bitmap;
     }
 
     @Override
@@ -733,6 +759,16 @@ final class StageView extends ImageView {
     }
 
     private static Artwork loadArtwork(byte[] folder, String member, int frame, AssetCache cache) {
+        // SaveScreen/CopyFile names are served from the virtual store, never the archive.
+        // They are not cached: the same name can be recaptured later in the session.
+        if (VirtualAssets.isVirtual(member)) {
+            Artwork virtual = virtualArtwork(VirtualAssets.get(member));
+            if (virtual != null) return virtual;
+            String fallback = VirtualAssets.archiveFallback(member);
+            if (fallback != null) return loadArtwork(folder, fallback, frame, cache);
+            Log.w(TAG, "Virtual artwork is unavailable: " + member);
+            return null;
+        }
         String cacheKey = (member + "#" + frame).toLowerCase(Locale.ROOT);
         Artwork cached = cache.get(cacheKey);
         if (cached != null) return cached;
@@ -746,8 +782,16 @@ final class StageView extends ImageView {
         } catch (IllegalArgumentException error) {
             Log.w(TAG, "Unable to decode artwork " + member, error);
         }
+        if (artwork == null) {
+            // Screenshots saved under a plain (disk) name are only reachable here.
+            artwork = virtualArtwork(VirtualAssets.get(member));
+        }
         if (artwork != null) cache.put(cacheKey, artwork);
         return artwork;
+    }
+
+    private static Artwork virtualArtwork(Bitmap bitmap) {
+        return bitmap == null ? null : new Artwork(bitmap, bitmap.getWidth(), bitmap.getHeight());
     }
 
     private static int sampleSize(int width, int height) {
