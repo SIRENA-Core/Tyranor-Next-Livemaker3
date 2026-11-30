@@ -635,14 +635,19 @@ impl<'a> Reader<'a> {
         if self.take(6)? != b"TpWord" {
             return Err(self.error("invalid TpWord signature"));
         }
-        let version = self.take(3)?;
-        if !matches!(version, b"104" | b"105") {
-            return Err(self.error(format!(
-                "unsupported TpWord version {:?}",
-                String::from_utf8_lossy(version)
-            )));
+        let version = std::str::from_utf8(self.take(3)?)
+            .ok()
+            .and_then(|value| value.parse::<u16>().ok())
+            .ok_or_else(|| self.error("invalid TpWord version"))?;
+        // LSB 117 can embed older LiveNovel word formats. The main layout changes
+        // at 100 (decorator field width), 102 (var names), 104 (conditions) and
+        // 105 (links and image margins).
+        if !(100..=105).contains(&version) {
+            return Err(self.error(format!("unsupported TpWord version {version}")));
         }
-        let new_links = version == b"105";
+        let has_conditions = version >= 104;
+        let new_links = version >= 105;
+        let has_link_name = version < 105;
         // Decorators are not rendered yet, but their payload must be consumed exactly.
         for _ in 0..self.count(38, MAX_WORDS)? {
             self.take(22)?;
@@ -650,11 +655,14 @@ impl<'a> Reader<'a> {
             self.discard_string()?;
             self.take(8)?;
         }
-        let condition_count = self.count(8, MAX_WORDS)?;
-        let mut conditions = Vec::with_capacity(condition_count);
-        for _ in 0..condition_count {
-            self.u32()?;
-            conditions.push(Arc::<str>::from(self.string()?));
+        let mut conditions: Vec<Arc<str>> = Vec::new();
+        if has_conditions {
+            let condition_count = self.count(8, MAX_WORDS)?;
+            conditions.reserve(condition_count);
+            for _ in 0..condition_count {
+                self.u32()?;
+                conditions.push(Arc::<str>::from(self.string()?));
+            }
         }
         let mut links = Vec::new();
         if new_links {
@@ -678,13 +686,15 @@ impl<'a> Reader<'a> {
                 ));
                 continue;
             }
-            let condition = self.u32()? as i32;
+            let condition = if has_conditions { self.u32()? as i32 } else { 0 };
             let word = match kind {
                 1 => {
                     let linked = if new_links {
                         links.get(self.u32()? as usize).copied().unwrap_or(false)
-                    } else {
+                    } else if has_link_name {
                         !self.string()?.is_empty()
+                    } else {
+                        false
                     };
                     self.u32()?; // text speed
                     let ch = u16::from_le_bytes(self.take(2)?.try_into().unwrap()).to_be_bytes();
@@ -700,7 +710,7 @@ impl<'a> Reader<'a> {
                 }
                 2 => {
                     let align = self.byte()?;
-                    let (padleft, padright, noheight) = if new_links {
+                    let (padleft, padright, noheight) = if version >= 105 {
                         (self.u32()? as i32, self.u32()? as i32, self.byte()? as i32)
                     } else {
                         (0, 0, 0)
@@ -723,10 +733,13 @@ impl<'a> Reader<'a> {
                 5 => Word::Undent,
                 6 => Word::Event(self.string()?),
                 7 | 10 => {
-                    self.take(8)?; // decorator + unknown field
+                    self.u32()?; // decorator
+                    if version > 100 {
+                        self.u32()?; // unknown field
+                    }
                     if new_links {
                         self.u32()?;
-                    } else {
+                    } else if has_link_name {
                         self.discard_string()?;
                     }
                     let variable = self.string()?;
@@ -739,14 +752,16 @@ impl<'a> Reader<'a> {
                 9 => {
                     if new_links {
                         self.u32()?;
-                    } else {
+                    } else if has_link_name {
                         self.discard_string()?;
                     }
                     self.u32()?; // text speed
                     self.discard_string()?; // source
                     self.byte()?; // align
-                    self.discard_string()?; // hover source
-                    if new_links {
+                    if version >= 103 {
+                        self.discard_string()?; // hover source
+                    }
+                    if version >= 105 {
                         self.take(16)?; // margins
                         self.discard_string()?; // down source
                     }

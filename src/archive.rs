@@ -54,6 +54,102 @@ fn next_key(state: &mut u32) -> u32 {
     *state
 }
 
+/// LiveMaker Pro archive members may be scrambled with the TScramble PRNG.
+/// The payload starts with a chunk size and seed, followed by the same chunks
+/// in a seed-dependent order. See pylivemaker's scramble.py (GPL reference).
+const SCRAMBLE_XOR: u32 = 0xF8EA;
+const SCRAMBLE_FACTORS: [u64; 4] = [0x7DD4_FFC7, 0x5D4, 0x6F0, 0x13FB];
+
+struct Scramble {
+    state: [u32; 5],
+}
+
+impl Scramble {
+    fn new(mut seed: u32) -> Self {
+        if seed == 0 {
+            seed = 0xFFFF_FFFF;
+        }
+        let mut state = [0u32; 5];
+        for slot in &mut state {
+            seed ^= seed.wrapping_shl(13);
+            seed ^= seed >> 17;
+            seed ^= seed.wrapping_shl(5);
+            *slot = seed;
+        }
+        let mut scramble = Self { state };
+        for _ in 0..19 {
+            scramble.rand();
+        }
+        scramble
+    }
+
+    /// One TScrambleInts step. Products are u64 and the sum wraps modulo 2^64.
+    fn rand(&mut self) -> u32 {
+        let mixed = (u64::from(self.state[3]))
+            .wrapping_mul(SCRAMBLE_FACTORS[0])
+            .wrapping_add(u64::from(self.state[2]).wrapping_mul(SCRAMBLE_FACTORS[1]))
+            .wrapping_add(u64::from(self.state[1]).wrapping_mul(SCRAMBLE_FACTORS[2]))
+            .wrapping_add(u64::from(self.state[0]).wrapping_mul(SCRAMBLE_FACTORS[3]))
+            .wrapping_add(u64::from(self.state[4]));
+        self.state[4] = (mixed >> 32) as u32;
+        self.state[3] = self.state[2];
+        self.state[2] = self.state[1];
+        self.state[1] = self.state[0];
+        self.state[0] = mixed as u32;
+        self.state[0]
+    }
+
+    fn random(&mut self) -> f64 {
+        f64::from(self.rand()) / 4_294_967_296.0
+    }
+
+    fn randint(&mut self, low: usize, high: usize) -> usize {
+        low + (self.random() * (high - low + 1) as f64) as usize
+    }
+}
+
+fn scramble_sequence(count: usize, seed: u32) -> Vec<usize> {
+    let mut scramble = Scramble::new(seed);
+    let mut values: Vec<usize> = (0..count).collect();
+    let mut sequence = vec![0; count];
+    let mut order = 0;
+    while !values.is_empty() {
+        let slot = if values.len() == 1 {
+            0
+        } else {
+            scramble.randint(0, values.len() - 2)
+        };
+        let value = values.remove(slot);
+        sequence[value] = order;
+        order += 1;
+    }
+    sequence
+}
+
+fn unscramble(data: &[u8]) -> Result<Vec<u8>> {
+    if data.len() < 8 {
+        return Ok(data.to_vec());
+    }
+    let chunk_size = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+    let seed = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    if chunk_size == 0 {
+        return Err("Invalid LiveMaker Pro scramble chunk size".into());
+    }
+    let payload = &data[8..];
+    if payload.is_empty() {
+        return Ok(Vec::new());
+    }
+    let chunks = payload.len().div_ceil(chunk_size);
+    let sequence = scramble_sequence(chunks, seed ^ SCRAMBLE_XOR);
+    let mut output = Vec::with_capacity(payload.len());
+    for index in sequence {
+        let start = index * chunk_size;
+        let end = (start + chunk_size).min(payload.len());
+        output.extend_from_slice(&payload[start..end]);
+    }
+    Ok(output)
+}
+
 fn open_regular(path: &Path) -> Result<(File, u64)> {
     let mut open = File::options();
     open.read(true);
@@ -254,7 +350,15 @@ impl Archive {
             .entries
             .get(&key(name)?)
             .ok_or_else(|| format!("Missing VF member {name}"))?;
-        if entry.flag != 0 || !matches!(entry.method, 0 | 1) {
+        // Methods 0/1 are plain or zlib; 2/3 are LiveMaker Pro scrambled
+        // (method 3 combines scrambling with zlib). The per-entry flag only
+        // changes checksum semantics, so scrambled members ignore 0/1 flags.
+        let supported = match entry.method {
+            0 | 1 => entry.flag == 0,
+            2 | 3 => entry.flag <= 1,
+            _ => false,
+        };
+        if !supported {
             return Err(format!(
                 "Unsupported encoding {} (flag {}) for {name}",
                 entry.method, entry.flag
@@ -268,14 +372,55 @@ impl Archive {
             .map_err(|e| e.to_string())?;
         let mut raw = vec![0; entry.size as usize];
         read_exact(&mut self.reader, &mut raw)?;
-        if entry.method == 1 {
-            return Ok(raw);
+        let data = match entry.method {
+            0 => decompress_to_vec_zlib_with_limit(&raw, MAX_ASSET as usize).map_err(|e| {
+                format!("Invalid or oversized zlib member {name}: {}", e.status as i8)
+            })?,
+            1 => raw,
+            2 => unscramble(&raw).map_err(|e| format!("{name}: {e}"))?,
+            3 => {
+                let plain = unscramble(&raw).map_err(|e| format!("{name}: {e}"))?;
+                decompress_to_vec_zlib_with_limit(&plain, MAX_ASSET as usize).map_err(|e| {
+                    format!("Invalid or oversized zlib member {name}: {}", e.status as i8)
+                })?
+            }
+            _ => {
+                return Err(format!(
+                    "Unsupported encoding {} (flag {}) for {name}",
+                    entry.method, entry.flag
+                ))
+            }
+        };
+        if data.len() > MAX_ASSET as usize {
+            return Err(format!("VF member {name} exceeds the size limit"));
         }
-        decompress_to_vec_zlib_with_limit(&raw, MAX_ASSET as usize).map_err(|e| {
-            format!(
-                "Invalid or oversized zlib member {name}: {}",
-                e.status as i8
-            )
-        })
+        Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unscrambles_livemaker_pro_chunks() {
+        // Generated by the pylivemaker reference implementation for the plaintext
+        // b"LiveMaker Pro scramble: 0123456789", chunk size 7, seed 0x12345678.
+        let cipher = hex_bytes(
+            "0700000078563412653a20303132334c6976654d616b65722050726f20736372616d626c343536373839",
+        );
+        assert_eq!(
+            unscramble(&cipher).unwrap(),
+            b"LiveMaker Pro scramble: 0123456789"
+        );
+        assert!(unscramble(&[0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert_eq!(unscramble(b"short").unwrap(), b"short");
+    }
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+            .collect()
     }
 }

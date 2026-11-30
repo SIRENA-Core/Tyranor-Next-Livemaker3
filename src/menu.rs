@@ -56,10 +56,19 @@ impl<'a> Reader<'a> {
         if len > 65536 {
             return Err("Oversized LiveMaker resource string".into());
         }
-        SHIFT_JIS
-            .decode_without_bom_handling_and_without_replacement(self.take(len)?)
-            .map(|s| s.into_owned())
-            .ok_or_else(|| "Invalid CP932 resource string".into())
+        let bytes = self.take(len)?;
+        // Most LiveMaker resources are CP932. Some localized releases (for example
+        // Chinese LiveMaker Pro games) store project metadata in GBK while keeping
+        // archive paths and scripts in CP932.
+        if let Some(value) =
+            SHIFT_JIS.decode_without_bom_handling_and_without_replacement(bytes)
+        {
+            return Ok(value.into_owned());
+        }
+        encoding_rs::GBK
+            .decode_without_bom_handling_and_without_replacement(bytes)
+            .map(|value| value.into_owned())
+            .ok_or_else(|| "Invalid CP932/GBK resource string".into())
     }
     fn skip_strings(&mut self, count: usize) -> Result<()> {
         for _ in 0..count {
@@ -240,6 +249,20 @@ fn decode_xml(data: &[u8]) -> Result<Cow<'_, str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_menu_strings_fall_back_to_gbk() {
+        // 0xFD 0x40 is a valid GBK pair but an invalid CP932 sequence.
+        let encoded = [0xfd, 0x40];
+        let mut data = (encoded.len() as u32).to_le_bytes().to_vec();
+        data.extend_from_slice(&encoded);
+        let mut reader = Reader(&data);
+        let expected = encoding_rs::GBK
+            .decode_without_bom_handling_and_without_replacement(&encoded)
+            .unwrap()
+            .into_owned();
+        assert_eq!(reader.string().unwrap(), expected);
+    }
 
     #[test]
     fn xml_title_menu_reads_shift_jis_images_and_ordered_buttons() {
