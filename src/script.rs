@@ -1190,6 +1190,7 @@ impl Vm {
                         }
                     },
                 });
+        notes.extend(self.variables.take_pending());
         for note in notes {
             self.warn(note);
         }
@@ -3855,7 +3856,14 @@ mod tests {
         }))
         .unwrap();
         assert!(vm.objects.is_empty());
-        assert!(vm.variables.read("hp").is_err());
+        // `read` degrades an undeclared name to Empty (with a warning) instead of
+        // failing, so a reset variable looks exactly like one that never existed.
+        assert_eq!(vm.variables.read("hp").unwrap(), Value::Empty);
+        assert!(vm
+            .variables
+            .take_pending()
+            .iter()
+            .any(|warning| warning.contains("\"hp\"")));
         assert_eq!(vm.variables.read("@ScrWidth").unwrap(), Value::Int(640));
         assert_eq!(vm.frame.pc, 2);
     }
@@ -3873,6 +3881,40 @@ mod tests {
         assert_eq!(scene.text, "done");
         assert_eq!(scene.warnings, ["warning one", "warning two"]);
         assert!(scene.finished);
+    }
+
+    #[test]
+    fn reading_an_undeclared_variable_warns_without_aborting_the_scene() {
+        // Localized scripts reference stat names the original engine never
+        // initialised (for example the battle script's 守備); LiveMaker reads
+        // those as Empty, so the scene must continue with a deduplicated warning.
+        let mut vm = program_vm(vec![
+            Command::Calc(Expression(vec![Operation {
+                opcode: 1,
+                destination: "____d_0".into(),
+                function: None,
+                args: vec![Operand::Variable("守備".into())],
+            }])),
+            Command::Calc(Expression(vec![Operation {
+                opcode: 1,
+                destination: "____d_0".into(),
+                function: None,
+                args: vec![Operand::Variable("守備".into())],
+            }])),
+            text_command(vec![Word::Text("done".into())]),
+            Command::Terminate,
+        ]);
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text, "done");
+        assert_eq!(
+            scene
+                .warnings
+                .iter()
+                .filter(|warning| warning.contains("undefined variable"))
+                .count(),
+            1
+        );
+        assert_eq!(vm.variables.read("____d_0").unwrap(), Value::Empty);
     }
 
     #[test]

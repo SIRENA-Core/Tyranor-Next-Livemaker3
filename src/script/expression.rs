@@ -1,4 +1,10 @@
-use std::{borrow::Cow, cmp::Ordering, collections::HashMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    cmp::Ordering,
+    collections::HashMap,
+    sync::Arc,
+};
 
 use super::{fail, ScriptError};
 
@@ -136,6 +142,11 @@ pub(super) struct Variables {
     frames: Vec<HashMap<String, Variable>>,
     /// AssignTemp target: `@Temp` reads and writes forward to this variable.
     temp_alias: Option<String>,
+    /// Diagnostics for reads of variables no script ever declared. LiveMaker
+    /// returns an empty value here (some localized scripts reference stale
+    /// names), so a read must not abort the scene; the VM drains these into
+    /// its deduplicated warning list.
+    pending: RefCell<Vec<String>>,
 }
 
 pub(super) type EngineFunction<'a> = dyn FnMut(u8, &[Value]) -> Result<Value, ScriptError> + 'a;
@@ -492,7 +503,24 @@ impl Variables {
         if name.starts_with('@') {
             return Ok(Value::Empty);
         }
-        Err(fail(format!("undefined variable {name:?}")))
+        // A script may reference a variable that was never declared (for example
+        // localized stat names the original engine left uninitialised). LiveMaker
+        // reads those as Empty, so degrade to a warning instead of failing.
+        self.note_undefined(name);
+        Ok(Value::Empty)
+    }
+
+    /// Collect the warnings queued by reads of undeclared variables.
+    pub fn take_pending(&self) -> Vec<String> {
+        std::mem::take(&mut *self.pending.borrow_mut())
+    }
+
+    fn note_undefined(&self, name: &str) {
+        let message = format!("undefined variable {name:?}; read as an empty value");
+        let mut pending = self.pending.borrow_mut();
+        if !pending.contains(&message) {
+            pending.push(message);
+        }
     }
 
     fn array_index(&self, index: &str) -> Result<i32, ScriptError> {
@@ -1677,6 +1705,29 @@ mod tests {
                     || opcode == 0x2b
             );
         }
+    }
+
+    #[test]
+    fn undeclared_variable_reads_degrade_to_empty_and_warn() {
+        let mut vars = Variables::default();
+        assert_eq!(vars.read("欠落").unwrap(), Value::Empty);
+        assert_eq!(vars.read("欠落").unwrap(), Value::Empty);
+        let warnings = vars.take_pending();
+        assert_eq!(warnings.len(), 1, "the warning is reported once");
+        assert!(warnings[0].contains("undefined variable"));
+        assert!(vars.take_pending().is_empty(), "taking drains the queue");
+
+        // A declared variable still shadows the fallback, and indexed reads of a
+        // declared array keep resolving instead of returning Empty.
+        vars.assign("present".into(), Value::Int(7)).unwrap();
+        vars.assign(
+            "list".into(),
+            Value::Array(Arc::new(vec![Value::Int(3), Value::Int(4)])),
+        )
+        .unwrap();
+        assert_eq!(vars.read("present").unwrap(), Value::Int(7));
+        assert_eq!(vars.read("list[1]").unwrap(), Value::Int(4));
+        assert!(vars.take_pending().is_empty());
     }
 
     #[test]
