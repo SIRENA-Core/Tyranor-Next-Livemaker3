@@ -44,6 +44,12 @@ final class StageView extends ImageView {
     private final AccessibilityManager accessibilityManager;
     private final StageNodes nodes = new StageNodes();
     private Content content;
+    /**
+     * Most recent normal gameplay frame (no choice menu, text input or finished overlay).
+     * {@code SaveScreen} captures this instead of the immediately previous stage so a save
+     * UI that is re-entered from its own menu does not screenshot itself.
+     */
+    private Content gameplaySnapshot;
     private boolean canAdvance;
     private int contentVersion;
     private int keyVersion = -1;
@@ -91,7 +97,13 @@ final class StageView extends ImageView {
         taps.setIsLongpressEnabled(false);
     }
 
-    void show(Content content, boolean canAdvance) {
+    /**
+     * @param content stage to display, or null to hide the stage
+     * @param canAdvance whether tapping the stage advances the dialogue
+     * @param baseEligible whether this frame belongs to a normal game scene and may become the
+     *     {@code SaveScreen} base snapshot (false for choice menus, text input and end screens)
+     */
+    void show(Content content, boolean canAdvance, boolean baseEligible) {
         String oldDialogue = this.content == null ? "" : this.content.dialogue;
         boolean preserveDialogue = accessibilityFocus == DIALOGUE && content != null
                 && (canAdvance || !content.dialogue.isEmpty());
@@ -101,6 +113,7 @@ final class StageView extends ImageView {
         }
         if (hovered != NO_NODE) sendNodeEvent(hovered, AccessibilityEvent.TYPE_VIEW_HOVER_EXIT);
         hovered = NO_NODE;
+        if (content != null && baseEligible) gameplaySnapshot = content;
         this.content = content;
         this.canAdvance = content != null && canAdvance && content.choices.length == 0;
         contentVersion++;
@@ -185,23 +198,25 @@ final class StageView extends ImageView {
     }
 
     /**
-     * Renders the currently displayed stage into a new bitmap for {@code SaveScreen}.
+     * Renders a save screenshot for {@code SaveScreen}.
      *
-     * <p>Only the composited game canvas is captured (no letterbox bars, menu chrome or focus
-     * indicator), which is what the original LiveMaker screen grab contains. Width or height
-     * of 0 keeps that dimension at the stage's original size.
+     * <p>The most recent normal gameplay frame is used when one exists: save screens re-enter
+     * their own menus (memo dialog, slot list) and capturing the immediately previous stage
+     * would duplicate that menu into the next screenshot. Only the composited game canvas is
+     * drawn (no letterbox bars, menu chrome or focus indicator); width or height of 0 keeps
+     * that dimension at the stage's original size.
      */
     Bitmap capture(int width, int height) {
-        Content current = content;
-        if (current == null || scale <= 0) return null;
-        int targetWidth = width > 0 ? width : current.width;
-        int targetHeight = height > 0 ? height : current.height;
+        Content source = gameplaySnapshot != null ? gameplaySnapshot : content;
+        if (source == null || scale <= 0) return null;
+        int targetWidth = width > 0 ? width : source.width;
+        int targetHeight = height > 0 ? height : source.height;
         if (targetWidth <= 0 || targetHeight <= 0) return null;
         Bitmap bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(bitmap);
         canvas.drawColor(Color.BLACK);
-        canvas.scale((float) targetWidth / current.width, (float) targetHeight / current.height);
-        drawStage(canvas, current);
+        canvas.scale((float) targetWidth / source.width, (float) targetHeight / source.height);
+        drawStage(canvas, source);
         return bitmap;
     }
 

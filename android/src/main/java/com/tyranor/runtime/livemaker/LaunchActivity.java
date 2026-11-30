@@ -514,7 +514,9 @@ public final class LaunchActivity extends Activity {
             if (stage == null) {
                 showScene(Scene.error(failure), null);
             } else if (timed) {
-                showFrame(frame, stage, false);
+                // Timed frames inherit their scene's eligibility: a save-menu fade must not
+                // replace the gameplay snapshot even though its frame JSON has no choices.
+                showFrame(frame, stage, false, gameplayScene(scene));
                 timedRemaining = timedRemaining < 0 ? frame.durationMs
                         : Math.min(timedRemaining, frame.durationMs);
                 JSONArray waitAudio = frame.properties.optJSONArray("wait_audio");
@@ -623,8 +625,8 @@ public final class LaunchActivity extends Activity {
             return;
         }
         currentScene = scene;
-        boolean canAdvance = !scene.finished && scene.textInput == null && scene.choices.length == 0;
-        showFrame(scene.finalFrame, stage, canAdvance);
+        boolean canAdvance = gameplayScene(scene);
+        showFrame(scene.finalFrame, stage, canAdvance, canAdvance);
         audio.show(folder.getPath().getBytes(StandardCharsets.UTF_8), scene.finalFrame.properties, null);
         if (scene.textInput == null || scene.finished) clearTextInput();
         if (scene.finished) {
@@ -636,10 +638,19 @@ public final class LaunchActivity extends Activity {
         }
     }
 
-    private void showFrame(Frame frame, StageView.Content stage, boolean canAdvance) {
+    /**
+     * True for a normal game scene. Choice menus, text input forms and the end screen are
+     * overlays that must not become the base snapshot used by {@code SaveScreen}.
+     */
+    private static boolean gameplayScene(Scene scene) {
+        return !scene.finished && scene.textInput == null && scene.choices.length == 0;
+    }
+
+    private void showFrame(Frame frame, StageView.Content stage, boolean canAdvance,
+            boolean baseEligible) {
         panel.removeAllViews();
         scroll.setVisibility(View.GONE);
-        artwork.show(stage, canAdvance);
+        artwork.show(stage, canAdvance, baseEligible);
         if (stage.missingBackground && !Objects.equals(missingArtwork, frame.backgroundPath)) {
             missingArtwork = frame.backgroundPath;
             Toast.makeText(this, getString(R.string.background_unavailable, frame.backgroundPath),
@@ -649,7 +660,7 @@ public final class LaunchActivity extends Activity {
 
     private void showMessage(String message) {
         currentScene = null;
-        artwork.show(null, false);
+        artwork.show(null, false, false);
         panel.removeAllViews();
         addText(message, 18, INK);
         scroll.setVisibility(View.VISIBLE);
