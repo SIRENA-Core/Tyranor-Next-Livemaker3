@@ -8,8 +8,8 @@ build="$runtime_dir/build"
 source="$android_dir/src/main"
 min_api=26
 target_api=34
-version_name=${LIVEMAKER_VERSION_NAME:-0.8.2}
-version_code=${LIVEMAKER_VERSION_CODE:-13}
+version_name=${LIVEMAKER_VERSION_NAME:-0.8.3}
+version_code=${LIVEMAKER_VERSION_CODE:-14}
 compile_only=false
 release=false
 
