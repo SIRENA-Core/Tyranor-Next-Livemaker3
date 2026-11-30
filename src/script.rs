@@ -1707,14 +1707,14 @@ impl Vm {
         } else {
             property_string(&properties, 0x33)?
                 .lines()
+                .filter(|line| !line.is_empty())
                 .take(CHOICE_LIMIT + 1)
                 .map(str::to_owned)
                 .collect()
         };
-        if choices.is_empty()
-            || choices.len() > CHOICE_LIMIT
-            || choices.iter().any(|choice| choice.is_empty())
-        {
+        // A menu may legitimately be empty (for example a Windows MIDI device list
+        // on Android); it still exists as an object and can be queried/closed later.
+        if choices.len() > CHOICE_LIMIT {
             return Err(fail("invalid menu choices"));
         }
         let on_select = property_string(&properties, 0x49)?;
