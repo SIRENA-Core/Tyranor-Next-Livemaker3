@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, collections::HashMap, sync::Arc};
+use std::{borrow::Cow, cmp::Ordering, collections::HashMap, sync::Arc};
 
 use super::{fail, ScriptError};
 
@@ -85,11 +85,22 @@ impl Value {
         if matches!(self, Self::Array(_)) && kind <= 4 {
             return Ok(self);
         }
+        // VarNew/assignment coercion follows LiveNovel's TParam conversion:
+        // non-numeric text becomes zero instead of aborting the scene.
         match kind {
             0 => Ok(self),
-            1 => self.integer().map(Self::Int),
-            2 => self.number().map(Self::Float),
-            3 => self.truth().map(Self::Flag),
+            1 => match self {
+                Self::Str(text) => Ok(Self::Int(parse_integer_prefix(&text))),
+                value => value.integer().map(Self::Int),
+            },
+            2 => match self {
+                Self::Str(text) => Ok(Self::Float(parse_number_prefix(&text))),
+                value => value.number().map(Self::Float),
+            },
+            3 => match self {
+                Self::Str(text) => Ok(Self::Flag(parse_number_prefix(&text) != 0.0)),
+                value => value.truth().map(Self::Flag),
+            },
             4 => self.string().map(Self::Str),
             _ => Err(fail(format!("invalid variable type {kind}"))),
         }
@@ -129,6 +140,8 @@ pub(super) type EngineFunction<'a> = dyn FnMut(u8, &[Value]) -> Result<Value, Sc
 
 impl Variables {
     pub fn get(&self, name: &str) -> Result<&Value, ScriptError> {
+        let name = decode_byte_markers(name);
+        let name = name.as_ref();
         self.frames
             .last()
             .and_then(|frame| frame.get(name))
@@ -144,6 +157,7 @@ impl Variables {
         value: Value,
         scope: u8,
     ) -> Result<(), ScriptError> {
+        let name = decoded_name(name);
         let value = value.convert(kind)?;
         let store = match (scope, self.frames.last_mut()) {
             (1 | 2, Some(frame)) => frame,
@@ -173,6 +187,7 @@ impl Variables {
     }
 
     pub fn assign(&mut self, name: String, value: Value) -> Result<(), ScriptError> {
+        let name = decoded_name(name);
         if let Some((array, indices)) = split_reference(&name) {
             let indices = indices
                 .iter()
@@ -203,6 +218,8 @@ impl Variables {
     }
 
     pub fn take(&mut self, name: &str) -> Value {
+        let name = decode_byte_markers(name);
+        let name = name.as_ref();
         self.frames
             .last_mut()
             .and_then(|frame| frame.remove(name))
@@ -410,6 +427,8 @@ impl Variables {
     }
 
     fn variable_mut(&mut self, name: &str) -> Result<&mut Variable, ScriptError> {
+        let name = decode_byte_markers(name);
+        let name = name.as_ref();
         if self
             .frames
             .last_mut()
@@ -489,15 +508,7 @@ impl Variables {
             (0x2e, [x, y]) => Ok(Value::Float(x.number()?.hypot(y.number()?))),
             (0x30, [value]) => Ok(Value::Int(value.integer()?.wrapping_abs())),
             (0x31, [value]) => Ok(Value::Float(value.number()?.abs())),
-            (0x98, [value]) => {
-                let code = value.integer()?;
-                Ok(Value::Str(
-                    u32::try_from(code)
-                        .ok()
-                        .and_then(char::from_u32)
-                        .map_or_else(String::new, |ch| ch.to_string()),
-                ))
-            }
+            (0x98, [value]) => Ok(Value::Str(chr_from_code(value.integer()?))),
             (0x99, [value]) => Ok(Value::Int(
                 value.string()?.chars().next().map_or(0, |ch| ch as i32),
             )),
@@ -774,6 +785,27 @@ impl Variables {
                     left.max(right)
                 }))
             }
+            // StrToIntDef(text, default): strict conversion, default on failure.
+            (0x8a, [text, default]) => {
+                let text = text.string()?;
+                let trimmed = text.trim();
+                let parsed = match trimmed.strip_prefix('$') {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok().map(|value| value as i32),
+                    None => trimmed.parse::<i32>().ok(),
+                };
+                Ok(Value::Int(match parsed {
+                    Some(value) => value,
+                    None => default.integer()?,
+                }))
+            }
+            // StrToFloatDef(text, default): same rules for real numbers.
+            (0x8b, [text, default]) => {
+                let text = text.string()?;
+                let trimmed = text.trim();
+                Ok(Value::Float(
+                    trimmed.parse::<f64>().unwrap_or(default.number()?),
+                ))
+            }
             (0x85, [delimiter, value]) => {
                 let delimiter = delimiter.string()?;
                 let mut text = value.string()?;
@@ -902,6 +934,113 @@ impl<'a> DynamicExpression<'a> {
             Ok(integer) => Ok(Value::Int(integer)),
             Err(_) => variables.read(name),
         }
+    }
+}
+
+/// LiveNovel's implicit text-to-integer conversion (Delphi `Val` semantics):
+/// whitespace and an optional sign are accepted, `$` starts hexadecimal, and
+/// parsing stops at the first character that cannot continue the number.
+fn parse_integer_prefix(text: &str) -> i32 {
+    let text = text.trim_start();
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if let Some(hex) = digits.strip_prefix('$') {
+        let end = hex
+            .find(|ch: char| !ch.is_ascii_hexdigit())
+            .unwrap_or(hex.len());
+        let value = u32::from_str_radix(&hex[..end], 16).unwrap_or(0) as i32;
+        return if negative {
+            value.wrapping_neg()
+        } else {
+            value
+        };
+    }
+    let end = digits
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(digits.len());
+    let value = digits[..end].parse::<i64>().unwrap_or(0);
+    let value = if negative { -value } else { value };
+    value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// Like `parse_integer_prefix`, but accepts a floating-point prefix such as
+/// `4.56` and falls back to the integer rules for `$100` or empty text.
+fn parse_number_prefix(text: &str) -> f64 {
+    let text = text.trim_start();
+    for end in (0..=text.len()).rev() {
+        if text.is_char_boundary(end) {
+            if let Ok(value) = text[..end].parse::<f64>() {
+                return value;
+            }
+        }
+    }
+    f64::from(parse_integer_prefix(text))
+}
+
+/// Marker base for one raw live-novel byte. `Chr` returns a byte of the
+/// engine's CP932 byte string; consecutive results are reassembled and decoded
+/// as CP932 when the built text is used as a variable name.
+const BYTE_MARKER_BASE: u32 = 0xF_0000;
+
+fn chr_from_code(code: i32) -> String {
+    let Some(code) = u32::try_from(code).ok() else {
+        return String::new();
+    };
+    let value = if code <= 0xff && code >= 0x80 {
+        BYTE_MARKER_BASE + code
+    } else {
+        code
+    };
+    char::from_u32(value).map_or_else(String::new, |ch| ch.to_string())
+}
+
+fn contains_byte_marker(text: &str) -> bool {
+    text.chars()
+        .any(|ch| (BYTE_MARKER_BASE..=BYTE_MARKER_BASE + 0xff).contains(&u32::from(ch)))
+}
+
+/// Reinterpret marker characters as CP932 bytes and decode the result. Returns
+/// the original text unchanged when it holds no markers or does not decode.
+fn decode_byte_markers(text: &str) -> Cow<'_, str> {
+    if !contains_byte_marker(text) {
+        return Cow::Borrowed(text);
+    }
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut plain = String::new();
+    for ch in text.chars() {
+        let code = u32::from(ch);
+        if (BYTE_MARKER_BASE..=BYTE_MARKER_BASE + 0xff).contains(&code) {
+            if !plain.is_empty() {
+                bytes.extend_from_slice(&encoding_rs::SHIFT_JIS.encode(&plain).0);
+                plain.clear();
+            }
+            bytes.push((code - BYTE_MARKER_BASE) as u8);
+        } else if ch.is_ascii() {
+            if !plain.is_empty() {
+                bytes.extend_from_slice(&encoding_rs::SHIFT_JIS.encode(&plain).0);
+                plain.clear();
+            }
+            bytes.push(ch as u8);
+        } else {
+            plain.push(ch);
+        }
+    }
+    if !plain.is_empty() {
+        bytes.extend_from_slice(&encoding_rs::SHIFT_JIS.encode(&plain).0);
+    }
+    match encoding_rs::SHIFT_JIS.decode_without_bom_handling_and_without_replacement(&bytes) {
+        Some(value) => Cow::Owned(value.into_owned()),
+        None => Cow::Borrowed(text),
+    }
+}
+
+fn decoded_name(name: String) -> String {
+    if contains_byte_marker(&name) {
+        decode_byte_markers(&name).into_owned()
+    } else {
+        name
     }
 }
 
@@ -1746,6 +1885,73 @@ mod tests {
         assert_eq!(vars.read("grid[0][0]").unwrap(), Value::Int(9));
         assert_eq!(vars.read("grid[0][1]").unwrap(), Value::Int(9));
         assert_eq!(vars.read("grid[1][0]").unwrap(), Value::Int(9));
+    }
+
+    #[test]
+    fn declaring_a_variable_coerces_non_numeric_text_leniently() {
+        let mut vars = Variables::default();
+        // VarNew __y Int @ParamStr[4] where the parameter is the anchor flag "T".
+        vars.declare_scoped("__y".into(), 1, Value::Str("T".into()), 0)
+            .unwrap();
+        assert_eq!(vars.read("__y").unwrap(), Value::Int(0));
+        vars.declare_scoped("n".into(), 1, Value::Str("12px".into()), 0)
+            .unwrap();
+        assert_eq!(vars.read("n").unwrap(), Value::Int(12));
+        vars.declare_scoped("f".into(), 2, Value::Str("x".into()), 0)
+            .unwrap();
+        assert_eq!(vars.read("f").unwrap(), Value::Float(0.0));
+        vars.declare_scoped("f2".into(), 2, Value::Str("4.56x".into()), 0)
+            .unwrap();
+        assert_eq!(vars.read("f2").unwrap(), Value::Float(4.56));
+        // Arithmetic and indices keep rejecting invalid text.
+        assert!(Value::Str("T".into()).integer().is_err());
+    }
+
+    #[test]
+    fn chr_builds_cp932_variable_names_from_byte_codes() {
+        let mut vars = Variables::default();
+        vars.assign("HP文字列".into(), Value::Str("42".into()))
+            .unwrap();
+        // "HP" + CP932 bytes of 文字列, as the game's dynamic name builder emits.
+        let mut name = String::from("HP");
+        for code in [0x95, 0xB6, 0x8E, 0x9A, 0x97, 0xF1] {
+            let chr = call(0x98, vec![Value::Int(code)]).unwrap();
+            name.push_str(&chr.string().unwrap());
+        }
+        assert_eq!(
+            vars.read(&name).unwrap().string().unwrap(),
+            "42",
+            "dynamic name {name:?}"
+        );
+    }
+
+    #[test]
+    fn str_to_int_def_parses_numbers_and_defaults_invalid_text() {
+        let text = |value: &str| Value::Str(value.into());
+        assert_eq!(
+            call(0x8a, vec![text("$100"), Value::Int(-1)]).unwrap(),
+            Value::Int(256)
+        );
+        assert_eq!(
+            call(0x8a, vec![text("12"), Value::Int(-1)]).unwrap(),
+            Value::Int(12)
+        );
+        assert_eq!(
+            call(0x8a, vec![text("xxx"), Value::Int(-1)]).unwrap(),
+            Value::Int(-1)
+        );
+        assert_eq!(
+            call(0x8a, vec![text(""), Value::Int(7)]).unwrap(),
+            Value::Int(7)
+        );
+        assert_eq!(
+            call(0x8b, vec![text("4.5x"), Value::Float(0.5)]).unwrap(),
+            Value::Float(0.5)
+        );
+        assert_eq!(
+            call(0x8b, vec![text("4.5"), Value::Float(0.5)]).unwrap(),
+            Value::Float(4.5)
+        );
     }
 
     #[test]
