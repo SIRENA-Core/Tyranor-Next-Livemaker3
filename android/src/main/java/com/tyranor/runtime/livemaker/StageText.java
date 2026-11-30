@@ -18,6 +18,13 @@ import java.util.List;
 import java.util.Locale;
 
 final class StageText {
+    /**
+     * Game-supplied typeface (a font shipped next to the game archive) shared by every text
+     * layout. It is set on the UI thread before scene content is decoded, and keeps the system
+     * font when no usable font file exists.
+     */
+    private static volatile Typeface customTypeface;
+
     private final RectF area;
     private final RectF inner;
     private final StaticLayout layout;
@@ -60,6 +67,21 @@ final class StageText {
             }
         }
         return result;
+    }
+
+    /** Shared game typeface; must be set before scene text is built, may be null. */
+    static void setCustomTypeface(Typeface typeface) {
+        customTypeface = typeface;
+    }
+
+    /**
+     * Resolves one typeface variant. A game font is the base for every requested style so its
+     * glyphs (including Private Use Area glyphs) are used even for bold/italic variants; without
+     * one the generic family keeps the previous system font behaviour.
+     */
+    private static Typeface typeface(String family, int style) {
+        Typeface custom = customTypeface;
+        return custom != null ? Typeface.create(custom, style) : Typeface.create(family, style);
     }
 
     private static StageText fallback(String text, int width, int height) {
@@ -134,7 +156,7 @@ final class StageText {
             String font = family.contains("mincho") || family.contains("明朝") || family.equals("serif")
                     || family.contains("times") ? "serif"
                     : family.contains("courier") || family.equals("monospace") ? "monospace" : "sans-serif";
-            foreground.setTypeface(Typeface.create(font, Typeface.NORMAL));
+            foreground.setTypeface(typeface(font, Typeface.NORMAL));
             int shadow = style.optInt("shadow_size", fallback ? 1 : 0);
             if (shadow > 0) {
                 int color = color(style, "shadow_color", Color.BLACK);
