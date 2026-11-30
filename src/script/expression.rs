@@ -1072,6 +1072,397 @@ impl<'a> DynamicExpression<'a> {
     }
 }
 
+/// LiveNovel stores the source expression of a TpWord VAR/HISTCHAR name, so a
+/// dynamic name can be a function call (the name database lookups used for
+/// character names), arithmetic, a subscript reference or a literal. This is a
+/// pragmatic subset of the Calc expression language: quoted strings, numbers,
+/// TRUE/FALSE, array literals, references (including subscripts), the
+/// DBDirectGet*/DBDirectSet* functions and `+ - * /` with unary minus.
+pub(super) struct NameExpression(Expr);
+
+enum Expr {
+    Literal(Value),
+    Reference(String),
+    Array(Vec<Expr>),
+    Call { opcode: u8, args: Vec<Expr> },
+    Binary {
+        opcode: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Negate(Box<Expr>),
+}
+
+#[derive(Clone, Copy)]
+enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+fn name_function(name: &str) -> Option<u8> {
+    let opcode = match name.to_ascii_lowercase().as_str() {
+        "dbdirectgetint" => 0x6c,
+        "dbdirectsetint" => 0x6d,
+        "dbdirectgetfloat" => 0x6e,
+        "dbdirectsetfloat" => 0x6f,
+        "dbdirectgetbool" | "dbdirectgetflag" => 0x70,
+        "dbdirectsetbool" | "dbdirectsetflag" => 0x71,
+        "dbdirectgetstr" => 0x72,
+        "dbdirectsetstr" => 0x73,
+        _ => return None,
+    };
+    Some(opcode)
+}
+
+impl NameExpression {
+    pub fn parse(source: &str) -> Option<Self> {
+        let mut parser = NameParser {
+            text: source,
+            pos: 0,
+        };
+        let expression = parser.expression()?;
+        parser.skip_space();
+        (parser.pos == source.len()).then_some(Self(expression))
+    }
+
+    pub fn eval(
+        &self,
+        variables: &Variables,
+        engine: &mut EngineFunction<'_>,
+    ) -> Result<Value, ScriptError> {
+        eval_name(&self.0, variables, engine)
+    }
+}
+
+fn eval_name(
+    expression: &Expr,
+    variables: &Variables,
+    engine: &mut EngineFunction<'_>,
+) -> Result<Value, ScriptError> {
+    match expression {
+        Expr::Literal(value) => Ok(value.clone()),
+        Expr::Reference(name) => variables.read(name),
+        Expr::Array(items) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(eval_name(item, variables, engine)?);
+            }
+            Ok(Value::Array(Arc::new(values)))
+        }
+        Expr::Call { opcode, args } => {
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(eval_name(arg, variables, engine)?);
+            }
+            engine(*opcode, &values)
+        }
+        Expr::Negate(inner) => Ok(match eval_name(inner, variables, engine)? {
+            Value::Int(value) => Value::Int(value.wrapping_neg()),
+            value => Value::Float(-value.number()?),
+        }),
+        Expr::Binary {
+            opcode,
+            left,
+            right,
+        } => {
+            let left = eval_name(left, variables, engine)?;
+            let right = eval_name(right, variables, engine)?;
+            binary_name(*opcode, left, right)
+        }
+    }
+}
+
+fn binary_name(opcode: BinaryOp, left: Value, right: Value) -> Result<Value, ScriptError> {
+    if matches!(opcode, BinaryOp::Add)
+        && (matches!(left, Value::Str(_)) || matches!(right, Value::Str(_)))
+    {
+        let (left, right) = (left.string()?, right.string()?);
+        let mut text = String::with_capacity(left.len() + right.len());
+        append(&mut text, &left)?;
+        append(&mut text, &right)?;
+        return Ok(Value::Str(text));
+    }
+    if let (Value::Int(left), Value::Int(right)) = (&left, &right) {
+        let value = match opcode {
+            BinaryOp::Add => left.wrapping_add(*right),
+            BinaryOp::Sub => left.wrapping_sub(*right),
+            BinaryOp::Mul => left.wrapping_mul(*right),
+            BinaryOp::Div if *right != 0 => left.wrapping_div(*right),
+            BinaryOp::Div => return Err(fail("division by zero in TpWord name expression")),
+        };
+        return Ok(Value::Int(value));
+    }
+    let (left, right) = (left.number()?, right.number()?);
+    Ok(Value::Float(match opcode {
+        BinaryOp::Add => left + right,
+        BinaryOp::Sub => left - right,
+        BinaryOp::Mul => left * right,
+        BinaryOp::Div => left / right,
+    }))
+}
+
+struct NameParser<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl<'a> NameParser<'a> {
+    fn rest(&self) -> &'a str {
+        &self.text[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn bump(&mut self, ch: char) {
+        self.pos += ch.len_utf8();
+    }
+
+    fn skip_space(&mut self) {
+        let trimmed = self.rest().trim_start();
+        self.pos = self.text.len() - trimmed.len();
+    }
+
+    fn eat(&mut self, ch: char) -> bool {
+        if self.peek() == Some(ch) {
+            self.bump(ch);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn identifier_char(ch: char) -> bool {
+        ch.is_alphanumeric() || matches!(ch, '_' | '@' | '.') || (ch as u32) >= 0x80
+    }
+
+    fn expression(&mut self) -> Option<Expr> {
+        self.additive()
+    }
+
+    fn additive(&mut self) -> Option<Expr> {
+        let mut left = self.multiplicative()?;
+        loop {
+            self.skip_space();
+            let opcode = match self.peek() {
+                Some('+') => BinaryOp::Add,
+                Some('-') => BinaryOp::Sub,
+                _ => return Some(left),
+            };
+            let operator = self.peek().unwrap();
+            self.bump(operator);
+            let right = self.multiplicative()?;
+            left = Expr::Binary {
+                opcode,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+    }
+
+    fn multiplicative(&mut self) -> Option<Expr> {
+        let mut left = self.unary()?;
+        loop {
+            self.skip_space();
+            let opcode = match self.peek() {
+                Some('*') => BinaryOp::Mul,
+                Some('/') => BinaryOp::Div,
+                _ => return Some(left),
+            };
+            let operator = self.peek().unwrap();
+            self.bump(operator);
+            let right = self.unary()?;
+            left = Expr::Binary {
+                opcode,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+    }
+
+    fn unary(&mut self) -> Option<Expr> {
+        self.skip_space();
+        if self.eat('-') {
+            return self.unary().map(|value| Expr::Negate(Box::new(value)));
+        }
+        if self.eat('+') {
+            return self.unary();
+        }
+        self.primary()
+    }
+
+    fn primary(&mut self) -> Option<Expr> {
+        self.skip_space();
+        match self.peek()? {
+            '"' => self.string().map(|text| Expr::Literal(Value::Str(text))),
+            '(' => {
+                self.bump('(');
+                let value = self.expression()?;
+                self.skip_space();
+                self.eat(')').then_some(value)
+            }
+            '[' => self.array(),
+            ch if ch.is_ascii_digit() || (ch == '.' && self.rest().chars().nth(1).is_some_and(|next| next.is_ascii_digit())) => {
+                self.number()
+            }
+            _ => self.reference_or_call(),
+        }
+    }
+
+    fn number(&mut self) -> Option<Expr> {
+        let start = self.pos;
+        let mut seen_dot = false;
+        while let Some(ch) = self.peek() {
+            if ch.is_ascii_digit() {
+                self.bump(ch);
+            } else if ch == '.' && !seen_dot {
+                seen_dot = true;
+                self.bump(ch);
+            } else {
+                break;
+            }
+        }
+        let text = &self.text[start..self.pos];
+        if seen_dot {
+            text.parse::<f64>()
+                .ok()
+                .map(|value| Expr::Literal(Value::Float(value)))
+        } else {
+            match text.parse::<i32>() {
+                Ok(value) => Some(Expr::Literal(Value::Int(value))),
+                Err(_) => text
+                    .parse::<f64>()
+                    .ok()
+                    .map(|value| Expr::Literal(Value::Float(value))),
+            }
+        }
+    }
+
+    fn string(&mut self) -> Option<String> {
+        self.bump('"');
+        let mut value = String::new();
+        loop {
+            let ch = self.peek()?;
+            if ch == '"' {
+                self.bump('"');
+                return Some(value);
+            }
+            if ch == '\\' {
+                self.bump('\\');
+                match self.peek()? {
+                    '"' => {
+                        self.bump('"');
+                        value.push('"');
+                    }
+                    '\\' => {
+                        self.bump('\\');
+                        value.push('\\');
+                    }
+                    other => {
+                        // A lone backslash is a path separator in this game's names.
+                        value.push('\\');
+                        value.push(other);
+                        self.bump(other);
+                    }
+                }
+                continue;
+            }
+            value.push(ch);
+            self.bump(ch);
+        }
+    }
+
+    fn array(&mut self) -> Option<Expr> {
+        self.bump('[');
+        let mut items = Vec::new();
+        self.skip_space();
+        if self.eat(']') {
+            return Some(Expr::Array(items));
+        }
+        loop {
+            items.push(self.expression()?);
+            self.skip_space();
+            if self.eat(']') {
+                return Some(Expr::Array(items));
+            }
+            if !self.eat(',') {
+                return None;
+            }
+        }
+    }
+
+    /// Capture a `[...]` subscript chain verbatim so the variable layer keeps
+    /// owning subscript evaluation (including nested expressions).
+    fn subscript(&mut self) -> Option<()> {
+        self.bump('[');
+        let mut depth = 1usize;
+        while let Some(ch) = self.peek() {
+            match ch {
+                '"' => {
+                    self.string()?;
+                }
+                '[' => {
+                    depth += 1;
+                    self.bump(ch);
+                }
+                ']' => {
+                    depth -= 1;
+                    self.bump(ch);
+                    if depth == 0 {
+                        return Some(());
+                    }
+                }
+                _ => self.bump(ch),
+            }
+        }
+        None
+    }
+
+    fn reference_or_call(&mut self) -> Option<Expr> {
+        let start = self.pos;
+        while matches!(self.peek(), Some(ch) if Self::identifier_char(ch)) {
+            self.bump(self.peek().unwrap());
+        }
+        if self.pos == start {
+            return None;
+        }
+        let name = self.text[start..self.pos].to_owned();
+        self.skip_space();
+        if self.eat('(') {
+            let opcode = name_function(&name)?;
+            let mut args = Vec::new();
+            self.skip_space();
+            if self.eat(')') {
+                return Some(Expr::Call { opcode, args });
+            }
+            loop {
+                args.push(self.expression()?);
+                self.skip_space();
+                if self.eat(')') {
+                    return Some(Expr::Call { opcode, args });
+                }
+                if !self.eat(',') {
+                    return None;
+                }
+            }
+        }
+        while self.peek() == Some('[') {
+            self.subscript()?;
+        }
+        let reference = self.text[start..self.pos].trim_end();
+        match reference {
+            _ if reference.eq_ignore_ascii_case("TRUE") => Some(Expr::Literal(Value::Flag(true))),
+            _ if reference.eq_ignore_ascii_case("FALSE") => {
+                Some(Expr::Literal(Value::Flag(false)))
+            }
+            _ => Some(Expr::Reference(reference.to_owned())),
+        }
+    }
+}
+
 /// LiveNovel's implicit text-to-integer conversion (Delphi `Val` semantics):
 /// whitespace and an optional sign are accepted, `$` starts hexadecimal, and
 /// parsing stops at the first character that cannot continue the number.

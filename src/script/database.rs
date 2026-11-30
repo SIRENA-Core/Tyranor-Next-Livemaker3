@@ -71,9 +71,86 @@ impl Database {
                     None => Value::Empty,
                 }
             }
+            // DBDirectGet*/DBDirectSet*: find every row whose listed fields equal
+            // the listed values and read or replace one field of those rows.
+            (0x6c..=0x73, args) => match self.direct(opcode, args)? {
+                Some(value) => value,
+                None => return Ok(None),
+            },
             _ => return Ok(None),
         };
         Ok(Some(result))
+    }
+
+    /// LiveNovel database direct access. The documented signature is
+    /// `(table, fields, values, caseInsensitive, partialMatch, resultField, default)`
+    /// for the getters and the last argument is the value to store for the setters.
+    /// `fields`/`values` accept one scalar or an array of conditions; a table or
+    /// field that does not exist yields the default (getter) or FALSE (setter).
+    fn direct(&mut self, opcode: u8, args: &[Value]) -> Result<Option<Value>, ScriptError> {
+        let (kind, write) = match opcode {
+            0x6c => (DirectKind::Int, false),
+            0x6d => (DirectKind::Int, true),
+            0x6e => (DirectKind::Float, false),
+            0x6f => (DirectKind::Float, true),
+            0x70 => (DirectKind::Flag, false),
+            0x71 => (DirectKind::Flag, true),
+            0x72 => (DirectKind::Text, false),
+            0x73 => (DirectKind::Text, true),
+            _ => return Ok(None),
+        };
+        let [table_name, fields, values, insensitive, partial, result, argument] = args else {
+            return Ok(None);
+        };
+        let table_name = table_name.string()?;
+        let fields = string_list(fields)?;
+        let values = value_list(values);
+        let insensitive = insensitive.truth()?;
+        let partial = partial.truth()?;
+        let result = result.string()?;
+        let missing = || {
+            if write {
+                Value::Flag(false)
+            } else {
+                argument.clone()
+            }
+        };
+        let Some(index) = self.tables.iter().position(|table| table.name == table_name) else {
+            return Ok(Some(missing()));
+        };
+        if fields.is_empty() || fields.len() != values.len() {
+            return Ok(Some(missing()));
+        }
+        let table = &mut self.tables[index];
+        let Some(column) = table.data.field_index(&result) else {
+            return Ok(Some(missing()));
+        };
+        if !write {
+            let Some(row) = table.data.rows.iter().find(|row| {
+                row_matches(&table.data, row, &fields, &values, insensitive, partial)
+            }) else {
+                return Ok(Some(argument.clone()));
+            };
+            return Ok(Some(kind.read(&row[column])));
+        }
+        let coerced = table.data.fields[column].coerce(argument.clone())?;
+        let matched: Vec<usize> = table
+            .data
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                row_matches(&table.data, row, &fields, &values, insensitive, partial)
+            })
+            .map(|(row, _)| row)
+            .collect();
+        let before = table.data.memory_size();
+        for row in &matched {
+            table.data.rows[*row][column] = coerced.clone();
+        }
+        let after = table.data.memory_size();
+        self.data_bytes = self.data_bytes + after - before;
+        Ok(Some(Value::Flag(!matched.is_empty())))
     }
 
     fn create(&mut self, name: String, status: bool) -> bool {
@@ -122,6 +199,10 @@ impl Database {
 }
 
 impl TableData {
+    fn field_index(&self, name: &str) -> Option<usize> {
+        self.fields.iter().position(|field| field.name == name)
+    }
+
     fn parse(source: &str, budget: usize) -> Option<Self> {
         if source.len() > MAX_TSV_BYTES {
             return None;
@@ -189,6 +270,78 @@ fn row_size(row: &[Value]) -> usize {
             .sum::<usize>()
 }
 
+#[derive(Clone, Copy)]
+enum DirectKind {
+    Int,
+    Float,
+    Flag,
+    Text,
+}
+
+impl DirectKind {
+    /// Read a matched cell as the function's result type.
+    fn read(self, cell: &Value) -> Value {
+        match self {
+            Self::Int => Value::Int(cell.integer().unwrap_or(0)),
+            Self::Float => Value::Float(cell.number().unwrap_or(0.0)),
+            Self::Flag => Value::Flag(cell.truth().unwrap_or(false)),
+            Self::Text => Value::Str(cell.string().unwrap_or_default()),
+        }
+    }
+}
+
+/// Condition operands may be one scalar or an array of conditions.
+fn string_list(value: &Value) -> Result<Vec<String>, ScriptError> {
+    match value {
+        Value::Array(items) => items.iter().map(Value::string).collect(),
+        value => Ok(vec![value.string()?]),
+    }
+}
+
+fn value_list(value: &Value) -> Vec<Value> {
+    match value {
+        Value::Array(items) => items.as_ref().clone(),
+        value => vec![value.clone()],
+    }
+}
+
+fn row_matches(
+    data: &TableData,
+    row: &[Value],
+    fields: &[String],
+    values: &[Value],
+    insensitive: bool,
+    partial: bool,
+) -> bool {
+    fields.iter().zip(values).all(|(field, expected)| {
+        data.field_index(field)
+            .is_some_and(|column| cell_matches(&row[column], expected, insensitive, partial))
+    })
+}
+
+fn cell_matches(cell: &Value, expected: &Value, insensitive: bool, partial: bool) -> bool {
+    match cell {
+        Value::Int(number) => expected.integer().is_ok_and(|value| value == *number),
+        Value::Float(number) => expected.number().is_ok_and(|value| value == *number),
+        Value::Flag(flag) => expected.truth().is_ok_and(|value| value == *flag),
+        _ => {
+            let (Ok(actual), Ok(expected)) = (cell.string(), expected.string()) else {
+                return false;
+            };
+            let (actual, expected) = if insensitive {
+                (actual.to_lowercase(), expected.to_lowercase())
+            } else {
+                (actual, expected)
+            };
+            if partial {
+                actual.contains(&expected)
+            } else {
+                actual == expected
+            }
+        }
+    }
+}
+
 impl Field {
     fn parse(column: &str) -> Option<Self> {
         let mut parts = column.split_ascii_whitespace();
@@ -246,28 +399,41 @@ impl Field {
                 Value::Flag(false)
             }
             FieldKind::Flag => return None,
-            FieldKind::Text(mut width) => {
+            FieldKind::Text(width) => {
                 // LiveMaker measures text fields in half-width character units.
-                let text = column
-                    .char_indices()
-                    .find_map(|(index, ch)| {
-                        let units = if ch.is_ascii() || ('\u{ff61}'..='\u{ff9f}').contains(&ch) {
-                            1
-                        } else {
-                            2
-                        };
-                        if units > width {
-                            Some(&column[..index])
-                        } else {
-                            width -= units;
-                            None
-                        }
-                    })
-                    .unwrap_or(column);
-                Value::Str(text.to_owned())
+                Value::Str(truncate_text(column, width).to_owned())
             }
         })
     }
+
+    /// Convert a value written by DBDirectSet* into the column's declared type.
+    fn coerce(&self, value: Value) -> Result<Value, ScriptError> {
+        Ok(match self.kind {
+            FieldKind::Int => Value::Int(value.integer()?),
+            FieldKind::Float => Value::Float(value.number()?),
+            FieldKind::Flag => Value::Flag(value.truth()?),
+            FieldKind::Text(width) => Value::Str(truncate_text(&value.string()?, width).to_owned()),
+        })
+    }
+}
+
+/// Cut a text field at the declared half-width unit budget.
+fn truncate_text(text: &str, mut width: usize) -> &str {
+    text.char_indices()
+        .find_map(|(index, ch)| {
+            let units = if ch.is_ascii() || ('\u{ff61}'..='\u{ff9f}').contains(&ch) {
+                1
+            } else {
+                2
+            };
+            if units > width {
+                Some(&text[..index])
+            } else {
+                width -= units;
+                None
+            }
+        })
+        .unwrap_or(text)
 }
 
 #[cfg(test)]
@@ -277,6 +443,7 @@ mod tests {
         expression::{Expression, Operand, Operation},
         Vm,
     };
+    use std::sync::Arc;
 
     fn call(vm: &mut Vm, opcode: u8, args: Vec<Operand>) -> Value {
         vm.eval(&Expression(vec![Operation {
@@ -420,5 +587,204 @@ mod tests {
         assert_eq!(call(&mut vm, 0x75, vec![]), Value::Flag(true));
         assert_eq!(call(&mut vm, 0x75, vec![]), Value::Flag(false));
         assert_eq!(call(&mut vm, 0x9f, vec![]), Value::Int(0));
+    }
+
+    fn number(value: i32) -> Operand {
+        Operand::Literal(Value::Int(value))
+    }
+
+    fn boolean(value: bool) -> Operand {
+        Operand::Literal(Value::Flag(value))
+    }
+
+    fn list(values: Vec<Value>) -> Operand {
+        Operand::Literal(Value::Array(Arc::new(values)))
+    }
+
+    fn strings(values: &[&str]) -> Operand {
+        list(values.iter().map(|value| Value::Str((*value).into())).collect())
+    }
+
+    fn direct(vm: &mut Vm, opcode: u8, args: Vec<Operand>) -> Value {
+        call(vm, opcode, args)
+    }
+
+    /// Populate the table used by the direct-access tests.
+    fn names(vm: &mut Vm) {
+        let source = "名前 char 10\t年齢 int\t視力 float\t眼鏡 bool\t性別 char 2\r\n\
+                      太郎ｱ\t20\t2.0\tFALSE\tM\r\n\
+                      花子\t18\t0.1\tTRUE\tF\r\n\
+                      Taro\t30\t1.5\tFALSE\tM\r\n";
+        let (encoded, _, errors) = encoding_rs::SHIFT_JIS.encode(source);
+        assert!(!errors);
+        vm.insert_text_resource("DB/People.TSV", &encoded).unwrap();
+        assert_eq!(create(vm, "people", false), Value::Flag(true));
+        assert_eq!(call(vm, 0x6b, vec![text("db\\people.tsv")]), Value::Flag(true));
+    }
+
+    #[test]
+    fn direct_getters_read_typed_columns_and_default_on_missing_rows() {
+        let mut vm = Vm::new("start.lsb").unwrap();
+        names(&mut vm);
+        let get = |vm: &mut Vm, opcode, field: &str, value: &str, result: &str, default: Value| {
+            direct(
+                vm,
+                opcode,
+                vec![
+                    text("people"),
+                    text(field),
+                    text(value),
+                    boolean(false),
+                    boolean(false),
+                    text(result),
+                    Operand::Literal(default),
+                ],
+            )
+        };
+        assert_eq!(
+            get(&mut vm, 0x72, "名前", "花子", "性別", Value::Str("x".into())),
+            Value::Str("F".into())
+        );
+        assert_eq!(
+            get(&mut vm, 0x6c, "名前", "太郎ｱ", "年齢", Value::Int(-1)),
+            Value::Int(20)
+        );
+        assert_eq!(
+            get(&mut vm, 0x6e, "名前", "花子", "視力", Value::Float(9.0)),
+            Value::Float(0.1)
+        );
+        assert_eq!(
+            get(&mut vm, 0x70, "名前", "花子", "眼鏡", Value::Flag(false)),
+            Value::Flag(true)
+        );
+        // Missing row, table, field and value all return the default.
+        assert_eq!(
+            get(&mut vm, 0x6c, "名前", "誰か", "年齢", Value::Int(-1)),
+            Value::Int(-1)
+        );
+        assert_eq!(
+            get(&mut vm, 0x6c, "名前", "花子", "体重", Value::Int(-2)),
+            Value::Int(-2)
+        );
+        assert_eq!(
+            direct(
+                &mut vm,
+                0x72,
+                vec![
+                    text("missing"),
+                    text("名前"),
+                    text("花子"),
+                    boolean(false),
+                    boolean(false),
+                    text("性別"),
+                    text("?"),
+                ],
+            ),
+            Value::Str("?".into())
+        );
+    }
+
+    #[test]
+    fn direct_getters_honor_case_insensitivity_partial_match_and_arrays() {
+        let mut vm = Vm::new("start.lsb").unwrap();
+        names(&mut vm);
+        let get_int = |vm: &mut Vm, name: &str, insensitive: bool, partial: bool| {
+            direct(
+                vm,
+                0x6c,
+                vec![
+                    text("people"),
+                    text("名前"),
+                    text(name),
+                    boolean(insensitive),
+                    boolean(partial),
+                    text("年齢"),
+                    number(-1),
+                ],
+            )
+        };
+        assert_eq!(get_int(&mut vm, "taro", true, false), Value::Int(30));
+        assert_eq!(get_int(&mut vm, "taro", false, false), Value::Int(-1));
+        assert_eq!(get_int(&mut vm, "花", false, true), Value::Int(18));
+        assert_eq!(get_int(&mut vm, "花", false, false), Value::Int(-1));
+        // Two conditions are supplied as parallel arrays.
+        assert_eq!(
+            direct(
+                &mut vm,
+                0x72,
+                vec![
+                    text("people"),
+                    strings(&["名前", "年齢"]),
+                    list(vec![Value::Str("花子".into()), Value::Int(18)]),
+                    boolean(false),
+                    boolean(false),
+                    text("性別"),
+                    text("x"),
+                ],
+            ),
+            Value::Str("F".into())
+        );
+    }
+
+    #[test]
+    fn direct_setters_replace_matching_rows_and_report_success() {
+        let mut vm = Vm::new("start.lsb").unwrap();
+        names(&mut vm);
+        let set = |vm: &mut Vm, opcode, field: &str, value: &str, result: &str, new: Value| {
+            direct(
+                vm,
+                opcode,
+                vec![
+                    text("people"),
+                    text(field),
+                    text(value),
+                    boolean(false),
+                    boolean(false),
+                    text(result),
+                    Operand::Literal(new),
+                ],
+            )
+        };
+        assert_eq!(
+            set(&mut vm, 0x6d, "名前", "花子", "年齢", Value::Int(99)),
+            Value::Flag(true)
+        );
+        assert_eq!(
+            set(&mut vm, 0x6c, "名前", "花子", "年齢", Value::Int(0)),
+            Value::Int(99)
+        );
+        assert_eq!(
+            set(&mut vm, 0x73, "名前", "太郎ｱ", "性別", Value::Str("X".into())),
+            Value::Flag(true)
+        );
+        assert_eq!(
+            set(&mut vm, 0x72, "名前", "太郎ｱ", "性別", Value::Str("".into())),
+            Value::Str("X".into())
+        );
+        assert_eq!(
+            set(&mut vm, 0x71, "名前", "太郎ｱ", "眼鏡", Value::Flag(true)),
+            Value::Flag(true)
+        );
+        assert_eq!(
+            set(&mut vm, 0x70, "名前", "太郎ｱ", "眼鏡", Value::Flag(false)),
+            Value::Flag(true)
+        );
+        assert_eq!(
+            set(&mut vm, 0x6f, "名前", "Taro", "視力", Value::Float(3.5)),
+            Value::Flag(true)
+        );
+        assert_eq!(
+            set(&mut vm, 0x6e, "名前", "Taro", "視力", Value::Float(0.0)),
+            Value::Float(3.5)
+        );
+        // No row, no field and unknown table report FALSE and change nothing.
+        assert_eq!(
+            set(&mut vm, 0x6d, "名前", "誰か", "年齢", Value::Int(1)),
+            Value::Flag(false)
+        );
+        assert_eq!(
+            set(&mut vm, 0x6d, "名前", "花子", "体重", Value::Int(1)),
+            Value::Flag(false)
+        );
     }
 }
