@@ -9,6 +9,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.ActivityInfo;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioManager;
 import android.net.Uri;
@@ -50,6 +51,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.text.DateFormat;
 import java.util.concurrent.Callable;
@@ -70,6 +73,16 @@ public final class LaunchActivity extends Activity {
     private static final int REQUEST_SAVE_STORAGE = 2;
     private static final int PANEL = Color.rgb(27, 36, 43);
     private static final int INK = Color.rgb(252, 243, 224);
+    /** Preferred game font, matched case-insensitively; the game's CP932/PUA glyphs live here. */
+    private static final String PREFERRED_FONT = "msgothicm_0.ttf";
+    /** A game font is a few MB; anything far larger is unrelated data, not a text typeface. */
+    private static final long FONT_SIZE_LIMIT = 64L * 1024 * 1024;
+    /**
+     * Process-wide single-entry cache so relaunching the same game does not re-parse its font.
+     * Only touched from the UI thread (the scene content is decoded on the worker afterwards).
+     */
+    private static Typeface cachedFont;
+    private static String cachedFontPath;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -252,6 +265,8 @@ public final class LaunchActivity extends Activity {
             showMessage(getString(R.string.unreadable_folder));
             return;
         }
+        // The game font must be in place before loadScene() decodes scene text.
+        StageText.setCustomTypeface(externalTypeface(folder));
         showMessage(getString(R.string.loading));
         loadScene();
     }
@@ -262,6 +277,57 @@ public final class LaunchActivity extends Activity {
         }
         return checkSelfPermission(permission.READ_EXTERNAL_STORAGE)
                 == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /**
+     * Loads a typeface shipped in the game folder, or null to keep the system font. The game
+     * stores its text as CP932 with Private Use Area codepoints that only the bundled font maps
+     * to Chinese glyphs, so this is required for readable dialogue. Missing or invalid fonts are
+     * never fatal: callers fall back to the system font.
+     */
+    private static Typeface externalTypeface(File source) {
+        File font = findFontFile(source);
+        String path = font == null ? null : font.getAbsolutePath();
+        if (path != null && path.equals(cachedFontPath)) return cachedFont;
+        Typeface typeface = null;
+        if (font != null) {
+            try {
+                typeface = Typeface.createFromFile(font);
+            } catch (Throwable error) {
+                Log.w(TAG, "Unable to load game font: " + path, error);
+            }
+        }
+        cachedFontPath = path;
+        cachedFont = typeface;
+        return typeface;
+    }
+
+    /**
+     * Picks the game font: the known CP932 font first (case-insensitive), otherwise the first
+     * .ttf/.otf by name. Empty, oversized and non-file entries are ignored.
+     */
+    private static File findFontFile(File folder) {
+        File[] entries = folder == null ? null : folder.listFiles();
+        if (entries == null) return null;
+        File preferred = null;
+        List<File> fonts = new ArrayList<>();
+        for (File entry : entries) {
+            if (entry == null || !entry.isFile()) continue;
+            String name = entry.getName().toLowerCase(Locale.ROOT);
+            if (!name.endsWith(".ttf") && !name.endsWith(".otf")) continue;
+            long size = entry.length();
+            if (size <= 0 || size > FONT_SIZE_LIMIT) continue;
+            if (name.equals(PREFERRED_FONT)) {
+                if (preferred == null) preferred = entry;
+            } else {
+                fonts.add(entry);
+            }
+        }
+        if (preferred != null) return preferred;
+        if (fonts.isEmpty()) return null;
+        Collections.sort(fonts, (first, second) ->
+                first.getName().compareToIgnoreCase(second.getName()));
+        return fonts.get(0);
     }
 
     private void requestStorageAccess() {
