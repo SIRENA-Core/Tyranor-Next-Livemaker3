@@ -17,7 +17,7 @@
 
 ## 兼容性改动
 
-0.8.0–0.8.6 为运行该作补齐了以下能力：
+0.8.0–0.8.7 为运行该作补齐了以下能力：
 
 - LiveMaker Pro 加密封包读取：TScramble PRNG、分块重排、加密 + zlib 组合。
 - TpWord 100–105 解析：102 版没有 condition 字段，也没有 conditions/links 表；图片字形的 hover/margin 字段按版本读取。

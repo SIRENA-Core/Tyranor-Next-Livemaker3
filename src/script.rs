@@ -2999,7 +2999,50 @@ fn init_variables(variables: &mut Variables) -> Result<(), ScriptError> {
     variables.assign("@ParamStr".into(), Value::Array(Arc::new(Vec::new())))?;
     variables.assign("@Result".into(), Value::Empty)?;
     variables.assign("@Sender".into(), Value::Str(String::new()))?;
+    // The original save UI builds its caption from the system clock. Values are
+    // captured once per session so replaying the same input history stays stable.
+    let (year, month, day, hour, minute, second, week) = local_time();
+    for (name, value) in [
+        ("@Year", year),
+        ("@Month", month),
+        ("@Day", day),
+        ("@Hour", hour),
+        ("@Min", minute),
+        ("@Sec", second),
+        ("@Week", week),
+    ] {
+        variables.assign(name.into(), Value::Int(value))?;
+    }
     Ok(())
+}
+
+/// Local calendar time exposed through LiveNovel's `@Year`/`@Month`/... system
+/// variables. Android and desktop builds are unix; other hosts fall back to a
+/// fixed epoch so replay stays deterministic.
+#[cfg(unix)]
+fn local_time() -> (i32, i32, i32, i32, i32, i32, i32) {
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    let time = unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        if libc::localtime_r(&now, tm.as_mut_ptr()).is_null() {
+            return (1970, 1, 1, 0, 0, 0, 0);
+        }
+        tm.assume_init()
+    };
+    (
+        time.tm_year + 1900,
+        time.tm_mon + 1,
+        time.tm_mday,
+        time.tm_hour,
+        time.tm_min,
+        time.tm_sec,
+        time.tm_wday,
+    )
+}
+
+#[cfg(not(unix))]
+fn local_time() -> (i32, i32, i32, i32, i32, i32, i32) {
+    (1970, 1, 1, 0, 0, 0, 0)
 }
 
 const MAX_TILES: usize = 256;
@@ -4943,6 +4986,17 @@ mod transition_tests {
         assert!(!crossfade_requested(1, 0));
         assert!(crossfade_requested(1, 500));
         assert!(crossfade_requested(999, 500));
+    }
+
+    #[test]
+    fn system_clock_variables_are_initialized() {
+        let vm = Vm::new("start.lsb").unwrap();
+        let year = vm.variables.read("@Year").unwrap().integer().unwrap();
+        let month = vm.variables.read("@Month").unwrap().integer().unwrap();
+        let day = vm.variables.read("@Day").unwrap().integer().unwrap();
+        assert!((1970..=9999).contains(&year));
+        assert!((1..=12).contains(&month));
+        assert!((1..=31).contains(&day));
     }
 
     #[test]

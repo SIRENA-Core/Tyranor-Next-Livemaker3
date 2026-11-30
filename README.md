@@ -1,14 +1,14 @@
 # LiveMaker 3 for Tyranor Next
 
-当前外测版本为 0.8.6，使用独立 APK 接入 Tyranor Next。这个 Android 运行时模块已验证 kmt 的《タマシイ横丁》Ver.1.02 双结局、《彼のおもいで》Ver.1.01、官方样例《GTE・SP》的学校和商店街路线，以及中文 LiveMaker Pro 作品《献给精灵神的祭品巫女》的标题、开场、地图、旅馆、战斗、角色名库、原作存档与存档缩略图流程。Tyranor Next 扫描和管理游戏，模块里的 Rust 解释器直接从 VF 封包读取 LiveMaker 编译后的剧情脚本。附带的原创短篇 **Tidal Signals** 有一张港口背景、一次选择和两个不同结局。
+当前外测版本为 0.8.7，使用独立 APK 接入 Tyranor Next。这个 Android 运行时模块已验证 kmt 的《タマシイ横丁》Ver.1.02 双结局、《彼のおもいで》Ver.1.01、官方样例《GTE・SP》的学校和商店街路线，以及中文 LiveMaker Pro 作品《献给精灵神的祭品巫女》的标题、开场、地图、旅馆、战斗、角色名库、原作存档与存档缩略图流程。Tyranor Next 扫描和管理游戏，模块里的 Rust 解释器直接从 VF 封包读取 LiveMaker 编译后的剧情脚本。附带的原创短篇 **Tidal Signals** 有一张港口背景、一次选择和两个不同结局。
 
-0.8.6 的主要变化：按钮式确认对话框（OK/取消）接入宿主输入层、原作 22 槽存档与读档完整往返、（GameSave/GameLoad/GetSaveCaption 到模块原生槽位）、数据库直访与 TpWord 动态名字（角色名库）、SaveScreen/runimage 虚拟截图资源、战斗/深层流程兼容（未声明变量按空值降级）、LiveMaker Pro 加密封包（TScramble）读取、旧版 TpWord 100–105、GBK 工程字符串回退、多维数组、空菜单容错和 Android 外部字体/PUA 字形加载；场景切换支持淡入淡出过渡，多帧 GAL 的帧选择与自动播放可用；Tile、滑条、量表、滚动条、字幕和备忘录等组件开始参与渲染；遇到尚未实现的指令或文字修饰时改为记录警告并继续，不再中断整个场景；存档格式升到 v3，并修复了失败输入会污染重放缓存的问题。
+0.8.7 的主要变化：系统本地时间变量（存档标题日期）、按钮式确认对话框（OK/取消）接入宿主输入层、原作 22 槽存档与读档完整往返、（GameSave/GameLoad/GetSaveCaption 到模块原生槽位）、数据库直访与 TpWord 动态名字（角色名库）、SaveScreen/runimage 虚拟截图资源、战斗/深层流程兼容（未声明变量按空值降级）、LiveMaker Pro 加密封包（TScramble）读取、旧版 TpWord 100–105、GBK 工程字符串回退、多维数组、空菜单容错和 Android 外部字体/PUA 字形加载；场景切换支持淡入淡出过渡，多帧 GAL 的帧选择与自动播放可用；Tile、滑条、量表、滚动条、字幕和备忘录等组件开始参与渲染；遇到尚未实现的指令或文字修饰时改为记录警告并继续，不再中断整个场景；存档格式升到 v3，并修复了失败输入会污染重放缓存的问题。
 
 游玩时以黑色留边保持游戏画布比例，对白和选项绘制在游戏画面中。轻触对白翻页，图像式选项可以直接点。右上角游戏菜单或安卓返回键可调出存档、读档、退出。文字输入时会出现系统输入框。
 
 ## 在手机上试玩
 
-1. 安装 Tyranor Next 和收到的外测包 `LiveMakerRuntime-0.8.6.apk`。如需自行构建，可按下方构建说明生成调试 APK `build/LiveMakerRuntime.apk`。模块支持 ARM64 和 x86-64，最低 Android 8。外测包使用专用分发签名。从 0.5.0 或更早的调试包升级到外测包时，先备份游戏目录的 `livemaker-saves`，再卸载旧模块、安装新版，并在宿主重新启用。
+1. 安装 Tyranor Next 和收到的外测包 `LiveMakerRuntime-0.8.7.apk`。如需自行构建，可按下方构建说明生成调试 APK `build/LiveMakerRuntime.apk`。模块支持 ARM64 和 x86-64，最低 Android 8。外测包使用专用分发签名。从 0.5.0 或更早的调试包升级到外测包时，先备份游戏目录的 `livemaker-saves`，再卸载旧模块、安装新版，并在宿主重新启用。
 2. 将样例 `TidalSignals.zip` 解压到手机本地存储。也可以从仓库的 `demo/` 目录复制两个样例文件到 `Games/Tidal Signals/` 目录。[game.dat](demo/game.dat) · [livemaker.runtime](demo/livemaker.runtime)
 3. 在 Tyranor Next 的「工具 → 引擎模块管理」启用 **Livemaker3-Tyn**。在扫描目录中添加上例的父目录 `Games`，然后重新扫描。
 4. 从游戏库打开新出现的 Plugin 条目。首次打开时按提示授予模块游戏文件访问权限。轻触游戏画面翻页，再直接点选去灯塔或留在码头。
@@ -71,7 +71,7 @@ android/build-apk.sh
 tools/package-demo
 ```
 
-对外测试包使用 `android/build-apk.sh --release`。将 `LIVEMAKER_KEYSTORE` 和 `LIVEMAKER_KEYSTORE_PASSWORD_FILE` 设为签名文件和口令文件路径，`LIVEMAKER_KEY_ALIAS` 默认为 `livemaker`。`LIVEMAKER_VERSION_NAME` 和 `LIVEMAKER_VERSION_CODE` 可覆盖版本名与版本号（默认 0.8.6 / 17）。分发构建会校验签名和 ZIP 对齐，结果位于 `build/release/`。常规开发构建使用本地调试签名。
+对外测试包使用 `android/build-apk.sh --release`。将 `LIVEMAKER_KEYSTORE` 和 `LIVEMAKER_KEYSTORE_PASSWORD_FILE` 设为签名文件和口令文件路径，`LIVEMAKER_KEY_ALIAS` 默认为 `livemaker`。`LIVEMAKER_VERSION_NAME` 和 `LIVEMAKER_VERSION_CODE` 可覆盖版本名与版本号（默认 0.8.7 / 18）。分发构建会校验签名和 ZIP 对齐，结果位于 `build/release/`。常规开发构建使用本地调试签名。
 
 Android 构建读取 `ANDROID_SDK_ROOT`（也接受 `ANDROID_HOME`）和 `ANDROID_NDK_HOME`，可通过 `JAVA_HOME` 选择 JDK。桌面运行已随源码提供的 `demo/game.dat` 无需安装 Python 或下载原版制作软件。[样例生成与校验](demo/README.md)
 
@@ -79,10 +79,10 @@ Rust 的封包、脚本和安卓桥接代码在 [src](src)，模块描述、Andr
 
 ## 验证记录
 
-### 0.8.6 桌面与 APK
+### 0.8.7 桌面与 APK
 
-- 桌面：`tools/cargo-local test --locked` 共 100 项通过，`check --all-targets` 无警告。用真实封包复验《タマシイ横丁》Ver.1.02 标题与开场、《彼のおもいで》Ver.1.01 标题；设置/继续等系统菜单路径不再因 `SaveScreen` 等指令中断，而是记录警告继续。
-- APK：`LiveMakerRuntime.apk`，versionName 0.8.6 / versionCode 17，约 3.5 MiB，SHA-256 `f213211c1b3db9a747bac0e0f5f8df9af7f27b2f0944c65d5d9802c3b1a0b5b9`，含 arm64-v8a 与 x86_64 库，APK Signature Scheme v2/v3 校验通过、16 KB ZIP 对齐通过。
+- 桌面：`tools/cargo-local test --locked` 共 101 项通过，`check --all-targets` 无警告。用真实封包复验《タマシイ横丁》Ver.1.02 标题与开场、《彼のおもいで》Ver.1.01 标题；设置/继续等系统菜单路径不再因 `SaveScreen` 等指令中断，而是记录警告继续。
+- APK：`LiveMakerRuntime.apk`，versionName 0.8.7 / versionCode 18，约 3.5 MiB，SHA-256 `048fd613566dc9f1430af5efa82ee22818c351d3309f60ba3f25e941c29c7bde`，含 arm64-v8a 与 x86_64 库，APK Signature Scheme v2/v3 校验通过、16 KB ZIP 对齐通过。
 - Android 15（arm64 模拟器）：原创样例两个结局均走通；在选项处存档后强制停止进程，重新启动并从槽位 2 读档可恢复选项。标题淡入的录屏逐帧亮度由约 3 升到 137，确认 `Flip` 交叉淡入生效；《タマシイ横丁》标题、开场对白和《彼のおもいで》标题、设置菜单均正常显示。
 - 已知差异：设置菜单在 `SaveScreen` 被跳过后黑底（提示 `mem:__workscr.gal` 不可用），但文字与滑条图层仍可操作。
 
