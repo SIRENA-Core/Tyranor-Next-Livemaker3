@@ -1503,7 +1503,8 @@ public final class LaunchActivity extends Activity {
             submitLabel = properties.getString("submit_label");
             cancelLabel = properties.isNull("cancel_label") ? null : properties.getString("cancel_label");
             JSONArray definitions = properties.getJSONArray("fields");
-            if (definitions.length() == 0 || definitions.length() > InputHistory.MAX_FIELDS) {
+            // A zero-field form is a button-only dialog (OK / Cancel).
+            if (definitions.length() > InputHistory.MAX_FIELDS) {
                 throw new JSONException("Invalid text input form");
             }
             fields = new TextField[definitions.length()];

@@ -2015,7 +2015,13 @@ impl Vm {
         let Some(edit) = self.objects.get(&focus) else {
             return false;
         };
-        if edit.kind != ObjectKind::Edit || !visible_on_primary(&self.objects, &focus) {
+        // @ActiveCompo may point at an Edit for a form, or at a Button for a
+        // button-only dialog (confirmation / option dialogs). Both use the same
+        // host input overlay; a button dialog has zero text fields.
+        let button_dialog = edit.kind == ObjectKind::Button;
+        if !matches!(edit.kind, ObjectKind::Edit | ObjectKind::Button)
+            || !visible_on_primary(&self.objects, &focus)
+        {
             return false;
         }
         let Some(root) = component_root(&self.objects, &focus) else {
@@ -2064,7 +2070,7 @@ impl Vm {
                 _ => {}
             }
         }
-        if fields.is_empty() {
+        if fields.is_empty() && !button_dialog {
             return false;
         }
         let Some(submit_index) = buttons

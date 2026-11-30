@@ -42,7 +42,7 @@ final class InputHistory {
     }
 
     InputHistory submit(String[] fields) throws JSONException {
-        if (fields.length == 0 || fields.length > MAX_FIELDS) {
+        if (fields.length > MAX_FIELDS) {
             throw new JSONException("Invalid number of input fields");
         }
         int fieldBytes = 0;
@@ -137,7 +137,7 @@ final class InputHistory {
                     encoded = "{\"cancel\":true}";
                 } else {
                     JSONArray fields = object.optJSONArray("text");
-                    if (fields == null || fields.length() == 0 || fields.length() > MAX_FIELDS) {
+                    if (fields == null || fields.length() > MAX_FIELDS) {
                         throw new JSONException("Invalid text submission");
                     }
                     for (int field = 0; field < fields.length(); field++) {
