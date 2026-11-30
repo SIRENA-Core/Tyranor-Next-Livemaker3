@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">LiveMaker Runtime</string>
+    <string name="app_name">Livemaker3-Tyn</string>
     <string name="close">关闭</string>
     <string name="loading">正在打开游戏…</string>
     <string name="continue_game">继续</string>
     <string name="restart">重新开始</string>
-    <string name="permission_message">请允许 LiveMaker Runtime 读取共享存储中的游戏文件夹。</string>
+    <string name="permission_message">请允许 Livemaker3-Tyn 读取共享存储中的游戏文件夹。</string>
     <string name="grant_access">授予存储访问权限</string>
-    <string name="permission_settings_unavailable">请在 Android 设置中允许 LiveMaker Runtime 访问共享文件。</string>
+    <string name="permission_settings_unavailable">请在 Android 设置中允许 Livemaker3-Tyn 访问共享文件。</string>
     <string name="invalid_launch">请在 Tyranor Next 中打开 LiveMaker 游戏。</string>
-    <string name="invalid_protocol">此版本的 LiveMaker Runtime 需要 Tyranor 启动协议 1。</string>
+    <string name="invalid_protocol">此版本的 Livemaker3-Tyn 需要 Tyranor 启动协议 1。</string>
     <string name="unreadable_folder">游戏文件夹不存在或无法读取。</string>
     <string name="unsupported_location">请选择共享存储中的游戏文件夹。</string>
     <string name="scene_unavailable">LiveMaker 无法打开这个场景。</string>

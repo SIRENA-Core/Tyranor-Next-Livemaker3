@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">LiveMaker Runtime</string>
+    <string name="app_name">Livemaker3-Tyn</string>
     <string name="close">Close</string>
     <string name="loading">Opening game…</string>
     <string name="continue_game">Continue</string>
     <string name="restart">Restart</string>
-    <string name="permission_message">Allow LiveMaker Runtime to read the game folder in shared storage.</string>
+    <string name="permission_message">Allow Livemaker3-Tyn to read the game folder in shared storage.</string>
     <string name="grant_access">Allow storage access</string>
-    <string name="permission_settings_unavailable">Open Android settings and allow LiveMaker Runtime to access shared files.</string>
+    <string name="permission_settings_unavailable">Open Android settings and allow Livemaker3-Tyn to access shared files.</string>
     <string name="invalid_launch">Open a LiveMaker game from Tyranor Next.</string>
-    <string name="invalid_protocol">This version of LiveMaker Runtime requires Tyranor launch protocol 1.</string>
+    <string name="invalid_protocol">This version of Livemaker3-Tyn requires Tyranor launch protocol 1.</string>
     <string name="unreadable_folder">The game folder is missing or unreadable.</string>
     <string name="unsupported_location">Choose a game folder in shared storage.</string>
     <string name="scene_unavailable">LiveMaker could not open this scene.</string>

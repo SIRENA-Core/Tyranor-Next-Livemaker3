@@ -10,7 +10,7 @@
 
 1. 安装 Tyranor Next 和收到的外测包 `LiveMakerRuntime-0.7.0.apk`。如需自行构建，可按下方构建说明生成调试 APK `build/LiveMakerRuntime.apk`。模块支持 ARM64 和 x86-64，最低 Android 8。外测包使用专用分发签名。从 0.5.0 或更早的调试包升级到外测包时，先备份游戏目录的 `livemaker-saves`，再卸载旧模块、安装新版，并在宿主重新启用。
 2. 将样例 `TidalSignals.zip` 解压到手机本地存储。也可以从仓库的 `demo/` 目录复制两个样例文件到 `Games/Tidal Signals/` 目录。[game.dat](demo/game.dat) · [livemaker.runtime](demo/livemaker.runtime)
-3. 在 Tyranor Next 的「工具 → 引擎模块管理」启用 **LiveMaker Runtime**。在扫描目录中添加上例的父目录 `Games`，然后重新扫描。
+3. 在 Tyranor Next 的「工具 → 引擎模块管理」启用 **Livemaker3-Tyn**。在扫描目录中添加上例的父目录 `Games`，然后重新扫描。
 4. 从游戏库打开新出现的 Plugin 条目。首次打开时按提示授予模块游戏文件访问权限。轻触游戏画面翻页，再直接点选去灯塔或留在码头。
 
 模块通过 Tyranor Next 的第三方 APK 协议 v1 接入。该协议按文件名匹配，所以模块同时要求 `game.dat` 和 `livemaker.runtime` 标记，避免把其他引擎常见的同名 DAT 归入 LiveMaker。标记只参与发现。运行时会检查封包内容，并从 `live.lpb` 读取标题和实际入口脚本。[上游第三方 APK 接入文档](https://github.com/Weiss-UltimateSavior/Tyranor-Next/blob/31fd2716ee6480db4a576dc760b67ff6adaaf858/docs/第三方APK运行时模块接入指南.md)
@@ -80,7 +80,7 @@ Rust 的封包、脚本和安卓桥接代码在 [src](src)，模块描述、Andr
 ### 0.7.0 桌面与 APK
 
 - 桌面：`tools/cargo-local test --locked` 共 65 项通过，`check --all-targets` 无警告。用真实封包复验《タマシイ横丁》Ver.1.02 标题与开场、《彼のおもいで》Ver.1.01 标题；设置/继续等系统菜单路径不再因 `SaveScreen` 等指令中断，而是记录警告继续。
-- APK：`LiveMakerRuntime.apk`，versionName 0.7.0 / versionCode 9，约 3.5 MiB，SHA-256 `64e497e0326cabb9bbd6e7365a252176cdd165a5fc24895739b8209ac81dfc43`，含 arm64-v8a 与 x86_64 库，APK Signature Scheme v2/v3 校验通过、16 KB ZIP 对齐通过。
+- APK：`LiveMakerRuntime.apk`，versionName 0.7.0 / versionCode 9，约 3.5 MiB，SHA-256 `268709893f005e627fa32c3b7222bfcbb137ddf0d5c89c849534ecc66288d582`，含 arm64-v8a 与 x86_64 库，APK Signature Scheme v2/v3 校验通过、16 KB ZIP 对齐通过。
 - Android 15（arm64 模拟器）：原创样例两个结局均走通；在选项处存档后强制停止进程，重新启动并从槽位 2 读档可恢复选项。标题淡入的录屏逐帧亮度由约 3 升到 137，确认 `Flip` 交叉淡入生效；《タマシイ横丁》标题、开场对白和《彼のおもいで》标题、设置菜单均正常显示。
 - 已知差异：设置菜单在 `SaveScreen` 被跳过后黑底（提示 `mem:__workscr.gal` 不可用），但文字与滑条图层仍可操作。
 
