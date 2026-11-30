@@ -100,10 +100,35 @@ pub struct Scene {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub audio_events: Vec<AudioEvent>,
     pub audio_sequence: u64,
+    /// Host-side screenshot requests (`SaveScreen`) recorded while producing this
+    /// scene. The host captures the previously displayed stage, then clears them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub captures: Vec<ScreenCapture>,
+    /// Host-side virtual file copies (`CopyFile`) recorded while producing this scene.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub file_copies: Vec<FileCopy>,
     /// Non-fatal degradation diagnostics, deduplicated and stable for replay.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     pub finished: bool,
+}
+
+/// A `SaveScreen` request: the host captures the stage that was displayed before
+/// this scene into a virtual image. `width`/`height` are 0 for the original size.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ScreenCapture {
+    pub name: String,
+    pub width: i32,
+    pub height: i32,
+    /// `TRUE` saves the back buffer instead of the primary screen.
+    pub back: bool,
+}
+
+/// A `CopyFile` request between virtual files, e.g. `mem:` -> `save:`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FileCopy {
+    pub from: String,
+    pub to: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -588,6 +613,10 @@ pub struct Vm {
     project_values: Vec<(String, Value)>,
     /// Non-fatal degradation diagnostics (deduplicated, replay-stable).
     warnings: Vec<String>,
+    /// Screenshot requests recorded since the last yielded scene.
+    pending_captures: Vec<ScreenCapture>,
+    /// Virtual file copy requests recorded since the last yielded scene.
+    pending_copies: Vec<FileCopy>,
     /// Number of message pages committed to the on-screen backlog.
     history_count: i32,
     /// Whether the next resume starts from a host input event.
@@ -628,6 +657,8 @@ impl Vm {
             sequence: 0,
             project_values: Vec::new(),
             warnings: Vec::new(),
+            pending_captures: Vec::new(),
+            pending_copies: Vec::new(),
             history_count: 0,
             input_pending: false,
             started: false,
@@ -851,6 +882,10 @@ impl Vm {
         self.scene.audio = self.audio.loops();
         self.scene.audio_events = std::mem::take(&mut self.audio.events);
         self.scene.audio_sequence = self.audio.sequence;
+        // Capture/copy requests belong to exactly one yielded scene: hand them over
+        // and clear them so a replayed advance does not repeat them.
+        self.scene.captures = std::mem::take(&mut self.pending_captures);
+        self.scene.file_copies = std::mem::take(&mut self.pending_copies);
         self.scene.warnings = self.warnings.clone();
         Ok(&self.scene)
     }
@@ -965,6 +1000,8 @@ impl Vm {
         let images = &self.image_sizes;
         let history_limits = &mut self.history_limits;
         let random_state = &mut self.random_state;
+        let pending_captures = &mut self.pending_captures;
+        let pending_copies = &mut self.pending_copies;
         let history_count = self.history_count;
         let mut notes: Vec<String> = Vec::new();
         let result =
@@ -1151,12 +1188,31 @@ impl Vm {
                         history_limits.insert(name.string()?, count);
                         Ok(Value::Int(count))
                     }
+                    // SaveScreen/CopyFile are handled by the host as virtual assets:
+                    // the request is attached to the next yielded scene and the host
+                    // captures its currently displayed stage or copies the named file.
+                    (0x89, args) => match screen_capture_request(args) {
+                        Ok(request) => {
+                            pending_captures.push(request);
+                            Ok(Value::Flag(true))
+                        }
+                        Err(message) => {
+                            notes.push(message);
+                            Ok(Value::Flag(false))
+                        }
+                    },
+                    (0x9e, args) => match file_copy_request(args) {
+                        Ok(request) => {
+                            pending_copies.push(request);
+                            Ok(Value::Flag(true))
+                        }
+                        Err(message) => {
+                            notes.push(message);
+                            Ok(Value::Flag(false))
+                        }
+                    },
                     // Desktop/system functions that cannot work in this runtime degrade
                     // to a warning plus a safe return value instead of killing the scene.
-                    (0x89, _) => {
-                        notes.push("SaveScreen (0x89) is not supported; screenshot skipped".to_string());
-                        Ok(Value::Flag(false))
-                    }
                     (0x87, _) => {
                         notes.push("OpenUrl (0x87) is not supported; URL ignored".to_string());
                         Ok(Value::Empty)
@@ -2996,6 +3052,71 @@ fn script_key(path: &str) -> Result<String, ScriptError> {
     Ok(path)
 }
 
+/// LiveNovel `SaveScreen(name, width?, height?, back?, deleteFlag?) -> flag`.
+///
+/// The interface is not rendered by the VM: the request is queued for the host,
+/// which captures the stage that was on screen before the next scene. A width or
+/// height of 0 keeps that dimension at its original size. The delete flag is
+/// accepted but ignored because screenshots are virtual, not files on disk.
+fn screen_capture_request(args: &[Value]) -> Result<ScreenCapture, String> {
+    let name = args
+        .first()
+        .ok_or_else(|| "SaveScreen (0x89) needs a filename; screenshot skipped".to_string())?
+        .string()
+        .map_err(|_| {
+            "SaveScreen (0x89) filename is not a string; screenshot skipped".to_string()
+        })?;
+    if name.trim().is_empty() || name.contains('\0') {
+        return Err("SaveScreen (0x89) filename is empty; screenshot skipped".to_string());
+    }
+    let dimension = |value: Option<&Value>| -> Result<i32, String> {
+        let Some(value) = value else {
+            return Ok(0);
+        };
+        let size = value.integer().map_err(|_| {
+            "SaveScreen (0x89) size is not an integer; screenshot skipped".to_string()
+        })?;
+        if size < 0 {
+            return Err("SaveScreen (0x89) size is negative; screenshot skipped".to_string());
+        }
+        Ok(size)
+    };
+    let width = dimension(args.get(1))?;
+    let height = dimension(args.get(2))?;
+    let back = match args.get(3) {
+        Some(value) => value.truth().map_err(|_| {
+            "SaveScreen (0x89) back flag is invalid; screenshot skipped".to_string()
+        })?,
+        None => false,
+    };
+    Ok(ScreenCapture {
+        name,
+        width,
+        height,
+        back,
+    })
+}
+
+/// LiveNovel `CopyFile(from, to) -> flag` between virtual files.
+fn file_copy_request(args: &[Value]) -> Result<FileCopy, String> {
+    let [from, to] = args else {
+        return Err("CopyFile (0x9E) needs a source and destination; copy skipped".to_string());
+    };
+    let path = |value: &Value, role: &str| -> Result<String, String> {
+        let path = value
+            .string()
+            .map_err(|_| format!("CopyFile (0x9E) {role} is not a string; copy skipped"))?;
+        if path.trim().is_empty() || path.contains('\0') {
+            return Err(format!("CopyFile (0x9E) {role} is empty; copy skipped"));
+        }
+        Ok(path)
+    };
+    Ok(FileCopy {
+        from: path(from, "source")?,
+        to: path(to, "destination")?,
+    })
+}
+
 fn property_index(value: &Value) -> Result<usize, ScriptError> {
     if let Value::Str(name) = value {
         if name.trim().parse::<i32>().is_ok() {
@@ -4193,21 +4314,123 @@ mod tests {
     }
 
     #[test]
-    fn desktop_system_functions_degrade_to_warnings() {
+    fn save_screen_and_copy_file_turn_into_host_requests() {
         let mut vm = program_vm(vec![Command::Terminate]);
         assert_eq!(
             vm.eval(&function(
                 0x89,
                 vec![
-                    Value::Str("Mem:shot.gal".into()),
-                    Value::Int(0),
-                    Value::Int(0),
-                    Value::Flag(false)
+                    Value::Str("Mem:shot.GAL".into()),
+                    Value::Int(200),
+                    Value::Int(150),
+                    Value::Flag(true)
                 ]
+            ))
+            .unwrap(),
+            Value::Flag(true)
+        );
+        assert_eq!(
+            vm.eval(&function(
+                0x9e,
+                vec![
+                    Value::Str("mem:__savescr.gal".into()),
+                    Value::Str("save:__savescr3.gal".into())
+                ]
+            ))
+            .unwrap(),
+            Value::Flag(true)
+        );
+        let scene = vm.resume().unwrap();
+        assert_eq!(
+            scene.captures,
+            [ScreenCapture {
+                name: "Mem:shot.GAL".into(),
+                width: 200,
+                height: 150,
+                back: true,
+            }]
+        );
+        assert_eq!(
+            scene.file_copies,
+            [FileCopy {
+                from: "mem:__savescr.gal".into(),
+                to: "save:__savescr3.gal".into(),
+            }]
+        );
+        // The serialized contract the Android host parses uses plain snake_case keys.
+        let json = serde_json::to_value(scene).unwrap();
+        assert_eq!(
+            json["captures"],
+            json!([{"name": "Mem:shot.GAL", "width": 200, "height": 150, "back": true}])
+        );
+        assert_eq!(
+            json["file_copies"],
+            json!([{"from": "mem:__savescr.gal", "to": "save:__savescr3.gal"}])
+        );
+        // Requests are handed to exactly one scene, then cleared.
+        vm.eval(&function(0x89, vec![Value::Str("mem:next.gal".into())]))
+            .unwrap();
+        let next = vm.resume().unwrap();
+        assert_eq!(next.captures.len(), 1);
+        assert_eq!(next.captures[0].name, "mem:next.gal");
+        assert_eq!(next.captures[0].width, 0);
+        assert_eq!(next.captures[0].height, 0);
+        assert!(!next.captures[0].back);
+        assert!(next.file_copies.is_empty());
+    }
+
+    #[test]
+    fn invalid_save_screen_and_copy_file_arguments_degrade_to_warnings() {
+        let mut vm = program_vm(vec![Command::Terminate]);
+        assert_eq!(
+            vm.eval(&function(0x89, vec![])).unwrap(),
+            Value::Flag(false)
+        );
+        assert_eq!(
+            vm.eval(&function(0x89, vec![Value::Int(0), Value::Int(1)]))
+                .unwrap(),
+            Value::Flag(true)
+        );
+        assert_eq!(
+            vm.eval(&function(
+                0x89,
+                vec![Value::Str("shot.gal".into()), Value::Int(-1)]
             ))
             .unwrap(),
             Value::Flag(false)
         );
+        assert_eq!(
+            vm.eval(&function(0x9e, vec![Value::Str("mem:a.gal".into())]))
+                .unwrap(),
+            Value::Flag(false)
+        );
+        assert_eq!(
+            vm.eval(&function(
+                0x9e,
+                vec![Value::Str("mem:a.gal".into()), Value::Str(String::new())]
+            ))
+            .unwrap(),
+            Value::Flag(false)
+        );
+        let scene = vm.resume().unwrap();
+        assert_eq!(scene.captures.len(), 1);
+        assert_eq!(scene.captures[0].name, "0");
+        assert!(scene.file_copies.is_empty());
+        for needle in ["SaveScreen", "CopyFile"] {
+            assert!(
+                scene
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains(needle)),
+                "missing {needle}: {:?}",
+                scene.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_system_functions_degrade_to_warnings() {
+        let mut vm = program_vm(vec![Command::Terminate]);
         assert_eq!(
             vm.eval(&function(
                 0x87,
@@ -4231,18 +4454,17 @@ mod tests {
                 Value::Flag(false)
             );
         }
-        for needle in ["SaveScreen", "OpenUrl", "SetWallPaper", "File dialogs"] {
+        let scene = vm.resume().unwrap();
+        for needle in ["OpenUrl", "SetWallPaper", "File dialogs"] {
             assert!(
-                vm.warnings.iter().any(|warning| warning.contains(needle)),
+                scene
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains(needle)),
                 "missing {needle}: {:?}",
-                vm.warnings
+                scene.warnings
             );
         }
-        let scene = vm.advance(None).unwrap();
-        assert!(scene
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("SaveScreen")));
     }
 }
 

@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ActivityInfo;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -265,6 +266,8 @@ public final class LaunchActivity extends Activity {
             showMessage(getString(R.string.unreadable_folder));
             return;
         }
+        // Restore this game's persisted save screenshots before the first scene can use them.
+        VirtualAssets.init(folder);
         // The game font must be in place before loadScene() decodes scene text.
         StageText.setCustomTypeface(externalTypeface(folder));
         showMessage(getString(R.string.loading));
@@ -418,6 +421,7 @@ public final class LaunchActivity extends Activity {
                 showScene(result, null);
                 return;
             }
+            applyVirtualRequests(result);
             orientForCanvas(result.width, result.height);
             playing = result;
             timedIndex = Math.min(timedIndex, result.timedFrames.length);
@@ -444,6 +448,32 @@ public final class LaunchActivity extends Activity {
             showMessage(message);
         } catch (Throwable error) {
             Log.w(TAG, "Unable to display load failure", error);
+        }
+    }
+
+    /**
+     * Handles the {@code SaveScreen}/{@code CopyFile} requests attached to a newly evaluated
+     * scene. Captures happen before the stage switches, so the saved bitmap is the screen the
+     * player was looking at; copies then move captures between {@code mem:} and {@code save:}.
+     */
+    private void applyVirtualRequests(Scene scene) {
+        for (ScreenCapture capture : scene.captures) {
+            try {
+                Bitmap bitmap = artwork.capture(capture.width, capture.height);
+                if (bitmap == null) {
+                    Log.w(TAG, "Unable to capture the stage for " + capture.name);
+                    continue;
+                }
+                // The runtime only renders the primary screen; capture.back is informational.
+                VirtualAssets.store(capture.name, bitmap);
+            } catch (Throwable error) {
+                Log.w(TAG, "Unable to capture the stage for " + capture.name, error);
+            }
+        }
+        for (FileCopy copy : scene.fileCopies) {
+            if (!VirtualAssets.copy(copy.from, copy.to)) {
+                Log.w(TAG, "Unable to copy virtual file " + copy.from + " -> " + copy.to);
+            }
         }
     }
 
@@ -1085,12 +1115,16 @@ public final class LaunchActivity extends Activity {
         final TextInput textInput;
         final String archiveRevision;
         final String error;
-        /** Parsed scene payload without {@code archive_revision}, used for identity hashing. */
+        /** Screenshot requests recorded while producing this scene. */
+        final ScreenCapture[] captures;
+        /** Virtual file copies recorded while producing this scene. */
+        final FileCopy[] fileCopies;
+        /** Parsed scene payload without host-only fields, used for identity hashing. */
         final JSONObject source;
 
         Scene(String title, String[] choices, boolean finished, int width, int height,
                 Frame finalFrame, Frame[] timedFrames, TextInput textInput, String archiveRevision,
-                String error, JSONObject source) {
+                String error, JSONObject source, ScreenCapture[] captures, FileCopy[] fileCopies) {
             this.title = title;
             this.choices = choices;
             this.finished = finished;
@@ -1102,6 +1136,8 @@ public final class LaunchActivity extends Activity {
             this.archiveRevision = archiveRevision;
             this.error = error;
             this.source = source;
+            this.captures = captures;
+            this.fileCopies = fileCopies;
         }
 
         int stageOptions() {
@@ -1140,7 +1176,8 @@ public final class LaunchActivity extends Activity {
         }
 
         static Scene error(String message) {
-            return new Scene("", new String[0], true, 0, 0, null, new Frame[0], null, "", message, null);
+            return new Scene("", new String[0], true, 0, 0, null, new Frame[0], null, "", message,
+                    null, new ScreenCapture[0], new FileCopy[0]);
         }
 
         static Scene load(byte[] folder, InputHistory history) throws JSONException {
@@ -1174,12 +1211,49 @@ public final class LaunchActivity extends Activity {
             TextInput form = json.isNull("text_input") ? null : new TextInput(json.getJSONObject("text_input"));
             int width = json.optInt("canvas_width");
             int height = json.optInt("canvas_height");
+            JSONArray captureItems = json.optJSONArray("captures");
+            ScreenCapture[] captures = new ScreenCapture[captureItems == null ? 0 : captureItems.length()];
+            for (int index = 0; index < captures.length; index++) {
+                captures[index] = new ScreenCapture(captureItems.getJSONObject(index));
+            }
+            JSONArray copyItems = json.optJSONArray("file_copies");
+            FileCopy[] copies = new FileCopy[copyItems == null ? 0 : copyItems.length()];
+            for (int index = 0; index < copies.length; index++) {
+                copies[index] = new FileCopy(copyItems.getJSONObject(index));
+            }
             // Keep the revision for asset-cache invalidation but out of the identity: it is
             // process-local and would change after a restart even for identical game files.
+            // Host-only requests are consumed once, so they stay out of the identity too.
             String revision = json.optString("archive_revision", "");
             json.remove("archive_revision");
+            json.remove("captures");
+            json.remove("file_copies");
             return new Scene(title, choices, finished, width, height, new Frame(json, 0),
-                    timedFrames, form, revision, null, json);
+                    timedFrames, form, revision, null, json, captures, copies);
+        }
+    }
+
+    private static final class ScreenCapture {
+        final String name;
+        final int width;
+        final int height;
+        final boolean back;
+
+        ScreenCapture(JSONObject properties) throws JSONException {
+            name = properties.getString("name");
+            width = properties.optInt("width", 0);
+            height = properties.optInt("height", 0);
+            back = properties.optBoolean("back", false);
+        }
+    }
+
+    private static final class FileCopy {
+        final String from;
+        final String to;
+
+        FileCopy(JSONObject properties) throws JSONException {
+            from = properties.getString("from");
+            to = properties.getString("to");
         }
     }
 
