@@ -134,13 +134,16 @@ struct Variable {
 pub(super) struct Variables {
     globals: HashMap<String, Variable>,
     frames: Vec<HashMap<String, Variable>>,
+    /// AssignTemp target: `@Temp` reads and writes forward to this variable.
+    temp_alias: Option<String>,
 }
 
 pub(super) type EngineFunction<'a> = dyn FnMut(u8, &[Value]) -> Result<Value, ScriptError> + 'a;
 
 impl Variables {
     pub fn get(&self, name: &str) -> Result<&Value, ScriptError> {
-        let name = decode_byte_markers(name);
+        let aliased = self.aliased(name);
+        let name = decode_byte_markers(aliased.as_ref());
         let name = name.as_ref();
         self.frames
             .last()
@@ -157,7 +160,7 @@ impl Variables {
         value: Value,
         scope: u8,
     ) -> Result<(), ScriptError> {
-        let name = decoded_name(name);
+        let name = self.resolved_name(name);
         let value = value.convert(kind)?;
         let store = match (scope, self.frames.last_mut()) {
             (1 | 2, Some(frame)) => frame,
@@ -171,11 +174,13 @@ impl Variables {
     pub fn clear(&mut self) {
         self.globals.clear();
         self.frames.clear();
+        self.temp_alias = None;
     }
 
     /// Drop only call-frame scopes, keeping globals (PCReset with AllClear).
     pub fn clear_frames(&mut self) {
         self.frames.clear();
+        self.temp_alias = None;
     }
 
     pub fn enter_frame(&mut self) {
@@ -187,7 +192,7 @@ impl Variables {
     }
 
     pub fn assign(&mut self, name: String, value: Value) -> Result<(), ScriptError> {
-        let name = decoded_name(name);
+        let name = self.resolved_name(name);
         if let Some((array, indices)) = split_reference(&name) {
             let indices = indices
                 .iter()
@@ -218,8 +223,8 @@ impl Variables {
     }
 
     pub fn take(&mut self, name: &str) -> Value {
-        let name = decode_byte_markers(name);
-        let name = name.as_ref();
+        let name = self.resolved_name(name.to_owned());
+        let name = name.as_str();
         self.frames
             .last_mut()
             .and_then(|frame| frame.remove(name))
@@ -283,6 +288,52 @@ impl Variables {
         }
     }
 
+    /// `@Temp` is the AssignTemp alias for the current variable.
+    fn aliased<'a>(&'a self, name: &'a str) -> Cow<'a, str> {
+        if name == "@Temp" {
+            if let Some(target) = &self.temp_alias {
+                return Cow::Borrowed(target.as_str());
+            }
+        }
+        Cow::Borrowed(name)
+    }
+
+    fn resolved_name(&self, name: String) -> String {
+        if name == "@Temp" {
+            if let Some(target) = &self.temp_alias {
+                return target.clone();
+            }
+        }
+        decoded_name(name)
+    }
+
+    /// Bind `@Temp` to a variable (AssignTemp); false when it does not exist.
+    fn assign_temp(&mut self, name: &str) -> bool {
+        let target = decode_byte_markers(name).into_owned();
+        if self.get(&target).is_ok() {
+            self.temp_alias = Some(target);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Read an operand without touching the temporary map through a long-lived
+    /// borrow, so callers can mutate variables afterwards.
+    fn operand_value(
+        &self,
+        operand: &Operand,
+        temporaries: &HashMap<String, Value>,
+    ) -> Result<Value, ScriptError> {
+        match operand {
+            Operand::Literal(value) => Ok(value.clone()),
+            Operand::Variable(name) => match temporaries.get(name) {
+                Some(value) => Ok(value.clone()),
+                None => self.read(name),
+            },
+        }
+    }
+
     fn operation(
         &mut self,
         operation: &Operation,
@@ -318,6 +369,31 @@ impl Variables {
                 value = index_array(&value, read(index)?.integer()?)?;
             }
             return Ok(value);
+        }
+        if operation.function == Some(0x41) {
+            // GetDisplayMode(index, wd, ht, bpp, hz): fills the four output
+            // variables. The runtime exposes a single mode: the current canvas.
+            let [index, wd, ht, bpp, hz] = operation.args.as_slice() else {
+                return Err(fail(
+                    "GetDisplayMode requires a mode index and four output variables",
+                ));
+            };
+            let mut outputs = Vec::with_capacity(4);
+            for operand in [wd, ht, bpp, hz] {
+                let Operand::Variable(name) = operand else {
+                    return Err(fail("GetDisplayMode outputs must be variables"));
+                };
+                outputs.push(name.clone());
+            }
+            if self.operand_value(index, temp)?.integer()? != 0 {
+                return Ok(Value::Flag(false));
+            }
+            let width = self.read("@ScrWidth").unwrap_or_default().integer()?;
+            let height = self.read("@ScrHeight").unwrap_or_default().integer()?;
+            for (name, value) in outputs.into_iter().zip([width, height, 32, 60]) {
+                self.assign(name, Value::Int(value))?;
+            }
+            return Ok(Value::Flag(true));
         }
         if operation.function == Some(0xa0) {
             let [index, Operand::Variable(name), Operand::Variable(status)] =
@@ -400,6 +476,17 @@ impl Variables {
                 return index_array_path(value, &indices);
             }
         }
+        // TpWord variable words may spell subscripts as expressions, e.g.
+        // アイテム設定文字列[0,(宝箱設定[0])].
+        if let Some((array, indices)) = split_expression_reference(name) {
+            if let Ok(value) = self.get(array) {
+                let indices = indices
+                    .iter()
+                    .map(|index| self.eval_index_expression(index))
+                    .collect::<Result<Vec<_>, _>>()?;
+                return index_array_path(value, &indices);
+            }
+        }
         // LiveMaker predefines a large set of @ system variables; an unset one
         // reads as Empty rather than aborting the scene.
         if name.starts_with('@') {
@@ -415,6 +502,19 @@ impl Variables {
         }
     }
 
+    /// Evaluate one TpWord subscript expression: an integer, a (possibly
+    /// parenthesised) variable reference, or a nested array reference.
+    fn eval_index_expression(&self, index: &str) -> Result<i32, ScriptError> {
+        let mut text = index.trim();
+        while text.starts_with('(') && text.ends_with(')') && encloses_whole(text) {
+            text = text[1..text.len() - 1].trim();
+        }
+        if let Ok(value) = text.parse::<i32>() {
+            return Ok(value);
+        }
+        self.read(text)?.integer()
+    }
+
     fn assign_element_path(
         &mut self,
         name: &str,
@@ -427,8 +527,8 @@ impl Variables {
     }
 
     fn variable_mut(&mut self, name: &str) -> Result<&mut Variable, ScriptError> {
-        let name = decode_byte_markers(name);
-        let name = name.as_ref();
+        let name = self.resolved_name(name.to_owned());
+        let name = name.as_str();
         if self
             .frames
             .last_mut()
@@ -785,6 +885,13 @@ impl Variables {
                     left.max(right)
                 }))
             }
+            // FixStr: repair a string cut inside a CP932 double-byte character.
+            (0x40, [text]) => Ok(Value::Str(fix_truncated_cp932(&text.string()?))),
+            // AssignTemp(name): make @Temp an alias of the named variable.
+            (0x54, [name]) => Ok(Value::Flag(self.assign_temp(&name.string()?))),
+            // ExtractFile: the archive is read-only and Android offers no save
+            // folder dialog, so report "not extracted"; the game continues.
+            (0x97, _) => Ok(Value::Flag(false)),
             // StrToIntDef(text, default): strict conversion, default on failure.
             (0x8a, [text, default]) => {
                 let text = text.string()?;
@@ -1003,37 +1110,59 @@ fn contains_byte_marker(text: &str) -> bool {
 
 /// Reinterpret marker characters as CP932 bytes and decode the result. Returns
 /// the original text unchanged when it holds no markers or does not decode.
-fn decode_byte_markers(text: &str) -> Cow<'_, str> {
-    if !contains_byte_marker(text) {
-        return Cow::Borrowed(text);
-    }
+fn encode_byte_markers(text: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(text.len());
     let mut plain = String::new();
+    let flush = |bytes: &mut Vec<u8>, plain: &mut String| {
+        if !plain.is_empty() {
+            bytes.extend_from_slice(&encoding_rs::SHIFT_JIS.encode(plain).0);
+            plain.clear();
+        }
+    };
     for ch in text.chars() {
         let code = u32::from(ch);
         if (BYTE_MARKER_BASE..=BYTE_MARKER_BASE + 0xff).contains(&code) {
-            if !plain.is_empty() {
-                bytes.extend_from_slice(&encoding_rs::SHIFT_JIS.encode(&plain).0);
-                plain.clear();
-            }
+            flush(&mut bytes, &mut plain);
             bytes.push((code - BYTE_MARKER_BASE) as u8);
         } else if ch.is_ascii() {
-            if !plain.is_empty() {
-                bytes.extend_from_slice(&encoding_rs::SHIFT_JIS.encode(&plain).0);
-                plain.clear();
-            }
+            flush(&mut bytes, &mut plain);
             bytes.push(ch as u8);
         } else {
             plain.push(ch);
         }
     }
-    if !plain.is_empty() {
-        bytes.extend_from_slice(&encoding_rs::SHIFT_JIS.encode(&plain).0);
+    flush(&mut bytes, &mut plain);
+    bytes
+}
+
+fn decode_byte_markers(text: &str) -> Cow<'_, str> {
+    if !contains_byte_marker(text) {
+        return Cow::Borrowed(text);
     }
+    let bytes = encode_byte_markers(text);
     match encoding_rs::SHIFT_JIS.decode_without_bom_handling_and_without_replacement(&bytes) {
         Some(value) => Cow::Owned(value.into_owned()),
         None => Cow::Borrowed(text),
     }
+}
+
+/// FixStr: drop one trailing byte when a byte-oriented copy left an incomplete
+/// CP932 double-byte character at the end. Complete text round-trips unchanged.
+fn fix_truncated_cp932(text: &str) -> String {
+    let bytes = encode_byte_markers(text);
+    if let Some(value) =
+        encoding_rs::SHIFT_JIS.decode_without_bom_handling_and_without_replacement(&bytes)
+    {
+        return value.into_owned();
+    }
+    if !bytes.is_empty() {
+        if let Some(value) = encoding_rs::SHIFT_JIS
+            .decode_without_bom_handling_and_without_replacement(&bytes[..bytes.len() - 1])
+        {
+            return value.into_owned();
+        }
+    }
+    text.to_owned()
 }
 
 fn decoded_name(name: String) -> String {
@@ -1334,6 +1463,57 @@ fn filled_array(
         }
     }
     Ok((Value::Array(Arc::new(filled)), count))
+}
+
+/// Split `name[0,(other[1])]` into the base name and raw subscript expressions.
+fn split_expression_reference(name: &str) -> Option<(&str, Vec<&str>)> {
+    let open = name.find('[')?;
+    let base = &name[..open];
+    let inner = name.strip_suffix(']')?.get(open + 1..)?;
+    if base.is_empty() || inner.is_empty() {
+        return None;
+    }
+    if !encloses_whole(&name[open..]) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (index, ch) in inner.char_indices() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(inner[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(inner[start..].trim());
+    parts.retain(|part| !part.is_empty());
+    (!parts.is_empty()).then_some((base, parts))
+}
+
+/// Whether the bracket opened at `text[0]` closes exactly at the last character.
+fn encloses_whole(text: &str) -> bool {
+    let mut depth = 0i32;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return index + ch.len_utf8() == text.len();
+                }
+            }
+            _ => {}
+        }
+        if depth < 0 {
+            return false;
+        }
+    }
+    false
 }
 
 /// Split `name[1][2]` into its base variable name and index expressions.
@@ -1951,6 +2131,122 @@ mod tests {
         assert_eq!(
             call(0x8b, vec![text("4.5"), Value::Float(0.5)]).unwrap(),
             Value::Float(4.5)
+        );
+    }
+
+    #[test]
+    fn fix_str_drops_an_incomplete_trailing_cp932_character() {
+        // Build a byte string ending with a dangling CP932 lead byte.
+        let mut dangling = String::new();
+        for code in [0x82, 0xA0, 0x82] {
+            dangling.push_str(
+                &call(0x98, vec![Value::Int(code)])
+                    .unwrap()
+                    .string()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            call(0x40, vec![Value::Str(dangling)]).unwrap(),
+            Value::Str("あ".into())
+        );
+        // Complete text round-trips unchanged.
+        let text = |value: &str| Value::Str(value.into());
+        assert_eq!(call(0x40, vec![text("あいう")]).unwrap(), text("あいう"));
+        assert_eq!(call(0x40, vec![text("")]).unwrap(), text(""));
+    }
+
+    #[test]
+    fn get_display_mode_fills_output_variables_for_mode_zero() {
+        let mut vars = Variables::default();
+        vars.assign("@ScrWidth".into(), Value::Int(800)).unwrap();
+        vars.assign("@ScrHeight".into(), Value::Int(600)).unwrap();
+        let result = call_with(
+            &mut vars,
+            0x41,
+            vec![
+                literal(Value::Int(0)),
+                var("wd"),
+                var("ht"),
+                var("bpp"),
+                var("hz"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(result, Value::Flag(true));
+        assert_eq!(vars.read("wd").unwrap(), Value::Int(800));
+        assert_eq!(vars.read("ht").unwrap(), Value::Int(600));
+        assert_eq!(vars.read("bpp").unwrap(), Value::Int(32));
+        assert_eq!(vars.read("hz").unwrap(), Value::Int(60));
+        // Only one mode exists.
+        let result = call_with(
+            &mut vars,
+            0x41,
+            vec![
+                literal(Value::Int(1)),
+                var("wd"),
+                var("ht"),
+                var("bpp"),
+                var("hz"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(result, Value::Flag(false));
+    }
+
+    #[test]
+    fn assign_temp_makes_at_temp_an_alias_of_the_named_variable() {
+        let mut vars = Variables::default();
+        vars.assign("n".into(), Value::Int(5)).unwrap();
+        let result = call_with(&mut vars, 0x54, vec![literal(Value::Str("n".into()))]).unwrap();
+        assert_eq!(result, Value::Flag(true));
+        assert_eq!(vars.read("@Temp").unwrap(), Value::Int(5));
+        vars.assign("@Temp".into(), Value::Int(9)).unwrap();
+        assert_eq!(vars.read("n").unwrap(), Value::Int(9));
+        // An unknown target is reported as failure and leaves the alias alone.
+        let result =
+            call_with(&mut vars, 0x54, vec![literal(Value::Str("missing".into()))]).unwrap();
+        assert_eq!(result, Value::Flag(false));
+        assert_eq!(vars.read("@Temp").unwrap(), Value::Int(9));
+    }
+
+    #[test]
+    fn extract_file_reports_that_nothing_was_written() {
+        let result = call(
+            0x97,
+            vec![
+                Value::Str("save.dat".into()),
+                Value::Flag(false),
+                Value::Str("backup\\File1".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(result, Value::Flag(false));
+    }
+
+    #[test]
+    fn tpword_references_evaluate_nested_subscripts() {
+        let mut vars = Variables::default();
+        vars.assign(
+            "宝箱設定".into(),
+            Value::Array(Arc::new(vec![Value::Int(2)])),
+        )
+        .unwrap();
+        vars.assign("アイテム設定文字列".into(), Value::Empty)
+            .unwrap();
+        vars.assign(
+            "アイテム設定文字列[0][2]".into(),
+            Value::Str("取得！".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            vars.read("アイテム設定文字列[0,(宝箱設定[0])]").unwrap(),
+            Value::Str("取得！".into())
+        );
+        // A plain reference and a nested one agree.
+        assert_eq!(
+            vars.read("アイテム設定文字列[0][2]").unwrap(),
+            Value::Str("取得！".into())
         );
     }
 

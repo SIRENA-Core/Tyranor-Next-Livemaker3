@@ -570,7 +570,9 @@ impl<'a> Reader<'a> {
             43 => Command::Edit(self.properties(opcode, table, rows, width)?),
             44 => Command::Memo(self.properties(opcode, table, rows, width)?),
             45 => Command::Terminate,
-            46 => Command::Ignored("DoEvent (0x2E) deferred events are not supported; ignored"),
+            // DoEvent pumps the Windows message loop to avoid deadlocks; the
+            // runtime has no message queue, so it is a safe no-op.
+            46 => Command::Directive,
             47 => Command::Ignored("ClrRead (0x2F) read-state clearing is not supported; ignored"),
             48 => {
                 self.properties(opcode, table, rows, width)?;
@@ -925,9 +927,13 @@ mod tests {
             .filter(|item| matches!(item.command, Command::Ignored(_)))
             .count();
         assert_eq!(
-            ignored, 10,
-            "Movie, CallHist, GameSave/Load, DoEvent/ClrRead and the effects"
+            ignored, 9,
+            "Movie, CallHist, GameSave/Load, ClrRead and the effects"
         );
+        assert!(parsed
+            .instructions
+            .iter()
+            .any(|item| matches!(item.command, Command::Directive)));
         assert!(parsed
             .instructions
             .iter()
@@ -942,7 +948,8 @@ mod tests {
                 .iter()
                 .filter(|item| matches!(item.command, Command::Directive))
                 .count(),
-            3
+            4,
+            "DoEvent plus the three IFDEF-family directives"
         );
         assert!(parsed.warnings().next().is_none());
     }
