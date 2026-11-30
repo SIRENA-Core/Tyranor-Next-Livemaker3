@@ -2,7 +2,10 @@ use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 
 use super::{fail, ScriptError};
 
-const MAX_ARRAY_ITEMS: usize = 4096;
+const MAX_ARRAY_ITEMS: usize = 65_536;
+/// Element budget for a single allocation or indexed growth, so a malformed
+/// script cannot demand unbounded memory through nested arrays.
+const MAX_ARRAY_ELEMENTS: usize = 1_048_576;
 const MAX_VALUE_BYTES: usize = 1_048_576;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -170,12 +173,12 @@ impl Variables {
     }
 
     pub fn assign(&mut self, name: String, value: Value) -> Result<(), ScriptError> {
-        if let Some((array, index)) = name
-            .strip_suffix(']')
-            .and_then(|value| value.rsplit_once('['))
-        {
-            let index = self.array_index(index)?;
-            return self.assign_element(array, index, value);
+        if let Some((array, indices)) = split_reference(&name) {
+            let indices = indices
+                .iter()
+                .map(|index| self.array_index(index))
+                .collect::<Result<Vec<_>, _>>()?;
+            return self.assign_element_path(array, &indices, value);
         }
         let scope = if self
             .frames
@@ -213,33 +216,30 @@ impl Variables {
         engine: &mut EngineFunction<'_>,
     ) -> Result<Value, ScriptError> {
         let mut temporaries = HashMap::new();
-        let mut array_elements = HashMap::new();
+        let mut array_elements: HashMap<&str, (String, Vec<i32>)> = HashMap::new();
         let mut result = Value::Empty;
         for operation in &expression.0 {
             result = self.operation(operation, &temporaries, engine)?;
             if operation.destination.starts_with("____") {
                 // DimTo temporaries carry an element reference as well as its current value.
+                let destination = operation.destination.as_str();
                 match (operation.opcode, operation.args.as_slice()) {
-                    (0x0a, [Operand::Variable(array), index]) if !array.starts_with("____") => {
-                        let index = match index {
-                            Operand::Literal(value) => value.integer()?,
-                            Operand::Variable(name) => match temporaries.get(name) {
-                                Some(value) => value.integer()?,
-                                None => self.read(name)?.integer()?,
-                            },
-                        };
-                        array_elements
-                            .insert(operation.destination.as_str(), (array.as_str(), index));
+                    (0x0a, [Operand::Variable(array), indices @ ..])
+                        if !indices.is_empty() && !array.starts_with("____") =>
+                    {
+                        let indices = indices
+                            .iter()
+                            .map(|index| self.operand_integer(index, &temporaries))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        array_elements.insert(destination, (array.clone(), indices));
                     }
                     (1, _) => {
-                        if let Some(&(array, index)) =
-                            array_elements.get(operation.destination.as_str())
-                        {
-                            self.assign_element(array, index, result.clone())?;
+                        if let Some((array, indices)) = array_elements.get(destination) {
+                            self.assign_element_path(array, indices, result.clone())?;
                         }
                     }
                     _ => {
-                        array_elements.remove(operation.destination.as_str());
+                        array_elements.remove(destination);
                     }
                 }
                 temporaries.insert(operation.destination.clone(), result.clone());
@@ -248,6 +248,22 @@ impl Variables {
             }
         }
         Ok(result)
+    }
+
+    /// Resolve an operand index the way the expression evaluator does: temporaries
+    /// first, otherwise the variable itself.
+    fn operand_integer(
+        &self,
+        operand: &Operand,
+        temporaries: &HashMap<String, Value>,
+    ) -> Result<i32, ScriptError> {
+        match operand {
+            Operand::Literal(value) => value.integer(),
+            Operand::Variable(name) => match temporaries.get(name) {
+                Some(value) => value.integer(),
+                None => self.read(name)?.integer(),
+            },
+        }
     }
 
     fn operation(
@@ -271,6 +287,20 @@ impl Variables {
                 .last()
                 .ok_or_else(|| fail("assignment has no operand"))
                 .and_then(read);
+        }
+        if operation.opcode == 0x0a {
+            // DimTo: base variable followed by one index per array dimension.
+            let Some((array, indices)) = operation.args.split_first() else {
+                return Err(fail("array access requires a variable and an index"));
+            };
+            if indices.is_empty() {
+                return Err(fail("array access requires an index"));
+            }
+            let mut value = read(array)?;
+            for index in indices {
+                value = index_array(&value, read(index)?.integer()?)?;
+            }
+            return Ok(value);
         }
         if operation.function == Some(0xa0) {
             let [index, Operand::Variable(name), Operand::Variable(status)] =
@@ -344,12 +374,13 @@ impl Variables {
         if let Ok(value) = self.get(name) {
             return Ok(value.clone());
         }
-        if let Some((array, index)) = name
-            .strip_suffix(']')
-            .and_then(|value| value.rsplit_once('['))
-        {
-            if let Ok(array) = self.get(array) {
-                return index_array(array, self.array_index(index)?);
+        if let Some((array, indices)) = split_reference(name) {
+            if let Ok(value) = self.get(array) {
+                let indices = indices
+                    .iter()
+                    .map(|index| self.array_index(index))
+                    .collect::<Result<Vec<_>, _>>()?;
+                return index_array_path(value, &indices);
             }
         }
         // LiveMaker predefines a large set of @ system variables; an unset one
@@ -367,22 +398,32 @@ impl Variables {
         }
     }
 
-    fn assign_element(&mut self, name: &str, index: i32, value: Value) -> Result<(), ScriptError> {
-        let index = index as usize;
-        if index >= MAX_ARRAY_ITEMS {
-            return Err(fail("array assignment index out of range"));
+    fn assign_element_path(
+        &mut self,
+        name: &str,
+        indices: &[i32],
+        value: Value,
+    ) -> Result<(), ScriptError> {
+        let variable = self.variable_mut(name)?;
+        let mut budget = MAX_ARRAY_ELEMENTS;
+        set_element_path(&mut variable.value, indices, value, &mut budget)
+    }
+
+    fn variable_mut(&mut self, name: &str) -> Result<&mut Variable, ScriptError> {
+        if self
+            .frames
+            .last_mut()
+            .is_some_and(|frame| frame.contains_key(name))
+        {
+            return Ok(self
+                .frames
+                .last_mut()
+                .and_then(|frame| frame.get_mut(name))
+                .expect("frame was just checked"));
         }
-        let mut items = match self.get(name)?.clone() {
-            Value::Array(items) => items,
-            Value::Empty => Arc::new(Vec::new()),
-            value => Arc::new(vec![value]),
-        };
-        let elements = Arc::make_mut(&mut items);
-        if index >= elements.len() {
-            elements.resize(index + 1, Value::Empty);
-        }
-        elements[index] = value;
-        self.assign(name.to_owned(), Value::Array(items))
+        self.globals
+            .get_mut(name)
+            .ok_or_else(|| fail(format!("undefined variable {name:?}")))
     }
 
     fn function(
@@ -594,23 +635,48 @@ impl Variables {
                 Ok(updated)
             }
             (0x14, [value]) => Ok(Value::Flag(!value.truth()?)),
-            (0x15 | 0x16, [value, amount]) => {
+            // SetArray(var, size): one-dimensional array of Empty slots.
+            (0x15, [_, size]) => {
                 let [Operand::Variable(name), _] = operands else {
-                    return Err(fail("array operation requires a variable"));
+                    return Err(fail("SetArray requires a variable"));
                 };
-                let (count, item) = if opcode == 0x15 {
-                    (amount.integer()? as usize, Value::Empty)
-                } else {
-                    let Value::Array(items) = value else {
-                        return Err(fail("FillMem requires an array"));
-                    };
-                    (items.len(), amount.clone())
-                };
+                let count = size.integer()?.max(0) as usize;
                 if count > MAX_ARRAY_ITEMS {
                     return Err(fail("array item limit exceeded"));
                 }
-                self.assign(name.clone(), Value::Array(Arc::new(vec![item; count])))?;
+                self.assign(
+                    name.clone(),
+                    Value::Array(Arc::new(vec![Value::Empty; count])),
+                )?;
                 Ok(Value::Int(count as i32))
+            }
+            // SetArray(var, rows, cols): rows nested arrays of cols Empty slots.
+            (0x15, [_, rows, cols]) => {
+                let [Operand::Variable(name), _, _] = operands else {
+                    return Err(fail("SetArray requires a variable"));
+                };
+                let rows = rows.integer()?.max(0) as usize;
+                let cols = cols.integer()?.max(0) as usize;
+                if rows > MAX_ARRAY_ITEMS || cols > MAX_ARRAY_ITEMS {
+                    return Err(fail("array item limit exceeded"));
+                }
+                let total = rows
+                    .checked_mul(cols)
+                    .filter(|total| *total <= MAX_ARRAY_ELEMENTS)
+                    .ok_or_else(|| fail("array element limit exceeded"))?;
+                let row = Value::Array(Arc::new(vec![Value::Empty; cols]));
+                self.assign(name.clone(), Value::Array(Arc::new(vec![row; rows])))?;
+                Ok(Value::Int(total as i32))
+            }
+            // FillMem(var, value): fill the array, descending into nested rows.
+            (0x16, [Value::Array(items), amount]) => {
+                let [Operand::Variable(name), _] = operands else {
+                    return Err(fail("FillMem requires a variable"));
+                };
+                let mut budget = MAX_ARRAY_ELEMENTS;
+                let (filled, count) = filled_array(items, amount, &mut budget)?;
+                self.assign(name.clone(), filled)?;
+                Ok(Value::Int(count))
             }
             (0x1c, [Value::Array(values)] | [Value::Array(values), _]) => {
                 let delimiter = args
@@ -1044,6 +1110,109 @@ fn index_array(array: &Value, index: i32) -> Result<Value, ScriptError> {
     }
 }
 
+/// Walk a chain of array indices; a missing index at any level reads as Empty.
+fn index_array_path(array: &Value, indices: &[i32]) -> Result<Value, ScriptError> {
+    let Some((&index, rest)) = indices.split_first() else {
+        return Ok(array.clone());
+    };
+    match array {
+        Value::Array(values) => match values.get(index as usize) {
+            Some(value) if rest.is_empty() => Ok(value.clone()),
+            Some(value) => index_array_path(value, rest),
+            None => Ok(Value::Empty),
+        },
+        Value::Empty => Ok(Value::Empty),
+        scalar => {
+            let value = index_array(scalar, index)?;
+            if rest.is_empty() {
+                Ok(value)
+            } else {
+                index_array_path(&value, rest)
+            }
+        }
+    }
+}
+
+/// Write through a chain of array indices, growing every level as needed.
+fn set_element_path(
+    value: &mut Value,
+    indices: &[i32],
+    new: Value,
+    budget: &mut usize,
+) -> Result<(), ScriptError> {
+    let Some((&index, rest)) = indices.split_first() else {
+        *value = new;
+        return Ok(());
+    };
+    if index < 0 || index as usize >= MAX_ARRAY_ITEMS {
+        return Err(fail("array assignment index out of range"));
+    }
+    let index = index as usize;
+    if !matches!(value, Value::Array(_)) {
+        let previous = std::mem::take(value);
+        let items = match previous {
+            Value::Empty => Vec::new(),
+            scalar => vec![scalar],
+        };
+        *value = Value::Array(Arc::new(items));
+    }
+    let Value::Array(items) = value else {
+        unreachable!("value was just replaced with an array");
+    };
+    let elements = Arc::make_mut(items);
+    if index >= elements.len() {
+        let growth = index + 1 - elements.len();
+        if growth > *budget {
+            return Err(fail("array element limit exceeded"));
+        }
+        *budget -= growth;
+        elements.resize(index + 1, Value::Empty);
+    }
+    set_element_path(&mut elements[index], rest, new, budget)
+}
+
+/// Rebuild an array with every scalar slot replaced by `value`, keeping nested
+/// row structure intact. Returns the rebuilt array and the number of slots filled.
+fn filled_array(
+    items: &Arc<Vec<Value>>,
+    value: &Value,
+    budget: &mut usize,
+) -> Result<(Value, i32), ScriptError> {
+    let mut filled = Vec::with_capacity(items.len());
+    let mut count = 0;
+    for item in items.iter() {
+        if let Value::Array(nested) = item {
+            let (row, row_count) = filled_array(nested, value, budget)?;
+            filled.push(row);
+            count += row_count;
+        } else {
+            if *budget == 0 {
+                return Err(fail("array element limit exceeded"));
+            }
+            *budget -= 1;
+            filled.push(value.clone());
+            count += 1;
+        }
+    }
+    Ok((Value::Array(Arc::new(filled)), count))
+}
+
+/// Split `name[1][2]` into its base variable name and index expressions.
+fn split_reference(name: &str) -> Option<(&str, Vec<&str>)> {
+    let open = name.find('[')?;
+    let (base, mut rest) = name.split_at(open);
+    if base.is_empty() {
+        return None;
+    }
+    let mut indices = Vec::new();
+    while let Some(stripped) = rest.strip_prefix('[') {
+        let end = stripped.find(']')?;
+        indices.push(&stripped[..end]);
+        rest = &stripped[end + 1..];
+    }
+    (rest.is_empty() && !indices.is_empty()).then_some((base, indices))
+}
+
 fn text_array(text: &str, delimiter: Option<&str>) -> Result<Value, ScriptError> {
     let values: Vec<_> = match delimiter.filter(|delimiter| !delimiter.is_empty()) {
         Some(delimiter) => text
@@ -1073,8 +1242,25 @@ pub(super) fn append(text: &mut String, suffix: &str) -> Result<(), ScriptError>
 
 #[cfg(test)]
 mod tests {
-    use super::{Expression, Operand, Operation, Value, Variables};
+    use super::{Expression, Operand, Operation, Value, Variables, MAX_ARRAY_ITEMS};
     use std::sync::Arc;
+
+    fn op(opcode: u8, destination: &str, args: Vec<Operand>) -> Operation {
+        Operation {
+            opcode,
+            destination: destination.into(),
+            function: None,
+            args,
+        }
+    }
+
+    fn var(name: &str) -> Operand {
+        Operand::Variable(name.into())
+    }
+
+    fn literal(value: Value) -> Operand {
+        Operand::Literal(value)
+    }
 
     #[test]
     fn assignment_through_a_compiled_array_element_updates_the_original_variable() {
@@ -1395,6 +1581,171 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result, Value::Str("ab".into()));
+    }
+
+    #[test]
+    fn dimto_reads_and_writes_two_dimensional_array_elements() {
+        let mut vars = Variables::default();
+        vars.assign("grid".into(), Value::Empty).unwrap();
+        let assign = Expression(vec![
+            op(
+                0x0a,
+                "____d_0",
+                vec![var("grid"), literal(Value::Int(1)), literal(Value::Int(2))],
+            ),
+            op(1, "____d_0", vec![literal(Value::Str("x".into()))]),
+        ]);
+        vars.evaluate(&assign, &mut |_, _| unreachable!()).unwrap();
+        assert_eq!(vars.read("grid[1][2]").unwrap(), Value::Str("x".into()));
+        // Rows and columns grow to cover the write; untouched slots stay Empty.
+        assert_eq!(vars.read("grid[0][0]").unwrap(), Value::Empty);
+        assert_eq!(vars.read("grid[1][0]").unwrap(), Value::Empty);
+        assert_eq!(vars.read("grid[0][2]").unwrap(), Value::Empty);
+        // Reads past the end are Empty rather than fatal.
+        assert_eq!(vars.read("grid[9][9]").unwrap(), Value::Empty);
+        assert_eq!(vars.read("grid[0][9]").unwrap(), Value::Empty);
+
+        // A later DimTo read sees the stored value.
+        let read = Expression(vec![op(
+            0x0a,
+            "____d_1",
+            vec![var("grid"), literal(Value::Int(1)), literal(Value::Int(2))],
+        )]);
+        let value = vars.evaluate(&read, &mut |_, _| unreachable!()).unwrap();
+        assert_eq!(value, Value::Str("x".into()));
+    }
+
+    #[test]
+    fn set_array_supports_one_and_two_dimensions() {
+        let mut vars = Variables::default();
+        vars.assign("a".into(), Value::Empty).unwrap();
+        let result = call_with(&mut vars, 0x15, vec![var("a"), literal(Value::Int(3))]).unwrap();
+        assert_eq!(result, Value::Int(3));
+        assert_eq!(vars.read("a[2]").unwrap(), Value::Empty);
+
+        vars.assign("m".into(), Value::Empty).unwrap();
+        let result = call_with(
+            &mut vars,
+            0x15,
+            vec![var("m"), literal(Value::Int(4)), literal(Value::Int(3))],
+        )
+        .unwrap();
+        assert_eq!(result, Value::Int(12));
+        let Value::Array(rows) = vars.read("m").unwrap() else {
+            panic!("expected a two-dimensional array");
+        };
+        assert_eq!(rows.len(), 4);
+        for row in rows.iter() {
+            let Value::Array(cells) = row else {
+                panic!("expected nested rows");
+            };
+            assert_eq!(cells.len(), 3);
+            assert!(cells.iter().all(|cell| *cell == Value::Empty));
+        }
+        vars.assign("m[3][2]".into(), Value::Str("v".into()))
+            .unwrap();
+        assert_eq!(vars.read("m[3][2]").unwrap(), Value::Str("v".into()));
+    }
+
+    #[test]
+    fn nested_array_reads_accept_multiple_brackets_and_variable_indices() {
+        let mut vars = Variables::default();
+        vars.assign("names".into(), Value::Empty).unwrap();
+        for (row, values) in [["a", "b"], ["c", "d"]].iter().enumerate() {
+            for (col, value) in values.iter().enumerate() {
+                vars.assign(format!("names[{row}][{col}]"), Value::Str((*value).into()))
+                    .unwrap();
+            }
+        }
+        assert_eq!(vars.read("names[0][1]").unwrap(), Value::Str("b".into()));
+        assert_eq!(vars.read("names[1][0]").unwrap(), Value::Str("c".into()));
+        assert_eq!(vars.read("names[7][7]").unwrap(), Value::Empty);
+
+        vars.assign("i".into(), Value::Int(1)).unwrap();
+        vars.assign("j".into(), Value::Int(0)).unwrap();
+        let expression = Expression(vec![op(
+            0x0a,
+            "____d_0",
+            vec![var("names"), var("i"), var("j")],
+        )]);
+        let value = vars
+            .evaluate(&expression, &mut |_, _| unreachable!())
+            .unwrap();
+        assert_eq!(value, Value::Str("c".into()));
+    }
+
+    #[test]
+    fn set_array_can_hold_ten_thousand_elements() {
+        let mut vars = Variables::default();
+        vars.assign("big".into(), Value::Empty).unwrap();
+        let result = call_with(
+            &mut vars,
+            0x15,
+            vec![
+                var("big"),
+                literal(Value::Int(10)),
+                literal(Value::Int(1000)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(result, Value::Int(10_000));
+        let Value::Array(rows) = vars.read("big").unwrap() else {
+            panic!("expected a two-dimensional array");
+        };
+        assert_eq!(rows.len(), 10);
+        for row in rows.iter() {
+            let Value::Array(cells) = row else {
+                panic!("expected nested rows");
+            };
+            assert_eq!(cells.len(), 1000);
+        }
+        drop(rows);
+        vars.assign("big[9][999]".into(), Value::Int(7)).unwrap();
+        assert_eq!(vars.read("big[9][999]").unwrap(), Value::Int(7));
+    }
+
+    #[test]
+    fn set_array_rejects_oversized_dimensions() {
+        let mut vars = Variables::default();
+        vars.assign("a".into(), Value::Empty).unwrap();
+        let too_big = MAX_ARRAY_ITEMS as i32 + 1;
+        assert!(call_with(
+            &mut vars,
+            0x15,
+            vec![var("a"), literal(Value::Int(too_big))]
+        )
+        .is_err());
+        assert!(call_with(
+            &mut vars,
+            0x15,
+            vec![
+                var("a"),
+                literal(Value::Int(MAX_ARRAY_ITEMS as i32)),
+                literal(Value::Int(MAX_ARRAY_ITEMS as i32)),
+            ]
+        )
+        .is_err());
+        // Negative sizes are treated as empty arrays.
+        let result = call_with(&mut vars, 0x15, vec![var("a"), literal(Value::Int(-3))]).unwrap();
+        assert_eq!(result, Value::Int(0));
+    }
+
+    #[test]
+    fn fill_mem_replaces_values_inside_nested_rows() {
+        let mut vars = Variables::default();
+        vars.assign(
+            "grid".into(),
+            Value::Array(Arc::new(vec![
+                Value::Array(Arc::new(vec![Value::Int(1), Value::Int(2)])),
+                Value::Array(Arc::new(vec![Value::Int(3)])),
+            ])),
+        )
+        .unwrap();
+        let result = call_with(&mut vars, 0x16, vec![var("grid"), literal(Value::Int(9))]).unwrap();
+        assert_eq!(result, Value::Int(3));
+        assert_eq!(vars.read("grid[0][0]").unwrap(), Value::Int(9));
+        assert_eq!(vars.read("grid[0][1]").unwrap(), Value::Int(9));
+        assert_eq!(vars.read("grid[1][0]").unwrap(), Value::Int(9));
     }
 
     #[test]
