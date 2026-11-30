@@ -263,8 +263,13 @@ final class CheckpointStore {
         return match.toPath();
     }
 
+    /**
+     * Digest of the current game members, cached by their identity stamps.
+     * Package-private so the original save-slot store can bind its files to the
+     * same game data without hashing the archive twice.
+     */
     // Include semantically separate DAT and EXT files in an unambiguous order.
-    private synchronized String archiveHash() throws IOException {
+    synchronized String archiveHash() throws IOException {
         Path datPath = member("game.dat", true);
         Path extPath = member("game.ext", false);
         Stamp dat = Stamp.read(datPath);

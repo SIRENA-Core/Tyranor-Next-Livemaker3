@@ -8,6 +8,7 @@ mod expression;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -16,6 +17,7 @@ use serde::Serialize;
 use crate::archive::key;
 use crate::menu::MenuButton;
 use crate::project::ProjectValue;
+use crate::save::{read_caption, LISTED_SLOTS, MAX_SLOT};
 use audio::{volume_percent, Audio, AUTOSCRAP, PAUSED, PLAYING, REPEAT, VOLUME};
 use binary::{Command, Instruction, Properties, Target, Word};
 use database::Database;
@@ -107,6 +109,12 @@ pub struct Scene {
     /// Host-side virtual file copies (`CopyFile`) recorded while producing this scene.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub file_copies: Vec<FileCopy>,
+    /// Native save requests (`GameSave`) recorded while producing this scene.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub save_requests: Vec<SaveRequest>,
+    /// Native load requests (`GameLoad`) recorded while producing this scene.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub load_requests: Vec<LoadRequest>,
     /// Non-fatal degradation diagnostics, deduplicated and stable for replay.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -129,6 +137,20 @@ pub struct ScreenCapture {
 pub struct FileCopy {
     pub from: String,
     pub to: String,
+}
+
+/// A `GameSave` request: the host stores the current deterministic position in
+/// the original save slot `slot`, captioned with `caption`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SaveRequest {
+    pub slot: i32,
+    pub caption: String,
+}
+
+/// A `GameLoad` request: the host replaces the current position with slot `slot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LoadRequest {
+    pub slot: i32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -617,6 +639,12 @@ pub struct Vm {
     pending_captures: Vec<ScreenCapture>,
     /// Virtual file copy requests recorded since the last yielded scene.
     pending_copies: Vec<FileCopy>,
+    /// Native save requests recorded since the last yielded scene.
+    pending_saves: Vec<SaveRequest>,
+    /// Native load requests recorded since the last yielded scene.
+    pending_loads: Vec<LoadRequest>,
+    /// Game folder owning `livemaker-saves/native` (None outside a real game).
+    game_folder: Option<PathBuf>,
     /// Number of message pages committed to the on-screen backlog.
     history_count: i32,
     /// Whether the next resume starts from a host input event.
@@ -659,6 +687,9 @@ impl Vm {
             warnings: Vec::new(),
             pending_captures: Vec::new(),
             pending_copies: Vec::new(),
+            pending_saves: Vec::new(),
+            pending_loads: Vec::new(),
+            game_folder: None,
             history_count: 0,
             input_pending: false,
             started: false,
@@ -676,6 +707,12 @@ impl Vm {
         {
             self.warnings.push(message);
         }
+    }
+
+    /// Point the native save bridge at the game folder that owns
+    /// `livemaker-saves/native` (set by `GameSession::open`).
+    pub fn set_game_folder(&mut self, folder: &Path) {
+        self.game_folder = Some(folder.to_owned());
     }
 
     pub fn insert_preview_menu(
@@ -886,6 +923,8 @@ impl Vm {
         // and clear them so a replayed advance does not repeat them.
         self.scene.captures = std::mem::take(&mut self.pending_captures);
         self.scene.file_copies = std::mem::take(&mut self.pending_copies);
+        self.scene.save_requests = std::mem::take(&mut self.pending_saves);
+        self.scene.load_requests = std::mem::take(&mut self.pending_loads);
         self.scene.warnings = self.warnings.clone();
         Ok(&self.scene)
     }
@@ -1002,6 +1041,7 @@ impl Vm {
         let random_state = &mut self.random_state;
         let pending_captures = &mut self.pending_captures;
         let pending_copies = &mut self.pending_copies;
+        let game_folder = self.game_folder.as_deref();
         let history_count = self.history_count;
         let mut notes: Vec<String> = Vec::new();
         let result =
@@ -1221,14 +1261,28 @@ impl Vm {
                         notes.push("SetWallPaper (0x7D) is not supported; ignored".to_string());
                         Ok(Value::Flag(false))
                     }
-                    // Original save-slot UI is unavailable; report an empty caption list.
+                    // Native save bridge: the caption of an original save slot.
+                    // An empty caption marks an unused slot, which is how the
+                    // load menu decides whether an entry can be selected.
+                    (0x1b, [slot]) => {
+                        let slot = save_slot_number(slot).unwrap_or(-1);
+                        Ok(Value::Str(read_caption(game_folder, slot)))
+                    }
                     (0x1b, _) => {
-                        notes.push("GetSaveCaption (0x1B) needs the original save UI; ignored".to_string());
+                        notes.push(
+                            "GetSaveCaption (0x1B) expects one slot number; treated as empty"
+                                .to_string(),
+                        );
                         Ok(Value::Str(String::new()))
                     }
+                    // The function writes both output arrays in the original
+                    // engine; the value-typed evaluator cannot assign variables
+                    // here, so report the number of used slots.
                     (0x86, _) => {
-                        notes.push("ListSaveCaption (0x86) needs the original save UI; ignored".to_string());
-                        Ok(Value::Array(Arc::new(Vec::new())))
+                        let used = (0..LISTED_SLOTS)
+                            .filter(|slot| !read_caption(game_folder, *slot).is_empty())
+                            .count() as i32;
+                        Ok(Value::Int(used))
                     }
                     (0x94..=0x96, _) => {
                         notes.push("File dialogs (0x94-0x96) are not supported; ignored".to_string());
@@ -1577,6 +1631,34 @@ impl Vm {
                 let invert = self.condition(invert, false)?;
                 let targets = self.object_names(targets)?;
                 self.cabinet(instruction.opcode == 60, name, invert, &targets)?;
+            }
+            Command::GameSave {
+                slot,
+                page,
+                label,
+                caption,
+            } => {
+                // The compiled page/label identify where the original engine
+                // resumes a save; host replay replaces that mechanism. Keep them
+                // consumed so the record boundary and future use stay explicit.
+                let _ = (page, label);
+                let slot = self.eval(slot)?;
+                let caption = self.eval_string(caption)?;
+                match save_slot_number(&slot) {
+                    Some(slot) => self.pending_saves.push(SaveRequest { slot, caption }),
+                    None => self.warn(format!(
+                        "GameSave (0x26) slot {slot:?} is not a valid save slot; request skipped"
+                    )),
+                }
+            }
+            Command::GameLoad(slot) => {
+                let slot = self.eval(slot)?;
+                match save_slot_number(&slot) {
+                    Some(slot) => self.pending_loads.push(LoadRequest { slot }),
+                    None => self.warn(format!(
+                        "GameLoad (0x27) slot {slot:?} is not a valid save slot; request skipped"
+                    )),
+                }
             }
             Command::Ignored(reason) => self.warn(*reason),
             Command::Directive => {}
@@ -3107,6 +3189,17 @@ fn bar_layers(object: &Object, left: i32, top: i32, kind: ObjectKind) -> Vec<Ima
     layers
 }
 
+/// Canonical integer slot from a compiled slot expression. LiveNovel save
+/// slots are arbitrary integers; the bridge stores them as 0..=`MAX_SLOT`.
+fn save_slot_number(value: &Value) -> Option<i32> {
+    let number = match value {
+        Value::Empty => return None,
+        Value::Str(text) if text.trim().is_empty() => return None,
+        _ => value.integer().ok()?,
+    };
+    (0..=MAX_SLOT).contains(&number).then_some(number)
+}
+
 fn script_key(path: &str) -> Result<String, ScriptError> {
     let mut path = key(path).map_err(fail)?;
     if path.ends_with(".lsc") {
@@ -4531,6 +4624,160 @@ mod tests {
         assert_eq!(next.captures[0].height, 0);
         assert!(!next.captures[0].back);
         assert!(next.file_copies.is_empty());
+    }
+
+    #[test]
+    fn game_save_and_load_commands_become_single_scene_requests() {
+        let mut vm = program_vm(vec![
+            Command::GameSave {
+                slot: string("3"),
+                page: "save.lsb".into(),
+                label: 46,
+                caption: string("4. 12/24 13:45 label"),
+            },
+            Command::GameLoad(number(3)),
+            text_command(vec![Word::Text("saved".into())]),
+            wait_for(literal(Value::Flag(true)), 0),
+            text_command(vec![Word::Text("next".into())]),
+            Command::Terminate,
+        ]);
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text, "saved");
+        assert_eq!(
+            scene.save_requests,
+            [SaveRequest {
+                slot: 3,
+                caption: "4. 12/24 13:45 label".into()
+            }]
+        );
+        assert_eq!(scene.load_requests, [LoadRequest { slot: 3 }]);
+        let json = serde_json::to_value(scene).unwrap();
+        assert_eq!(
+            json["save_requests"],
+            json!([{"slot": 3, "caption": "4. 12/24 13:45 label"}])
+        );
+        assert_eq!(json["load_requests"], json!([{"slot": 3}]));
+
+        // Requests are handed to exactly one scene, then cleared so replaying
+        // the history cannot re-trigger a save or load.
+        let next = vm.advance(None).unwrap();
+        assert!(next.text.ends_with("next"));
+        assert!(next.save_requests.is_empty());
+        assert!(next.load_requests.is_empty());
+        assert!(serde_json::to_value(next).unwrap().get("save_requests").is_none());
+    }
+
+    #[test]
+    fn game_save_with_an_unusable_slot_warns_instead_of_requesting() {
+        let mut vm = program_vm(vec![
+            Command::GameSave {
+                slot: string("not a slot"),
+                page: String::new(),
+                label: 0,
+                caption: string("caption"),
+            },
+            Command::GameLoad(number(-1)),
+            text_command(vec![Word::Text("done".into())]),
+            Command::Terminate,
+        ]);
+        let scene = vm.advance(None).unwrap();
+        assert!(scene.save_requests.is_empty());
+        assert!(scene.load_requests.is_empty());
+        assert!(scene
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("GameSave (0x26)")));
+        assert!(scene
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("GameLoad (0x27)")));
+    }
+
+    fn native_slot_folder(label: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "livemaker-script-slot-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(folder.join("livemaker-saves/native")).unwrap();
+        folder
+    }
+
+    #[test]
+    fn get_save_caption_reads_the_native_slot_file() {
+        let folder = native_slot_folder("caption");
+        let path = folder.join("livemaker-saves/native/slot-3.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"slot":3,"caption":"4. 12/24 13:45 Save","inputs":[]}"#,
+        )
+        .unwrap();
+
+        let mut vm = program_vm(vec![Command::Terminate]);
+        // Without a game folder the bridge has nothing to read.
+        assert_eq!(
+            vm.eval(&function(0x1b, vec![Value::Int(3)])).unwrap(),
+            Value::Str(String::new())
+        );
+        vm.set_game_folder(&folder);
+        assert_eq!(
+            vm.eval(&function(0x1b, vec![Value::Int(3)])).unwrap(),
+            Value::Str("4. 12/24 13:45 Save".into())
+        );
+        // Slot expressions may be numeric strings; the canonical value is used.
+        assert_eq!(
+            vm.eval(&function(0x1b, vec![Value::Str("03".into())]))
+                .unwrap(),
+            Value::Str("4. 12/24 13:45 Save".into())
+        );
+        // Unused, out-of-range and malformed slots are empty, not errors.
+        assert_eq!(
+            vm.eval(&function(0x1b, vec![Value::Int(2)])).unwrap(),
+            Value::Str(String::new())
+        );
+        assert_eq!(
+            vm.eval(&function(0x1b, vec![Value::Int(-1)])).unwrap(),
+            Value::Str(String::new())
+        );
+        assert_eq!(
+            vm.eval(&function(0x1b, vec![Value::Str("x".into())]))
+                .unwrap(),
+            Value::Str(String::new())
+        );
+        assert_eq!(
+            vm.eval(&function(0x1b, vec![])).unwrap(),
+            Value::Str(String::new())
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn list_save_caption_reports_the_used_slot_count() {
+        let folder = native_slot_folder("list");
+        for slot in [0, 2] {
+            std::fs::write(
+                folder.join(format!("livemaker-saves/native/slot-{slot}.json")),
+                format!(r#"{{"caption":"slot {slot}"}}"#),
+            )
+            .unwrap();
+        }
+        let mut vm = program_vm(vec![Command::Terminate]);
+        vm.set_game_folder(&folder);
+        assert_eq!(
+            vm.eval(&function(
+                0x86,
+                vec![
+                    Value::Array(Arc::new(Vec::new())),
+                    Value::Array(Arc::new(Vec::new()))
+                ]
+            ))
+            .unwrap(),
+            Value::Int(2)
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
