@@ -452,6 +452,15 @@ struct PresentedTextInput {
     cancel: Option<(String, String)>,
 }
 
+/// A standalone clickable component (a `Button`, or an image/box with an
+/// OnClick callback) surfaced as a host choice while a script polls for input
+/// inside a `Wait` loop, such as the slot/dice minigame.
+struct PresentedButton {
+    name: String,
+    label: String,
+    callback: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ObjectKind {
     Box,
@@ -626,6 +635,7 @@ pub struct Vm {
     menus: HashMap<String, MenuInput>,
     presented_menu: Option<String>,
     presented_text_input: Option<PresentedTextInput>,
+    presented_buttons: Option<Vec<PresentedButton>>,
     timers: HashMap<String, u64>,
     motions: HashMap<String, Motion>,
     clock_ms: u64,
@@ -678,6 +688,7 @@ impl Vm {
             menus: HashMap::new(),
             presented_menu: None,
             presented_text_input: None,
+            presented_buttons: None,
             timers: HashMap::new(),
             motions: HashMap::new(),
             clock_ms: 0,
@@ -897,6 +908,7 @@ impl Vm {
 
     fn resume(&mut self) -> Result<&Scene, ScriptError> {
         self.scene.timed_frames.clear();
+        self.presented_buttons = None;
         let input = self.input_pending;
         self.input_pending = false;
         if input {
@@ -2008,6 +2020,68 @@ impl Vm {
         self.present_text_input() || self.present_menu()
     }
 
+    /// Surface visible clickable components as host choices.
+    ///
+    /// Scripts that poll a variable written by an OnClick callback (the dice
+    /// minigame is one) can only progress when the host can press one of the
+    /// on-stage buttons. Turning them into choices keeps the runtime headless:
+    /// the host picks an entry instead of reporting canvas coordinates.
+    fn present_clickables(&mut self) -> bool {
+        if self.presented_menu.is_some() || self.presented_text_input.is_some() {
+            return false;
+        }
+        let mut candidates: Vec<(usize, String)> = self
+            .objects
+            .iter()
+            .filter(|(name, object)| {
+                !matches!(
+                    object.kind,
+                    ObjectKind::Menu
+                        | ObjectKind::Timer
+                        | ObjectKind::Motion
+                        | ObjectKind::Sound
+                        | ObjectKind::Message
+                        | ObjectKind::Memo
+                        | ObjectKind::CgCaption
+                        | ObjectKind::Edit
+                        | ObjectKind::Cabinet
+                        | ObjectKind::Slider
+                        | ObjectKind::Gauge
+                ) && visible_on_primary(&self.objects, name)
+                    && property_string(&object.properties, TIMER_CALLBACK)
+                        .is_ok_and(|callback| !callback.is_empty())
+            })
+            .map(|(name, object)| (object.sequence, name.clone()))
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        candidates.sort_unstable();
+        let mut choices = Vec::with_capacity(candidates.len());
+        let mut buttons = Vec::with_capacity(candidates.len());
+        for (_, name) in candidates {
+            let object = &self.objects[&name];
+            let callback = property_string(&object.properties, TIMER_CALLBACK)
+                .unwrap_or_default()
+                .to_owned();
+            let label = property_string(&object.properties, TEXT)
+                .ok()
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| name.clone());
+            choices.push(label.clone());
+            buttons.push(PresentedButton {
+                name,
+                label,
+                callback,
+            });
+        }
+        self.scene.choices = choices;
+        self.scene.choice_images.clear();
+        self.scene.choice_menu = None;
+        self.presented_buttons = Some(buttons);
+        true
+    }
+
     fn present_text_input(&mut self) -> bool {
         let Ok(Value::Str(focus)) = self.variables.read("@ActiveCompo") else {
             return false;
@@ -2098,6 +2172,21 @@ impl Vm {
     }
 
     fn choose(&mut self, index: usize) -> Result<(), ScriptError> {
+        if let Some(buttons) = self.presented_buttons.take() {
+            let button = buttons
+                .get(index)
+                .ok_or_else(|| fail("choice is no longer available"))?;
+            let (name, label, callback) =
+                (button.name.clone(), button.label.clone(), button.callback.clone());
+            self.scene.choices.clear();
+            self.scene.choice_images.clear();
+            self.scene.choice_menu = None;
+            self.variables
+                .assign("@SelStr".to_owned(), Value::Str(label))?;
+            self.variables
+                .assign("@SelIndex".to_owned(), Value::Int(index as i32))?;
+            return self.invoke(&callback, &name, Vec::new());
+        }
         let name = self
             .presented_menu
             .take()
@@ -2505,18 +2594,24 @@ impl Vm {
                 });
             if remaining > 0 {
                 let merged = self.record_timed_frame(remaining as u32, Vec::new())?;
-                // A loop that keeps returning to the same silent Wait is polling
-                // for input; yield so the host can deliver it.
+                // A loop that keeps returning to the same Wait is polling for
+                // input; yield so the host can deliver it. Polls whose frames
+                // change (an animated dice/slot minigame) must also eventually
+                // yield, otherwise the script can never receive the click it
+                // waits for and the instruction budget aborts the scene.
                 let key = (self.frame.path.clone(), self.frame.pc - 1);
                 let count = match &self.idle_poll {
                     Some((path, pc, count)) if *path == key.0 && *pc == key.1 => *count + 1,
                     _ => 1,
                 };
-                if merged && count >= IDLE_POLL_YIELD {
+                if count >= IDLE_POLL_YIELD {
                     self.idle_poll = None;
-                    return Ok(true);
+                    if self.present_clickables() {
+                        return Ok(true);
+                    }
+                    return Ok(merged);
                 }
-                self.idle_poll = merged.then_some((key.0, key.1, count));
+                self.idle_poll = Some((key.0, key.1, count));
             }
             return Ok(false);
         }
@@ -3540,6 +3635,83 @@ mod tests {
             time: number(duration),
             stop_event: number(0),
         }
+    }
+
+    fn compiled(commands: Vec<Command>) -> Program {
+        Program {
+            version: 117,
+            flags: 0,
+            labels: HashMap::new(),
+            warnings: Vec::new(),
+            instructions: commands
+                .into_iter()
+                .enumerate()
+                .map(|(line, command)| Instruction {
+                    opcode: 0,
+                    line: line as u32,
+                    indent: 0,
+                    muted: false,
+                    not_update: false,
+                    command,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn polling_wait_loops_surface_visible_buttons_as_host_choices() {
+        // A minigame polls a variable that its OnClick callback writes while it
+        // keeps re-running the same timed Wait. Before this, the loop could never
+        // receive the click and the instruction budget aborted the scene.
+        let mut vm = Vm::new("start.lsb").unwrap();
+        let callback = compiled(vec![Command::Calc(Expression(vec![Operation {
+            opcode: 1,
+            destination: "clicked".into(),
+            function: None,
+            args: vec![Operand::Literal(Value::Int(1))],
+        }]))]);
+        let main = compiled(vec![
+            Command::Declare {
+                name: "clicked".into(),
+                kind: 1,
+                initial: number(0),
+                scope: 1,
+            },
+            Command::Image(BTreeMap::from([
+                (1, string("LUK")),
+                (3, string("graphics/luk.gal")),
+                (TIMER_CALLBACK, string("cb.lsb:0")),
+            ])),
+            Command::Label("loop".into()),
+            wait_for(number(1), 5),
+            Command::Jump(
+                Target {
+                    path: String::new(),
+                    line: 2,
+                },
+                Expression(vec![Operation {
+                    opcode: 0x0b,
+                    destination: String::new(),
+                    function: Some(0x0e),
+                    args: vec![
+                        Operand::Variable("clicked".into()),
+                        Operand::Literal(Value::Int(1)),
+                    ],
+                }]),
+            ),
+            Command::Terminate,
+        ]);
+        vm.scripts.insert("start.lsb".into(), Script::Loaded(Arc::new(main)));
+        vm.scripts.insert("cb.lsb".into(), Script::Loaded(Arc::new(callback)));
+
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.choices, ["LUK"]);
+        assert!(!scene.timed_frames.is_empty());
+        assert!(!scene.finished);
+
+        let scene = vm.advance(Some(0)).unwrap();
+        assert!(scene.choices.is_empty());
+        assert!(scene.finished);
     }
 
     #[test]
