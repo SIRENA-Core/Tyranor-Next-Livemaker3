@@ -28,7 +28,10 @@ const STEP_LIMIT: usize = 20_000;
 const CALL_LIMIT: usize = 64;
 const CHOICE_LIMIT: usize = 64;
 const OBJECT_LIMIT: usize = 256;
-const TIMED_FRAME_LIMIT: usize = 64;
+const TIMED_FRAME_LIMIT: usize = 512;
+/// Identical silent waits repeated by a polling loop yield the scene so the host
+/// can deliver input instead of spinning to the instruction limit.
+const IDLE_POLL_YIELD: u32 = 20;
 const WARNING_LIMIT: usize = 64;
 const TIMED_DURATION_LIMIT_MS: u64 = 300_000;
 /// Flip crossfade frames are ~50 ms long, bounded by the timed frame budget.
@@ -587,6 +590,12 @@ pub struct Vm {
     warnings: Vec<String>,
     /// Number of message pages committed to the on-screen backlog.
     history_count: i32,
+    /// Whether the next resume starts from a host input event.
+    input_pending: bool,
+    /// False until the first scene has been produced.
+    started: bool,
+    /// Consecutive silent waits at the same instruction (a polling loop).
+    idle_poll: Option<(String, usize, u32)>,
     failed: bool,
 }
 
@@ -620,6 +629,9 @@ impl Vm {
             project_values: Vec::new(),
             warnings: Vec::new(),
             history_count: 0,
+            input_pending: false,
+            started: false,
+            idle_poll: None,
             failed: false,
         })
     }
@@ -744,6 +756,7 @@ impl Vm {
             }
             _ => return Err(fail("unexpected input for the current scene")),
         }
+        self.input_pending = self.started;
         self.resume()
     }
 
@@ -781,15 +794,55 @@ impl Vm {
             self.failed = true;
             return Err(error);
         }
+        self.input_pending = self.started;
         self.resume()
+    }
+
+    /// Surface a host tap/advance through the system input variables that the
+    /// game's event loops poll, mirroring one LiveMaker input frame.
+    fn begin_input_frame(&mut self) -> Result<(), ScriptError> {
+        for name in ["@KeyPush", "@LPush", "@RPush"] {
+            self.variables
+                .assign(name.to_owned(), Value::Array(Arc::new(vec![Value::Int(1)])))?;
+        }
+        self.variables.assign("@LClick".to_owned(), Value::Int(1))?;
+        Ok(())
+    }
+
+    fn end_input_frame(&mut self) -> Result<(), ScriptError> {
+        for name in [
+            "@KeyPush",
+            "@KeyClick",
+            "@KeyRepeat",
+            "@LPush",
+            "@RPush",
+            "@WheelUp",
+            "@WheelDown",
+        ] {
+            self.variables
+                .assign(name.to_owned(), Value::Array(Arc::new(Vec::new())))?;
+        }
+        self.variables.assign("@LClick".to_owned(), Value::Int(0))?;
+        self.variables.assign("@RClick".to_owned(), Value::Int(0))?;
+        Ok(())
     }
 
     fn resume(&mut self) -> Result<&Scene, ScriptError> {
         self.scene.timed_frames.clear();
-        if let Err(error) = self.run() {
+        let input = self.input_pending;
+        self.input_pending = false;
+        if input {
+            self.begin_input_frame()?;
+        }
+        let result = self.run();
+        if input {
+            self.end_input_frame()?;
+        }
+        if let Err(error) = result {
             self.failed = true;
             return Err(error);
         }
+        self.started = true;
         self.update_background();
         self.update_messages();
         if self.scene.finished {
@@ -2306,7 +2359,19 @@ impl Vm {
                     deadline.saturating_sub(self.clock_ms)
                 });
             if remaining > 0 {
-                self.record_timed_frame(remaining as u32, Vec::new())?;
+                let merged = self.record_timed_frame(remaining as u32, Vec::new())?;
+                // A loop that keeps returning to the same silent Wait is polling
+                // for input; yield so the host can deliver it.
+                let key = (self.frame.path.clone(), self.frame.pc - 1);
+                let count = match &self.idle_poll {
+                    Some((path, pc, count)) if *path == key.0 && *pc == key.1 => *count + 1,
+                    _ => 1,
+                };
+                if merged && count >= IDLE_POLL_YIELD {
+                    self.idle_poll = None;
+                    return Ok(true);
+                }
+                self.idle_poll = merged.then_some((key.0, key.1, count));
             }
             return Ok(false);
         }
@@ -2406,11 +2471,12 @@ impl Vm {
         Ok(true)
     }
 
+    /// Returns true when the frame merged into the previous one (no visual change).
     fn record_timed_frame(
         &mut self,
         duration_ms: u32,
         wait_audio: Vec<u64>,
-    ) -> Result<(), ScriptError> {
+    ) -> Result<bool, ScriptError> {
         let total_ms: u64 = self
             .scene
             .timed_frames
@@ -2437,13 +2503,18 @@ impl Vm {
                 && previous.message_layers == self.scene.message_layers
             {
                 previous.duration_ms += duration_ms;
-                return Ok(());
+                return Ok(true);
             }
         }
         if self.scene.timed_frames.len() >= TIMED_FRAME_LIMIT {
-            return Err(fail(
-                "too many distinct timed frames between interactive scenes",
-            ));
+            // Pathological animation sequences: hold the last recorded visual and
+            // keep advancing time instead of aborting the scene.
+            if let Some(previous) = self.scene.timed_frames.last_mut() {
+                previous.duration_ms += duration_ms;
+                previous.wait_audio.extend(wait_audio);
+            }
+            self.warn("timed frame budget reached; later animation frames were skipped");
+            return Ok(false);
         }
         self.scene.timed_frames.push(TimedFrame {
             duration_ms,
@@ -2456,7 +2527,7 @@ impl Vm {
             audio_sequence: self.audio.sequence,
             wait_audio,
         });
-        Ok(())
+        Ok(false)
     }
 
     /// Replace the single post-Flip static frame with a crossfade sequence.
@@ -2470,7 +2541,7 @@ impl Vm {
     ) -> Result<(), ScriptError> {
         let count = (duration_ms / TRANSITION_FRAME_MS).clamp(2, TRANSITION_FRAME_LIMIT);
         if duration_ms < count {
-            return self.record_timed_frame(duration_ms, Vec::new());
+            return self.record_timed_frame(duration_ms, Vec::new()).map(|_| ());
         }
         let total_ms: u64 = self
             .scene
@@ -2480,7 +2551,7 @@ impl Vm {
             .sum();
         let room = TIMED_FRAME_LIMIT.saturating_sub(self.scene.timed_frames.len());
         if total_ms + u64::from(duration_ms) > TIMED_DURATION_LIMIT_MS || count as usize > room {
-            return self.record_timed_frame(duration_ms, Vec::new());
+            return self.record_timed_frame(duration_ms, Vec::new()).map(|_| ());
         }
         let frames = transition_scene_frames(
             old_background.as_deref(),
@@ -2489,7 +2560,7 @@ impl Vm {
             duration_ms,
         );
         if frames.len() > room {
-            return self.record_timed_frame(duration_ms, Vec::new());
+            return self.record_timed_frame(duration_ms, Vec::new()).map(|_| ());
         }
         self.clock_ms += u64::from(duration_ms);
         self.variables
@@ -2592,9 +2663,16 @@ impl Vm {
                     run.wrote = true;
                 }
                 Word::Variable(name) => {
-                    let value = self.variables.read(name)?.string()?;
-                    self.append_text(&run.target, &value)?;
-                    run.wrote = true;
+                    // A missing inline variable must not abort the dialogue page.
+                    match self.variables.read(name).and_then(|value| value.string()) {
+                        Ok(value) => {
+                            self.append_text(&run.target, &value)?;
+                            run.wrote = true;
+                        }
+                        Err(error) => {
+                            self.warn(format!("inline variable {name:?} ignored: {error}"))
+                        }
+                    }
                 }
                 Word::Line => {
                     self.append_text(&run.target, "\n")?;
@@ -2706,6 +2784,10 @@ fn init_variables(variables: &mut Variables) -> Result<(), ScriptError> {
     ] {
         variables.assign(name.into(), Value::Int(0))?;
     }
+    // The runtime exposes one display mode: the current canvas. Predefining these
+    // keeps the game's display-mode option screen functional.
+    variables.assign("@DisplayModeCount".into(), Value::Int(1))?;
+    variables.assign("@DisplayModeIndex".into(), Value::Int(0))?;
     variables.assign("@ParamStr".into(), Value::Array(Arc::new(Vec::new())))?;
     variables.assign("@Result".into(), Value::Empty)?;
     variables.assign("@Sender".into(), Value::Str(String::new()))?;
@@ -3677,6 +3759,29 @@ mod tests {
         vm
     }
 
+    #[test]
+    fn silent_wait_polling_loops_yield_scenes_instead_of_hitting_the_limit() {
+        let mut vm = program_vm(vec![
+            wait_for(literal(Value::Flag(true)), 1),
+            Command::Jump(
+                Target {
+                    path: String::new(),
+                    line: 0,
+                },
+                literal(Value::Flag(true)),
+            ),
+        ]);
+        // The idle loop returns a scene for host input instead of spinning to
+        // the instruction limit.
+        assert!(!vm.advance(None).unwrap().finished);
+        // The next tap is surfaced through the input flags and also resumes.
+        assert!(!vm.advance(None).unwrap().finished);
+        assert!(matches!(
+            vm.variables.read("@KeyPush").unwrap(),
+            Value::Array(values) if values.is_empty()
+        ));
+    }
+
     fn text_command(words: Vec<Word>) -> Command {
         Command::Text {
             text: words,
@@ -4175,7 +4280,7 @@ mod transition_tests {
         let expression = Expression(vec![Operation {
             opcode: 0x0b,
             destination: String::new(),
-            function: Some(0x54),
+            function: Some(0x43),
             args: vec![Operand::Literal(Value::Int(1))],
         }]);
         let mut vm = Vm::new("start.lsb").unwrap();
@@ -4183,7 +4288,7 @@ mod transition_tests {
         assert!(vm
             .warnings
             .iter()
-            .any(|warning| warning.contains("0x54")));
+            .any(|warning| warning.contains("0x43")));
     }
 
     #[test]
