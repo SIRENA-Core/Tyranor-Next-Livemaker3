@@ -1046,15 +1046,15 @@ impl Vm {
                     (0x03, [name, property, value]) => {
                         let name = name.string()?;
                         let property = property_index(property)?;
-                        let integer = value.integer()?;
-                        let truth = value.truth()?;
                         let Some(object) = objects.get_mut(&name) else {
                             return Ok(Value::Flag(false));
                         };
+                        // Only sound properties coerce the value eagerly; other
+                        // properties may legitimately hold strings or Flags.
                         if object.kind == ObjectKind::Sound {
                             match property {
-                                VOLUME => audio.set_volume(&name, volume_percent(integer)),
-                                REPEAT => audio.set_repeat(&name, truth),
+                                VOLUME => audio.set_volume(&name, volume_percent(value.integer()?)),
+                                REPEAT => audio.set_repeat(&name, value.truth()?),
                                 _ => {}
                             }
                         }

@@ -185,11 +185,12 @@ fn parse_xml(path: &str, data: &[u8]) -> Result<Vec<MenuButton>> {
                 .and_then(|node| node.text())
                 .unwrap_or_default()
         };
-        let position = |axis| {
-            field(axis)
-                .trim()
+        // Invisible hotspots may omit coordinates; LiveMaker treats them as 0.
+        let position = |axis| match field(axis).trim() {
+            "" => Ok(0),
+            text => text
                 .parse::<i32>()
-                .map_err(|_| format!("Invalid XML LPM button {axis}"))
+                .map_err(|_| format!("Invalid XML LPM button {axis}")),
         };
         let name = field("Name");
         if name.is_empty() {
@@ -305,6 +306,21 @@ mod tests {
         assert_eq!(buttons[0].image.as_deref(), Some("gfx/ui/marker.gal"));
         assert!(parse("hotspots.lpm", xml.as_bytes()).is_err());
         assert!(parse("gfx/scenes/hotspots.lpm", &xml.as_bytes()[..xml.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn xml_hotspots_without_coordinates_default_to_zero() {
+        let xml = "<?xml version='1.0' encoding='UTF-8'?>\
+            <PrevMenu><Version>200</Version><Button>\
+            <Item><Name>15</Name><Group>0</Group></Item>\
+            <Item><Name>16</Name><Left>8</Left><Top>9</Top></Item>\
+            </Button></PrevMenu>";
+        let buttons = parse("map.lpm", xml.as_bytes()).unwrap();
+        assert_eq!(buttons.len(), 2);
+        assert_eq!(buttons[0].name, "15");
+        assert_eq!((buttons[0].x, buttons[0].y), (0, 0));
+        assert_eq!(buttons[0].image, None);
+        assert_eq!((buttons[1].x, buttons[1].y), (8, 9));
     }
 
     #[test]
