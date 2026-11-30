@@ -94,8 +94,16 @@ public final class LaunchActivity extends Activity {
     private boolean waitingForStorage;
     private File folder;
     private CheckpointStore checkpoints;
+    private NativeSaveStore nativeSaves;
     private String launchTitle;
     private InputHistory history = InputHistory.EMPTY;
+    /**
+     * Position of the last normal gameplay scene shown to the player. The
+     * original save UI runs as its own scene, so a {@code GameSave} request
+     * attached to that scene must store this earlier position instead.
+     */
+    private InputHistory baselineHistory;
+    private String baselineSceneHash;
     private SceneAssets sceneAssets;
     private Scene playing;
     private int timedIndex;
@@ -201,6 +209,8 @@ public final class LaunchActivity extends Activity {
         missingArtwork = null;
         folder = null;
         checkpoints = null;
+        nativeSaves = null;
+        clearBaseline();
         sceneAssets = new SceneAssets();
         history = InputHistory.EMPTY;
         if (state != null) {
@@ -242,6 +252,7 @@ public final class LaunchActivity extends Activity {
             }
             folder = supplied;
             checkpoints = new CheckpointStore(supplied);
+            nativeSaves = new NativeSaveStore(supplied, checkpoints);
             String title = intent.getStringExtra(EXTRA + "GAME_TITLE");
             if (!TextUtils.isEmpty(title)) {
                 launchTitle = title;
@@ -421,16 +432,28 @@ public final class LaunchActivity extends Activity {
                 showScene(result, null);
                 return;
             }
+            // Captures/copies belong to this scene even when it is an original
+            // save/load menu whose request redirects the display below.
             applyVirtualRequests(result);
-            orientForCanvas(result.width, result.height);
-            playing = result;
-            timedIndex = Math.min(timedIndex, result.timedFrames.length);
-            setHeader(result.title.isEmpty() ? launchTitle : result.title);
-            loadFrame(request, path);
+            applyNativeSaveRequests(result);
+            if (result.loadRequests.length > 0) {
+                startNativeLoad(result.loadRequests[0], request, path, result);
+                return;
+            }
+            displayScene(request, path, result);
         } catch (Throwable error) {
             Log.w(TAG, "Unable to display scene", error);
             failLoad(request, failure);
         }
+    }
+
+    /** Starts the artwork load for an already validated scene payload. */
+    private void displayScene(long request, byte[] path, Scene result) {
+        orientForCanvas(result.width, result.height);
+        playing = result;
+        timedIndex = Math.min(timedIndex, result.timedFrames.length);
+        setHeader(result.title.isEmpty() ? launchTitle : result.title);
+        loadFrame(request, path);
     }
 
     /**
@@ -475,6 +498,165 @@ public final class LaunchActivity extends Activity {
                 Log.w(TAG, "Unable to copy virtual file " + copy.from + " -> " + copy.to);
             }
         }
+    }
+
+    /**
+     * Writes the baseline position into the original save slot requested by the
+     * game's save script. The write happens on the worker so the save menu scene
+     * keeps rendering immediately; a failure only surfaces as a toast.
+     */
+    private void applyNativeSaveRequests(Scene scene) {
+        for (SaveRequest request : scene.saveRequests) {
+            // The game copies its in-memory capture to save:__savescr<N>.gal right
+            // after GameSave; VirtualAssets persists that PNG. Re-create it only
+            // when the copy is missing so stray warnings do not spam the log.
+            String thumbnail = "save:__savescr" + request.slot + ".gal";
+            if (VirtualAssets.get(thumbnail) == null) {
+                VirtualAssets.copy("mem:__savescr.gal", thumbnail);
+            }
+            NativeSaveStore store = nativeSaveStore();
+            InputHistory actions = baselineHistory;
+            String identity = baselineSceneHash;
+            if (store == null || actions == null || identity == null) {
+                Log.w(TAG, "Original save slot " + request.slot
+                        + " has no gameplay position to store");
+                Toast.makeText(this, R.string.native_save_unavailable, Toast.LENGTH_SHORT).show();
+                continue;
+            }
+            try {
+                worker.execute(() -> {
+                    try {
+                        store.save(request.slot, request.caption, actions, identity, 0);
+                        Log.i(TAG, "Original save slot " + request.slot + " written");
+                    } catch (Throwable error) {
+                        Log.w(TAG, "Unable to write original save slot " + request.slot, error);
+                        main.post(() -> {
+                            if (!isFinishing()) {
+                                Toast.makeText(this, R.string.native_save_failed,
+                                        Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    }
+                });
+            } catch (RuntimeException rejected) {
+                Log.w(TAG, "Unable to queue original save slot " + request.slot, rejected);
+            }
+        }
+    }
+
+    /**
+     * Replaces the current position with an original save slot. The replay and the
+     * destination frame are decoded on the worker before the live scene changes; on
+     * any failure the evaluated scene is shown normally plus a toast, so the game is
+     * never left in a half-advanced state.
+     */
+    private void startNativeLoad(LoadRequest request, long token, byte[] path, Scene evaluated) {
+        NativeSaveStore store = nativeSaveStore();
+        if (store == null || checkpointBusy) {
+            Log.w(TAG, "Original load slot " + request.slot + " cannot be started");
+            Toast.makeText(this, R.string.native_load_unavailable, Toast.LENGTH_LONG).show();
+            displayScene(token, path, evaluated);
+            return;
+        }
+        SceneAssets assets = sceneAssets;
+        int slot = request.slot;
+        loading = true;
+        setControlsEnabled(false);
+        pending = worker.submit(() -> {
+            NativeLoad loaded = null;
+            try {
+                NativeSaveStore.Slot save = store.read(slot);
+                Scene replay = Scene.load(path, save.inputs);
+                if (replay.error != null) {
+                    throw new IOException("Stored position could not be replayed");
+                }
+                // The saved identity is the first frame of the baseline scene; the
+                // replay must reproduce exactly that position.
+                if (!replay.checkpointIdentity(0).equals(save.sceneHash)) {
+                    throw new IOException("Stored position could not be replayed");
+                }
+                StageView.Content stage = replay.timedFrames.length > 0 ? null
+                        : StageView.Content.load(path, replay.finalFrame.properties,
+                                replay.finalFrame.backgroundPath, replay.width, replay.height,
+                                replay.stageOptions(),
+                                assets.forRevision(replay.archiveRevision));
+                loaded = new NativeLoad(replay, stage, save.inputs);
+            } catch (Throwable error) {
+                Log.w(TAG, "Unable to load original save slot " + slot, error);
+            }
+            NativeLoad result = loaded;
+            try {
+                runOnUiThread(() -> applyNativeLoad(token, slot, path, evaluated, result));
+            } catch (Throwable error) {
+                Log.w(TAG, "Unable to deliver original load", error);
+                main.post(() -> {
+                    if (token == generation) displayScene(token, path, evaluated);
+                });
+            }
+        });
+    }
+
+    private void applyNativeLoad(long token, int slot, byte[] path, Scene evaluated,
+            NativeLoad loaded) {
+        if (token != generation || isFinishing()) {
+            return;
+        }
+        pending = null;
+        if (loaded == null) {
+            Toast.makeText(this, R.string.native_load_unavailable, Toast.LENGTH_LONG).show();
+            displayScene(token, path, evaluated);
+            return;
+        }
+        cancelPending();
+        clearTextInput();
+        resetSceneAudio(true);
+        clearBaseline();
+        history = loaded.inputs;
+        setHeader(loaded.scene.title.isEmpty() ? launchTitle : loaded.scene.title);
+        if (loaded.scene.timedFrames.length > 0) {
+            // Replay the destination scene's timed sequence instead of skipping it.
+            beginTimedPlayback(loaded.scene, 0);
+        } else {
+            timedIndex = 0;
+            timedRemaining = -1;
+            showScene(loaded.scene, loaded.stage);
+        }
+    }
+
+    /** Decoded original save position delivered from the worker. */
+    private static final class NativeLoad {
+        final Scene scene;
+        final StageView.Content stage;
+        final InputHistory inputs;
+
+        NativeLoad(Scene scene, StageView.Content stage, InputHistory inputs) {
+            this.scene = scene;
+            this.stage = stage;
+            this.inputs = inputs;
+        }
+    }
+
+    /**
+     * Remembers the last normal gameplay scene so a later {@code GameSave} can store
+     * the position the player was actually looking at, not the save menu's scene.
+     * The identity is the first frame of that scene: loading replays its timed
+     * sequence from the start.
+     */
+    private void recordBaseline(Scene scene) {
+        baselineHistory = history;
+        baselineSceneHash = scene.checkpointIdentity(0);
+    }
+
+    private void clearBaseline() {
+        baselineHistory = null;
+        baselineSceneHash = null;
+    }
+
+    private NativeSaveStore nativeSaveStore() {
+        if (nativeSaves == null && folder != null) {
+            nativeSaves = new NativeSaveStore(folder, checkpointStore());
+        }
+        return nativeSaves;
     }
 
     private void loadFrame(long request, byte[] path) {
@@ -626,6 +808,7 @@ public final class LaunchActivity extends Activity {
         }
         currentScene = scene;
         boolean canAdvance = gameplayScene(scene);
+        if (canAdvance) recordBaseline(scene);
         showFrame(scene.finalFrame, stage, canAdvance, canAdvance);
         audio.show(folder.getPath().getBytes(StandardCharsets.UTF_8), scene.finalFrame.properties, null);
         if (scene.textInput == null || scene.finished) clearTextInput();
@@ -1130,12 +1313,17 @@ public final class LaunchActivity extends Activity {
         final ScreenCapture[] captures;
         /** Virtual file copies recorded while producing this scene. */
         final FileCopy[] fileCopies;
+        /** Original save-slot write requests recorded while producing this scene. */
+        final SaveRequest[] saveRequests;
+        /** Original save-slot load requests recorded while producing this scene. */
+        final LoadRequest[] loadRequests;
         /** Parsed scene payload without host-only fields, used for identity hashing. */
         final JSONObject source;
 
         Scene(String title, String[] choices, boolean finished, int width, int height,
                 Frame finalFrame, Frame[] timedFrames, TextInput textInput, String archiveRevision,
-                String error, JSONObject source, ScreenCapture[] captures, FileCopy[] fileCopies) {
+                String error, JSONObject source, ScreenCapture[] captures, FileCopy[] fileCopies,
+                SaveRequest[] saveRequests, LoadRequest[] loadRequests) {
             this.title = title;
             this.choices = choices;
             this.finished = finished;
@@ -1149,6 +1337,8 @@ public final class LaunchActivity extends Activity {
             this.source = source;
             this.captures = captures;
             this.fileCopies = fileCopies;
+            this.saveRequests = saveRequests;
+            this.loadRequests = loadRequests;
         }
 
         int stageOptions() {
@@ -1188,7 +1378,7 @@ public final class LaunchActivity extends Activity {
 
         static Scene error(String message) {
             return new Scene("", new String[0], true, 0, 0, null, new Frame[0], null, "", message,
-                    null, new ScreenCapture[0], new FileCopy[0]);
+                    null, new ScreenCapture[0], new FileCopy[0], new SaveRequest[0], new LoadRequest[0]);
         }
 
         static Scene load(byte[] folder, InputHistory history) throws JSONException {
@@ -1232,6 +1422,16 @@ public final class LaunchActivity extends Activity {
             for (int index = 0; index < copies.length; index++) {
                 copies[index] = new FileCopy(copyItems.getJSONObject(index));
             }
+            JSONArray saveItems = json.optJSONArray("save_requests");
+            SaveRequest[] saves = new SaveRequest[saveItems == null ? 0 : saveItems.length()];
+            for (int index = 0; index < saves.length; index++) {
+                saves[index] = new SaveRequest(saveItems.getJSONObject(index));
+            }
+            JSONArray loadItems = json.optJSONArray("load_requests");
+            LoadRequest[] loads = new LoadRequest[loadItems == null ? 0 : loadItems.length()];
+            for (int index = 0; index < loads.length; index++) {
+                loads[index] = new LoadRequest(loadItems.getJSONObject(index));
+            }
             // Keep the revision for asset-cache invalidation but out of the identity: it is
             // process-local and would change after a restart even for identical game files.
             // Host-only requests are consumed once, so they stay out of the identity too.
@@ -1239,8 +1439,10 @@ public final class LaunchActivity extends Activity {
             json.remove("archive_revision");
             json.remove("captures");
             json.remove("file_copies");
+            json.remove("save_requests");
+            json.remove("load_requests");
             return new Scene(title, choices, finished, width, height, new Frame(json, 0),
-                    timedFrames, form, revision, null, json, captures, copies);
+                    timedFrames, form, revision, null, json, captures, copies, saves, loads);
         }
     }
 
@@ -1265,6 +1467,26 @@ public final class LaunchActivity extends Activity {
         FileCopy(JSONObject properties) throws JSONException {
             from = properties.getString("from");
             to = properties.getString("to");
+        }
+    }
+
+    /** Original `GameSave` request: slot number and the caption built by the game script. */
+    private static final class SaveRequest {
+        final int slot;
+        final String caption;
+
+        SaveRequest(JSONObject properties) throws JSONException {
+            slot = properties.getInt("slot");
+            caption = properties.optString("caption", "");
+        }
+    }
+
+    /** Original `GameLoad` request: slot number selected in the game's load menu. */
+    private static final class LoadRequest {
+        final int slot;
+
+        LoadRequest(JSONObject properties) throws JSONException {
+            slot = properties.getInt("slot");
         }
     }
 

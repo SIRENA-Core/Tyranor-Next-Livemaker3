@@ -27,4 +27,7 @@
     <string name="input_history_limit">游戏已达到输入历史记录上限。</string>
     <string name="game_menu">游戏菜单</string>
     <string name="close_game">退出游戏</string>
+    <string name="native_save_unavailable">没有可写入原作存档槽的游戏进度。</string>
+    <string name="native_save_failed">写入原作存档槽失败。</string>
+    <string name="native_load_unavailable">无法读取这个原作存档槽。</string>
 </resources>

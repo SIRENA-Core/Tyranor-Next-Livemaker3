@@ -27,4 +27,7 @@
     <string name="input_history_limit">This game has reached the input history limit.</string>
     <string name="game_menu">Game menu</string>
     <string name="close_game">Exit game</string>
+    <string name="native_save_unavailable">No gameplay position to store for the original save slot.</string>
+    <string name="native_save_failed">Could not write the original save slot.</string>
+    <string name="native_load_unavailable">Could not load this original save slot.</string>
 </resources>
