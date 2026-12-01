@@ -666,6 +666,48 @@ pub struct Vm {
     failed: bool,
 }
 
+/// A variable value supplied by the host, e.g. a decoded native `save.dat`
+/// snapshot. Arrays nest to mirror the engine's multi-dimensional storage.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImportedValue {
+    Int(i32),
+    Float(f64),
+    Flag(bool),
+    Str(String),
+    Array(Vec<ImportedValue>),
+}
+
+impl ImportedValue {
+    fn into_value(self) -> Value {
+        match self {
+            Self::Int(value) => Value::Int(value),
+            Self::Float(value) => Value::Float(value),
+            Self::Flag(value) => Value::Flag(value),
+            Self::Str(value) => Value::Str(value),
+            Self::Array(items) => Value::Array(Arc::new(
+                items.into_iter().map(ImportedValue::into_value).collect(),
+            )),
+        }
+    }
+}
+
+impl Vm {
+    /// Imports one global variable with the given engine kind (1 = int,
+    /// 2 = float, 3 = flag, 4 = string). Used to restore native save state.
+    pub fn import_variable(
+        &mut self,
+        name: &str,
+        kind: u8,
+        value: ImportedValue,
+    ) -> Result<(), ScriptError> {
+        if !(1..=4).contains(&kind) {
+            return Err(fail(format!("invalid variable kind {kind}")));
+        }
+        self.variables
+            .declare_scoped(name.to_owned(), kind, value.into_value(), 0)
+    }
+}
+
 impl Vm {
     /// Starts a fresh VM at an arbitrary chart script. Used by the developer
     /// `jump` command to inspect later-game maps without replaying the story.
@@ -681,6 +723,19 @@ impl Vm {
         init: Option<&str>,
         path: &str,
         line: u32,
+    ) -> Result<&Scene, ScriptError> {
+        self.start_at_target_with(init, path, line, &[])
+    }
+
+    /// Like [`Vm::start_at_target`], but imports host-supplied variable state
+    /// after the initialization chart runs (native save import). Imported
+    /// variables are globals, so the init chart cannot overwrite them.
+    pub fn start_at_target_with(
+        &mut self,
+        init: Option<&str>,
+        path: &str,
+        line: u32,
+        state: &[(String, u8, ImportedValue)],
     ) -> Result<&Scene, ScriptError> {
         let path = key(path).map_err(fail)?;
         // Drop all state produced by the normal entry point so the jump starts
@@ -709,6 +764,9 @@ impl Vm {
             self.frame = Frame::new(key(init).map_err(fail)?);
             let _ = self.resume();
             self.calls.clear();
+        }
+        for (name, kind, value) in state {
+            self.import_variable(name, *kind, value.clone())?;
         }
         let program = self.program(&path)?;
         let pc = if line == 0 {

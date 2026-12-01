@@ -189,6 +189,18 @@ pub(crate) fn sibling(path: &Path, extension: &str) -> Result<Option<std::path::
 
 impl Archive {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_internal(path, false)
+    }
+
+    /// Opens a container lazily like [`Archive::open`], but ignores members
+    /// whose names are not representable (the engine's `save.dat` stores
+    /// thumbnail members named `save:__savescr0.gal`). Read-only callers that
+    /// only need the valid members use this; every other path stays strict.
+    pub fn open_lenient(path: &Path) -> Result<Self> {
+        Self::open_internal(path, true)
+    }
+
+    fn open_internal(path: &Path, lenient: bool) -> Result<Self> {
         let ext = path.extension().unwrap_or_default();
         let index = if ext.eq_ignore_ascii_case("dat") {
             sibling(path, "ext")?
@@ -303,7 +315,12 @@ impl Archive {
             let size = offsets[i + 1]
                 .checked_sub(offset)
                 .ok_or("Unordered VF member offsets")?;
-            let index = key(&name)?;
+            let Ok(index) = key(&name) else {
+                if lenient {
+                    continue;
+                }
+                return Err(format!("Invalid VF member name: {name:?}"));
+            };
             if entries
                 .insert(
                     index,

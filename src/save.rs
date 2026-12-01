@@ -7,11 +7,18 @@
 //! `<game folder>/livemaker-saves/native/slot-<N>.json`. The interpreter only
 //! needs the caption for `GetSaveCaption`; everything else in the file belongs
 //! to the host store and is ignored here.
+//!
+//! The original engine additionally writes `save.dat`: a VF container whose
+//! `GAMESAVEDATA<n>` members hold a binary snapshot of every global variable.
+//! [`SaveArchive`] reads those members in place (read-only) and decodes the
+//! variable table so a host can inspect the slots or import their state.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use encoding_rs::SHIFT_JIS;
 use serde::Deserialize;
+use serde_json::{json, Value as Json};
 
 /// Highest slot number the bridge accepts. The game's slot menu enumerates 50
 /// rows (0-49); the bound is generous enough for other LiveNovel projects while
@@ -25,11 +32,496 @@ const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// Captions are short menu labels; an oversized value is treated as corrupt.
 const MAX_CAPTION_CHARS: usize = 4096;
 
+/// Prefix of the members that hold one native save slot inside `save.dat`.
+pub const SAVE_ENTRY_PREFIX: &str = "GAMESAVEDATA";
+/// Highest native slot number accepted from a `save.dat` member name.
+pub const MAX_NATIVE_SLOT: i32 = 9999;
+/// A `GAMESAVEDATA` member is a snapshot of the whole project state; anything
+/// much larger than the observed ~200 KiB is treated as corrupt.
+const MAX_SAVE_MEMBER_BYTES: usize = 16 * 1024 * 1024;
+/// The slot menu lists dozens of variables; the cap keeps a malformed member
+/// from demanding unbounded memory.
+const MAX_SAVE_VARIABLES: usize = 16_384;
+/// Variable names are short CP932 identifiers; longer strings cannot be names.
+const MAX_VARIABLE_NAME_BYTES: usize = 200;
+/// LiveMaker arrays support up to three dimensions (observed maximum is two).
+const MAX_ARRAY_RANK: u32 = 3;
+/// Element budget of one array; matches the interpreter's own allocation cap.
+const MAX_ARRAY_ELEMENTS: usize = 1_048_576;
+/// First word of every `GAMESAVEDATA` snapshot (engine save format version).
+const SAVE_HEADER_VERSION: u32 = 200;
+/// x87 80-bit extended-precision floats occupy ten bytes each.
+const EXTENDED_BYTES: usize = 10;
+
 #[derive(Deserialize)]
 struct NativeSlot {
     /// Host stores may grow extra fields; only the caption is read here.
     #[serde(default)]
     caption: Option<String>,
+}
+
+/// One typed value from a native save variable table.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SaveValue {
+    Int(i32),
+    Float(f64),
+    Flag(bool),
+    Str(String),
+}
+
+impl SaveValue {
+    /// JSON rendering: flags stay booleans so callers can tell them from ints.
+    pub fn to_json(&self) -> Json {
+        match self {
+            Self::Int(value) => json!(value),
+            Self::Float(value) => json!(value),
+            Self::Flag(value) => json!(value),
+            Self::Str(value) => json!(value),
+        }
+    }
+}
+
+/// One variable restored from a `GAMESAVEDATA` snapshot.
+#[derive(Clone, Debug)]
+pub struct SaveVariable {
+    /// CP932 variable name (the engine's variable identifier).
+    pub name: String,
+    /// Element kind: 1 = int, 2 = float, 3 = flag, 4 = string.
+    pub kind: u8,
+    /// 0 for scalars, 1..=3 for arrays.
+    pub rank: u32,
+    /// Declared dimension sizes for arrays (empty for scalars).
+    pub dims: Vec<u32>,
+    /// Number of stored values (`dims` multiplied out for arrays).
+    pub count: u32,
+    /// Values in row-major order.
+    pub values: Vec<SaveValue>,
+}
+
+impl SaveVariable {
+    /// True for a scalar (rank-0) variable.
+    pub fn is_scalar(&self) -> bool {
+        self.rank == 0
+    }
+}
+
+/// One decoded native save slot.
+#[derive(Clone, Debug)]
+pub struct SaveSlot {
+    pub slot: i32,
+    pub caption: String,
+    /// Script recorded in the snapshot header (the chart that issued GameSave).
+    pub script: String,
+    /// File offset of the decoded variable table inside the member.
+    pub table_offset: usize,
+    /// Global variable table, in snapshot order.
+    pub variables: Vec<SaveVariable>,
+}
+
+impl SaveSlot {
+    /// JSON description of the slot, including every decoded variable.
+    pub fn to_json(&self) -> Json {
+        let variables: Vec<Json> = self
+            .variables
+            .iter()
+            .map(|variable| {
+                json!({
+                    "name": variable.name,
+                    "kind": variable.kind,
+                    "rank": variable.rank,
+                    "dims": variable.dims,
+                    "count": variable.count,
+                    "values": variable.values.iter().map(SaveValue::to_json).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        json!({
+            "slot": self.slot,
+            "caption": self.caption,
+            "script": self.script,
+            "variable_table_offset": self.table_offset,
+            "variables": variables,
+        })
+    }
+
+    /// Value of a scalar string variable, or `None` when absent/not a string.
+    pub fn string(&self, name: &str) -> Option<&str> {
+        let variable = self.variables.iter().find(|item| item.name == name)?;
+        match variable.values.first() {
+            Some(SaveValue::Str(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Value of a scalar integer/flag variable, or `None` when absent.
+    pub fn integer(&self, name: &str) -> Option<i32> {
+        let variable = self.variables.iter().find(|item| item.name == name)?;
+        if !variable.is_scalar() {
+            return None;
+        }
+        match variable.values.first() {
+            Some(SaveValue::Int(value)) => Some(*value),
+            Some(SaveValue::Flag(value)) => Some(i32::from(*value)),
+            _ => None,
+        }
+    }
+}
+
+/// Read-only access to a native `save.dat` container.
+pub struct SaveArchive {
+    archive: crate::archive::Archive,
+}
+
+impl SaveArchive {
+    /// Opens a `save.dat` (or an EXE/appended container holding one).
+    pub fn open(path: &Path) -> crate::archive::Result<Self> {
+        Ok(Self {
+            archive: crate::archive::Archive::open_lenient(path)?,
+        })
+    }
+
+    /// Slot numbers present in the container, ascending.
+    pub fn slot_numbers(&mut self) -> Vec<i32> {
+        let mut slots: Vec<i32> = self
+            .archive
+            .entries()
+            .filter_map(|entry| native_slot_index(&entry.name))
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        slots
+    }
+
+    /// Captions of every slot the container stores (unreadable slots are empty).
+    pub fn captions(&mut self) -> Vec<(i32, String)> {
+        self.slot_numbers()
+            .into_iter()
+            .map(|slot| {
+                let caption = match self.read_member(slot) {
+                    Ok(bytes) => parse_header(&bytes).map(|header| header.0).unwrap_or_default(),
+                    Err(_) => String::new(),
+                };
+                (slot, caption)
+            })
+            .collect()
+    }
+
+    /// Reads and decodes one slot.
+    pub fn read_slot(&mut self, slot: i32) -> crate::archive::Result<SaveSlot> {
+        let bytes = self.read_member(slot)?;
+        let (caption, script) = parse_header(&bytes)?;
+        let (table_offset, variables) = parse_variable_table(&bytes)?;
+        Ok(SaveSlot {
+            slot,
+            caption,
+            script,
+            table_offset,
+            variables,
+        })
+    }
+
+    fn read_member(&mut self, slot: i32) -> crate::archive::Result<Vec<u8>> {
+        if !(0..=MAX_NATIVE_SLOT).contains(&slot) {
+            return Err(format!("Native save slot {slot} is out of range"));
+        }
+        let name = format!("{SAVE_ENTRY_PREFIX}{slot}");
+        let bytes = self
+            .archive
+            .read(&name)
+            .map_err(|error| format!("Native save slot {slot}: {error}"))?;
+        if bytes.len() > MAX_SAVE_MEMBER_BYTES {
+            return Err(format!("Native save slot {slot} is too large"));
+        }
+        Ok(bytes)
+    }
+}
+
+/// `Some(n)` when `name` is exactly `GAMESAVEDATA<n>` (ASCII case-insensitive).
+fn native_slot_index(name: &str) -> Option<i32> {
+    let upper = name.to_ascii_uppercase();
+    let rest = upper.strip_prefix(SAVE_ENTRY_PREFIX)?;
+    if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse()
+        .ok()
+        .filter(|slot| (0..=MAX_NATIVE_SLOT).contains(slot))
+}
+
+/// Decodes the fixed header: format version, caption and recorded script.
+fn parse_header(bytes: &[u8]) -> crate::archive::Result<(String, String)> {
+    let mut reader = Cursor::new(bytes);
+    let version = reader.u32()?;
+    if version != SAVE_HEADER_VERSION {
+        return Err(format!(
+            "Unsupported native save version {version} (expected {SAVE_HEADER_VERSION})"
+        ));
+    }
+    let caption = reader.string(MAX_CAPTION_CHARS)?;
+    let script = reader.string(MAX_CAPTION_CHARS)?;
+    Ok((caption, script))
+}
+
+/// Locates and decodes the global variable table, returning its byte offset.
+fn parse_variable_table(bytes: &[u8]) -> crate::archive::Result<(usize, Vec<SaveVariable>)> {
+    let header_end = header_end(bytes)?;
+    let mut best: Option<(usize, Vec<SaveVariable>)> = None;
+    let mut start = header_end;
+    while start + 8 < bytes.len() {
+        if let Some((variables, _end)) = parse_chain(bytes, start) {
+            if best
+                .as_ref()
+                .is_none_or(|(_, existing)| variables.len() > existing.len())
+            {
+                best = Some((start, variables));
+            }
+        }
+        start += 1;
+    }
+    best.ok_or_else(|| "Native save variable table was not found".to_owned())
+}
+
+/// Byte offset just past the caption/script header.
+fn header_end(bytes: &[u8]) -> crate::archive::Result<usize> {
+    let mut reader = Cursor::new(bytes);
+    reader.u32()?;
+    reader.string(MAX_CAPTION_CHARS)?;
+    reader.string(MAX_CAPTION_CHARS)?;
+    Ok(reader.offset)
+}
+
+/// Parses consecutive variable records starting at `start`.
+fn parse_chain(bytes: &[u8], start: usize) -> Option<(Vec<SaveVariable>, usize)> {
+    let mut offset = start;
+    let mut variables = Vec::new();
+    loop {
+        if variables.len() >= MAX_SAVE_VARIABLES {
+            break;
+        }
+        let Some((variable, next)) = parse_variable(bytes, offset) else {
+            break;
+        };
+        variables.push(variable);
+        offset = next;
+    }
+    (!variables.is_empty()).then_some((variables, offset))
+}
+
+/// Parses one variable record, or returns `None` when the bytes do not match.
+fn parse_variable(bytes: &[u8], start: usize) -> Option<(SaveVariable, usize)> {
+    let name_len = read_u32(bytes, start)? as usize;
+    if name_len == 0 || name_len > MAX_VARIABLE_NAME_BYTES {
+        return None;
+    }
+    let name_start = start.checked_add(4)?;
+    let name_end = name_start.checked_add(name_len)?;
+    let name_bytes = bytes.get(name_start..name_end)?;
+    if !valid_cp932_name(name_bytes) {
+        return None;
+    }
+    let name = SHIFT_JIS
+        .decode_without_bom_handling_and_without_replacement(name_bytes)?
+        .into_owned();
+    let mut offset = name_end;
+    let rank = read_u32(bytes, offset)?;
+    if rank > MAX_ARRAY_RANK {
+        return None;
+    }
+    offset += 4;
+    let mut dims = Vec::with_capacity(rank as usize);
+    for _ in 0..rank {
+        let dim = read_u32(bytes, offset)? as usize;
+        if dim == 0 || dim > MAX_ARRAY_ELEMENTS {
+            return None;
+        }
+        dims.push(dim as u32);
+        offset += 4;
+    }
+    let count = read_u32(bytes, offset)? as usize;
+    if count > MAX_ARRAY_ELEMENTS {
+        return None;
+    }
+    offset += 4;
+    if rank > 0 {
+        let expected: usize = dims.iter().map(|&dim| dim as usize).product();
+        if expected != count {
+            return None;
+        }
+    }
+    let mut fits = Vec::new();
+    for encoding in [
+        Encoding::Int,
+        Encoding::Flag,
+        Encoding::Float,
+        Encoding::Str,
+    ] {
+        if let Some((values, trailer)) = encoding.decode(bytes, offset, count) {
+            if let Some(kind) = trailer_kind(bytes, trailer) {
+                fits.push((encoding, values, trailer, kind));
+            }
+        }
+    }
+    // Prefer the encoding that agrees with the record trailer's type byte; the
+    // trailer disambiguates an empty string (four-byte zero length) from int 0.
+    // Arrays whose elements contain text are sometimes tagged with a numeric
+    // kind byte (the game stores string arrays as kind 2). Prefer a successful
+    // string decode when it yields non-empty text; fixed-size numeric layouts
+    // cannot contain CP932 text and therefore stay on the numeric branch.
+    let textual = fits.iter().find(|(encoding, values, _, _)| {
+        *encoding == Encoding::Str
+            && values
+                .iter()
+                .any(|value| matches!(value, SaveValue::Str(text) if !text.is_empty()))
+    });
+    let chosen = textual
+        .or_else(|| {
+            fits.iter()
+                .find(|(encoding, .., kind)| encoding.kind() == *kind)
+        })
+        .or_else(|| fits.first())?;
+    let (encoding, values, trailer, _kind) = chosen;
+    Some((
+        SaveVariable {
+            name,
+            kind: encoding.kind(),
+            rank,
+            dims,
+            count: count as u32,
+            values: values.clone(),
+        },
+        trailer + 8,
+    ))
+}
+
+/// True when `raw` is a plausible CP932 variable name: printable ASCII and
+/// well-formed double-byte pairs only. Lone half-width kana bytes are rejected
+/// because they never occur in identifiers and otherwise create false matches
+/// while scanning.
+fn valid_cp932_name(raw: &[u8]) -> bool {
+    let mut index = 0;
+    while index < raw.len() {
+        let byte = raw[index];
+        if (0x20..0x7f).contains(&byte) {
+            index += 1;
+            continue;
+        }
+        if (0x81..=0x9f).contains(&byte) || (0xe0..=0xfc).contains(&byte) {
+            let Some(&trail) = raw.get(index + 1) else {
+                return false;
+            };
+            if !((0x40..=0x7e).contains(&trail) || (0x80..=0xfc).contains(&trail)) {
+                return false;
+            }
+            index += 2;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// Value encodings observed in `GAMESAVEDATA` variable records.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Encoding {
+    Int,
+    Flag,
+    Float,
+    Str,
+}
+
+impl Encoding {
+    fn kind(self) -> u8 {
+        match self {
+            Self::Int => 1,
+            Self::Flag => 3,
+            Self::Float => 2,
+            Self::Str => 4,
+        }
+    }
+
+    /// Decodes `count` elements; returns the values and the trailer offset.
+    fn decode(self, bytes: &[u8], start: usize, count: usize) -> Option<(Vec<SaveValue>, usize)> {
+        let mut offset = start;
+        let mut values = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            let value = match self {
+                Self::Int => {
+                    let raw = bytes.get(offset..offset + 4)?;
+                    offset += 4;
+                    SaveValue::Int(i32::from_le_bytes(raw.try_into().ok()?))
+                }
+                Self::Flag => {
+                    let raw = *bytes.get(offset)?;
+                    offset += 1;
+                    SaveValue::Flag(raw != 0)
+                }
+                Self::Float => {
+                    let raw = bytes.get(offset..offset + EXTENDED_BYTES)?;
+                    offset += EXTENDED_BYTES;
+                    SaveValue::Float(extended80(raw)?)
+                }
+                Self::Str => {
+                    let length = read_u32(bytes, offset)? as usize;
+                    offset += 4;
+                    if length > MAX_ARRAY_ELEMENTS {
+                        return None;
+                    }
+                    let raw = bytes.get(offset..offset + length)?;
+                    offset += length;
+                    SaveValue::Str(
+                        SHIFT_JIS
+                            .decode_without_bom_handling_and_without_replacement(raw)?
+                            .into_owned(),
+                    )
+                }
+            };
+            values.push(value);
+        }
+        Some((values, offset))
+    }
+}
+
+/// Checks the 8-byte record trailer at `offset`:
+/// `u16 0, u32 0xffffffff, u8 0, u8 kind`. Returns `kind` when it matches.
+fn trailer_kind(bytes: &[u8], offset: usize) -> Option<u8> {
+    let trailer = bytes.get(offset..offset + 8)?;
+    if trailer[..2] != [0, 0] || trailer[2..6] != [0xff, 0xff, 0xff, 0xff] {
+        return None;
+    }
+    let kind = trailer[7];
+    (trailer[6] == 0 && (1..=4).contains(&kind)).then_some(kind)
+}
+
+/// Decodes an x87 80-bit extended-precision float (Turbo Pascal `Extended`).
+fn extended80(raw: &[u8]) -> Option<f64> {
+    if raw.len() != EXTENDED_BYTES {
+        return None;
+    }
+    let mantissa = u64::from_le_bytes(raw[..8].try_into().ok()?);
+    let exponent_bits = u16::from_le_bytes(raw[8..10].try_into().ok()?);
+    let negative = exponent_bits & 0x8000 != 0;
+    let exponent = i32::from(exponent_bits & 0x7fff);
+    if exponent == 0 && mantissa == 0 {
+        return Some(0.0);
+    }
+    if exponent == 0x7fff {
+        // Infinity / NaN: keep infinity, clamp NaN to zero so imported state
+        // stays replay-safe.
+        let value = if mantissa == 0x8000_0000_0000_0000 {
+            f64::INFINITY
+        } else {
+            0.0
+        };
+        return Some(if negative { -value } else { value });
+    }
+    let value = (mantissa as f64) * 2f64.powi(exponent - 16383 - 63);
+    Some(if negative { -value } else { value })
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
 }
 
 /// Path of slot `slot` below the game folder, or `None` for an invalid number.
@@ -72,6 +564,47 @@ fn parse_caption(bytes: &[u8]) -> String {
     slot.caption
         .filter(|caption| caption.chars().count() <= MAX_CAPTION_CHARS)
         .unwrap_or_default()
+}
+
+/// Byte cursor over one `GAMESAVEDATA` member.
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+
+    fn u32(&mut self) -> crate::archive::Result<u32> {
+        let raw = self
+            .bytes
+            .get(self.offset..self.offset + 4)
+            .ok_or("Truncated native save header")?;
+        self.offset += 4;
+        Ok(u32::from_le_bytes(raw.try_into().unwrap()))
+    }
+
+    /// Reads a `u32` byte length followed by CP932 text.
+    fn string(&mut self, max_chars: usize) -> crate::archive::Result<String> {
+        let length = self.u32()? as usize;
+        if length > MAX_SAVE_MEMBER_BYTES || length > max_chars.saturating_mul(8) {
+            return Err("Native save header string is too long".into());
+        }
+        let raw = self
+            .bytes
+            .get(self.offset..self.offset + length)
+            .ok_or("Truncated native save header string")?;
+        self.offset += length;
+        let text = SHIFT_JIS
+            .decode_without_bom_handling_and_without_replacement(raw)
+            .ok_or("Invalid CP932 in native save header")?;
+        if text.chars().count() > max_chars {
+            return Err("Native save header string is too long".into());
+        }
+        Ok(text.into_owned())
+    }
 }
 
 #[cfg(test)]
@@ -144,5 +677,326 @@ mod tests {
         );
         assert!(slot_path(folder, -1).is_none());
         assert!(slot_path(folder, MAX_SLOT + 1).is_none());
+    }
+
+    // ---- native save.dat decoding -----------------------------------------
+
+    fn push_cp932_string(bytes: &mut Vec<u8>, text: &str) {
+        let (raw, _, _) = SHIFT_JIS.encode(text);
+        bytes.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&raw);
+    }
+
+    /// Builds one `GAMESAVEDATA` member from a caption/script and raw records.
+    fn synthetic_member(caption: &str, script: &str, records: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&SAVE_HEADER_VERSION.to_le_bytes());
+        push_cp932_string(&mut bytes, caption);
+        push_cp932_string(&mut bytes, script);
+        // Padding between the header and the table must not confuse the scan.
+        bytes.extend_from_slice(&[0u8; 11]);
+        for record in records {
+            bytes.extend_from_slice(record);
+        }
+        bytes
+    }
+
+    fn record(name: &str, rank: u32, dims: &[u32], kind: u8, values: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        push_cp932_string(&mut bytes, name);
+        bytes.extend_from_slice(&rank.to_le_bytes());
+        for &dim in dims {
+            bytes.extend_from_slice(&dim.to_le_bytes());
+        }
+        bytes.extend_from_slice(&(values.len() as u32).to_le_bytes());
+        for value in values {
+            bytes.extend_from_slice(value);
+        }
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        bytes.push(0);
+        bytes.push(kind);
+        bytes
+    }
+
+    fn int_value(value: i32) -> Vec<u8> {
+        value.to_le_bytes().to_vec()
+    }
+
+    fn extended80_value(value: f64) -> Vec<u8> {
+        // Encode a finite f64 as the x87 80-bit extended form the engine wrote:
+        // a 64-bit mantissa with the explicit integer bit and a biased exponent.
+        if value == 0.0 {
+            return vec![0u8; EXTENDED_BYTES];
+        }
+        let negative = value.is_sign_negative();
+        let mut magnitude = value.abs();
+        let mut exponent = 0i32;
+        while magnitude >= 2.0 {
+            magnitude *= 0.5;
+            exponent += 1;
+        }
+        while magnitude < 1.0 {
+            magnitude *= 2.0;
+            exponent -= 1;
+        }
+        let mantissa = (magnitude * 2f64.powi(63)) as u64;
+        let mut raw = mantissa.to_le_bytes().to_vec();
+        let biased = (exponent + 16383) as u16;
+        raw.extend_from_slice(&(biased | if negative { 0x8000 } else { 0 }).to_le_bytes());
+        raw
+    }
+
+    fn string_value(text: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        push_cp932_string(&mut bytes, text);
+        bytes
+    }
+
+    #[test]
+    fn decodes_scalars_arrays_and_mixed_kinds() {
+        let member = synthetic_member(
+            "49. 17/06/11 11:33  LV11 艾斯",
+            "ノベルシステム\\システムメニュー\\セーブ.lsb",
+            &[
+                record("LV", 0, &[], 1, &[int_value(11)]),
+                record("HP", 0, &[], 1, &[int_value(23)]),
+                record("実数A", 0, &[], 2, &[extended80_value(20.0)]),
+                record("既読", 0, &[], 3, &[vec![1]]),
+                record("主人公名前", 0, &[], 4, &[string_value("菲娜")]),
+                record(
+                    "迷宮AQ",
+                    2,
+                    &[3, 2],
+                    1,
+                    &[
+                        int_value(1),
+                        int_value(0),
+                        int_value(2),
+                        int_value(4),
+                        int_value(0),
+                        int_value(7),
+                    ],
+                ),
+                record("フラグ列", 1, &[3], 3, &[vec![1], vec![0], vec![1]]),
+                record(
+                    "名前列",
+                    1,
+                    &[2],
+                    4,
+                    &[string_value("あ"), string_value("い")],
+                ),
+            ],
+        );
+        let (caption, script) = parse_header(&member).unwrap();
+        assert_eq!(caption, "49. 17/06/11 11:33  LV11 艾斯");
+        assert_eq!(script, "ノベルシステム\\システムメニュー\\セーブ.lsb");
+        let (offset, variables) = parse_variable_table(&member).unwrap();
+        assert!(offset > script.len());
+        let slot = SaveSlot {
+            slot: 7,
+            caption,
+            script,
+            table_offset: offset,
+            variables,
+        };
+        assert_eq!(slot.variables.len(), 8);
+        assert_eq!(slot.integer("LV"), Some(11));
+        assert_eq!(slot.integer("HP"), Some(23));
+        let float = &slot.variables[2];
+        assert_eq!(float.kind, 2);
+        assert_eq!(float.values, vec![SaveValue::Float(20.0)]);
+        assert_eq!(slot.variables[3].values, vec![SaveValue::Flag(true)]);
+        assert_eq!(slot.string("主人公名前"), Some("菲娜"));
+        let array = &slot.variables[5];
+        assert_eq!(array.rank, 2);
+        assert_eq!(array.dims, vec![3, 2]);
+        assert_eq!(array.count, 6);
+        assert_eq!(array.values[5], SaveValue::Int(7));
+        assert_eq!(
+            slot.variables[6].values,
+            vec![
+                SaveValue::Flag(true),
+                SaveValue::Flag(false),
+                SaveValue::Flag(true)
+            ]
+        );
+        assert_eq!(
+            slot.variables[7].values,
+            vec![SaveValue::Str("あ".into()), SaveValue::Str("い".into())]
+        );
+        // Every value is exported to JSON.
+        let json = slot.to_json();
+        assert_eq!(json["slot"], 7);
+        assert_eq!(json["variables"][0]["values"][0], 11);
+        assert_eq!(json["variables"][4]["values"][0], "菲娜");
+    }
+
+    #[test]
+    fn empty_strings_are_not_mistaken_for_int_zero() {
+        let member = synthetic_member(
+            "caption",
+            "script.lsb",
+            &[
+                record("文字列A", 0, &[], 4, &[string_value("")]),
+                record("整数A", 0, &[], 1, &[int_value(0)]),
+            ],
+        );
+        let (_, variables) = parse_variable_table(&member).unwrap();
+        assert_eq!(variables.len(), 2);
+        assert_eq!(variables[0].kind, 4);
+        assert_eq!(variables[0].values, vec![SaveValue::Str(String::new())]);
+        assert_eq!(variables[1].kind, 1);
+        assert_eq!(variables[1].values, vec![SaveValue::Int(0)]);
+    }
+
+    #[test]
+    fn malformed_members_are_rejected_without_panicking() {
+        assert!(parse_header(&[]).is_err());
+        assert!(parse_header(&SAVE_HEADER_VERSION.to_le_bytes()).is_err());
+        let mut bad_version = SAVE_HEADER_VERSION.to_le_bytes().to_vec();
+        bad_version[0] = 7;
+        assert!(parse_header(&bad_version).is_err());
+
+        // A member with a valid header but no table fails cleanly.
+        let empty = synthetic_member("caption", "script", &[]);
+        assert!(parse_variable_table(&empty).is_err());
+
+        // Truncated members never panic.
+        let full = synthetic_member(
+            "caption",
+            "script",
+            &[record("LV", 0, &[], 1, &[int_value(11)])],
+        );
+        for length in 0..full.len() {
+            let _ = parse_header(&full[..length]);
+            let _ = parse_variable_table(&full[..length]);
+        }
+
+        // A dimension product that disagrees with the element count is rejected.
+        let mut wrong = Vec::new();
+        push_cp932_string(&mut wrong, "bad");
+        wrong.extend_from_slice(&2u32.to_le_bytes());
+        wrong.extend_from_slice(&3u32.to_le_bytes());
+        wrong.extend_from_slice(&4u32.to_le_bytes());
+        wrong.extend_from_slice(&2u32.to_le_bytes()); // 3*4 != 2
+        assert!(parse_variable(&wrong, 0).is_none());
+    }
+
+    #[test]
+    fn extended80_matches_reference_values() {
+        assert_eq!(extended80(&extended80_value(0.0)).unwrap(), 0.0);
+        assert_eq!(extended80(&extended80_value(20.0)).unwrap(), 20.0);
+        assert_eq!(extended80(&extended80_value(2.5)).unwrap(), 2.5);
+        assert_eq!(extended80(&extended80_value(-3.25)).unwrap(), -3.25);
+        // The engine's bytes for 100.0, observed in a real slot (HP割合).
+        let observed = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc8, 0x05, 0x40];
+        assert_eq!(extended80(&observed).unwrap(), 100.0);
+        assert!(extended80(&[0; 4]).is_none());
+    }
+
+    #[test]
+    fn slot_member_names_are_strict() {
+        assert_eq!(native_slot_index("GAMESAVEDATA0"), Some(0));
+        assert_eq!(native_slot_index("GAMESAVEDATA49"), Some(49));
+        assert_eq!(native_slot_index("gamesavedata49"), Some(49));
+        assert_eq!(native_slot_index("GAMESAVEDATA"), None);
+        assert_eq!(native_slot_index("GAMESAVEDATAx"), None);
+        assert_eq!(native_slot_index("GAMESAVEDATA-1"), None);
+        assert_eq!(native_slot_index("STATUSSAVEDATA1"), None);
+        assert_eq!(native_slot_index("save:__savescr0.gal"), None);
+    }
+
+    /// Builds a minimal stored-only VF container (version 100) with one member.
+    fn build_vf(members: &[(&str, &[u8])]) -> Vec<u8> {
+        const SEED: u32 = 0x75d6_ee39;
+        fn next_key(state: &mut u32) -> u32 {
+            *state = state.wrapping_mul(5).wrapping_add(SEED);
+            *state
+        }
+        let mut names = Vec::new();
+        let mut header = Vec::new();
+        header.extend_from_slice(b"vf");
+        header.extend_from_slice(&100u32.to_le_bytes());
+        header.extend_from_slice(&(members.len() as u32).to_le_bytes());
+        let mut name_key = 0;
+        for (name, _) in members {
+            let raw = SHIFT_JIS.encode(name).0;
+            names.push(raw.len());
+            header.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            for byte in raw.iter() {
+                header.push(byte ^ (next_key(&mut name_key) as u8));
+            }
+        }
+        // Directory end depends only on the entry count, so offsets can be
+        // computed before writing the offset table.
+        let directory_size = header.len() + (members.len() + 1) * 8 + members.len() * 10;
+        let mut offsets = Vec::new();
+        let mut cursor = directory_size;
+        for (_, payload) in members {
+            offsets.push(cursor);
+            cursor += payload.len();
+        }
+        offsets.push(cursor);
+        let mut offset_key = 0;
+        for offset in offsets {
+            let mask = next_key(&mut offset_key);
+            header.extend_from_slice(&((offset as u32) ^ mask).to_le_bytes());
+            header.extend_from_slice(&0u32.to_le_bytes());
+        }
+        for _ in members {
+            header.push(1); // stored, not compressed
+        }
+        header.extend_from_slice(&vec![0u8; members.len() * 8]);
+        for _ in members {
+            header.push(0); // flag
+        }
+        assert_eq!(header.len(), directory_size);
+        for (_, payload) in members {
+            header.extend_from_slice(payload);
+        }
+        header
+    }
+
+    #[test]
+    fn reads_slots_from_a_vf_save_container() {
+        let first = synthetic_member(
+            "01. 17/03/11 08:43  LV1 精霊域",
+            "ノベルシステム\\システムメニュー\\セーブ.lsb",
+            &[record("LV", 0, &[], 1, &[int_value(1)])],
+        );
+        let second = synthetic_member(
+            "49. 17/06/11 11:33  LV11 艾斯",
+            "ノベルシステム\\システムメニュー\\セーブ.lsb",
+            &[
+                record("LV", 0, &[], 1, &[int_value(11)]),
+                record("所持金", 0, &[], 1, &[int_value(2482)]),
+            ],
+        );
+        let container = build_vf(&[
+            ("GAMESAVEDATA0", &first),
+            ("GAMESAVEDATA1", &second),
+            ("STATUSSAVEDATA", b"noise"),
+        ]);
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "livemaker-save-container-{}-{unique}.dat",
+            std::process::id()
+        ));
+        fs::write(&path, &container).unwrap();
+        let mut archive = SaveArchive::open(&path).unwrap();
+        assert_eq!(archive.slot_numbers(), vec![0, 1]);
+        let captions = archive.captions();
+        assert_eq!(captions[0].1, "01. 17/03/11 08:43  LV1 精霊域");
+        assert_eq!(captions[1].1, "49. 17/06/11 11:33  LV11 艾斯");
+        let slot = archive.read_slot(1).unwrap();
+        assert_eq!(slot.slot, 1);
+        assert_eq!(slot.integer("LV"), Some(11));
+        assert_eq!(slot.integer("所持金"), Some(2482));
+        assert!(archive.read_slot(2).is_err());
+        fs::remove_file(&path).unwrap();
     }
 }
