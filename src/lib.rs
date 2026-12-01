@@ -222,6 +222,21 @@ pub fn save_state(slot: &save::SaveSlot) -> Vec<(String, u8, script::ImportedVal
     slot.variables
         .iter()
         .map(|variable| {
+            // `CGBASEDIR` is an empty string in the original engine, but an empty
+            // string and integer 0 share the same 4-byte body in GAMESAVEDATA.
+            // Importing it as int 0 makes CREATECG prepend "0" to every artwork
+            // path (`CGBASEDIR ++ source`), which breaks shop/map backgrounds.
+            if variable.name == "CGBASEDIR"
+                && variable.rank == 0
+                && variable.kind == 1
+                && matches!(variable.values.first(), Some(save::SaveValue::Int(0)))
+            {
+                return (
+                    variable.name.clone(),
+                    4,
+                    script::ImportedValue::Str(String::new()),
+                );
+            }
             let value = import_value(&variable.values, &variable.dims, variable.rank as usize);
             (variable.name.clone(), variable.kind, value)
         })
