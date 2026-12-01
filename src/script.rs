@@ -671,6 +671,23 @@ impl Vm {
     /// `jump` command to inspect later-game maps without replaying the story.
     pub fn start_at(&mut self, path: &str) -> Result<&Scene, ScriptError> {
         let path = key(path).map_err(fail)?;
+        // Drop all state produced by the normal entry point so the jump starts
+        // from a clean scene instead of inheriting the title menu's choices.
+        self.scene = Scene::default();
+        self.objects.clear();
+        self.menus.clear();
+        self.presented_menu = None;
+        self.presented_text_input = None;
+        self.presented_buttons = None;
+        self.timers.clear();
+        self.motions.clear();
+        self.audio = Audio::default();
+        self.warnings.clear();
+        self.pending_captures.clear();
+        self.pending_copies.clear();
+        self.pending_saves.clear();
+        self.pending_loads.clear();
+        self.history_count = 0;
         self.calls.clear();
         self.frame = Frame::new(path);
         self.started = true;
