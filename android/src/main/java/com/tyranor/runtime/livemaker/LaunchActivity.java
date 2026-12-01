@@ -49,6 +49,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.Iterator;
@@ -78,6 +79,8 @@ public final class LaunchActivity extends Activity {
     private static final String PREFERRED_FONT = "msgothicm_0.ttf";
     /** A game font is a few MB; anything far larger is unrelated data, not a text typeface. */
     private static final long FONT_SIZE_LIMIT = 64L * 1024 * 1024;
+    /** Default chart target for the debug native-save import menu (ノズ村 map). */
+    private static final String DEFAULT_NATIVE_TARGET = "00000FDC.lsb:7";
     /**
      * Process-wide single-entry cache so relaunching the same game does not re-parse its font.
      * Only touched from the UI thread (the scene content is decoded on the worker afterwards).
@@ -123,6 +126,8 @@ public final class LaunchActivity extends Activity {
     private ScrollView scroll;
     private LinearLayout panel;
     private boolean loading;
+    /** True after a native save import; enables the choice tap-target debug log. */
+    private boolean nativeImportActive;
 
     @Override
     public void onCreate(Bundle state) {
@@ -834,6 +839,7 @@ public final class LaunchActivity extends Activity {
         panel.removeAllViews();
         scroll.setVisibility(View.GONE);
         artwork.show(stage, canAdvance, baseEligible);
+        if (nativeImportActive) artwork.logChoices();
         if (stage.missingBackground && !Objects.equals(missingArtwork, frame.backgroundPath)) {
             missingArtwork = frame.backgroundPath;
             Toast.makeText(this, getString(R.string.background_unavailable, frame.backgroundPath),
@@ -1044,11 +1050,14 @@ public final class LaunchActivity extends Activity {
                 .setEnabled(ready && currentScene != null);
         popup.getMenu().add(0, R.string.load_progress, 1, R.string.load_progress)
                 .setEnabled(ready && hasStorageAccess());
-        popup.getMenu().add(0, R.string.close_game, 2, R.string.close_game);
+        popup.getMenu().add(0, R.string.native_import, 2, R.string.native_import)
+                .setEnabled(ready && hasStorageAccess());
+        popup.getMenu().add(0, R.string.close_game, 3, R.string.close_game);
         popup.setOnMenuItemClickListener(item -> {
             int id = item.getItemId();
             if (id == R.string.save_progress) chooseSlot(true);
             else if (id == R.string.load_progress) chooseSlot(false);
+            else if (id == R.string.native_import) importNativeSave();
             else if (id == R.string.close_game) finish();
             return true;
         });
@@ -1065,6 +1074,188 @@ public final class LaunchActivity extends Activity {
             }
         });
         popup.show();
+    }
+
+    /**
+     * Debug-only entry point: imports a native (original engine) {@code save.dat}
+     * slot and continues the game from a chosen chart. The normal launch, save
+     * and load paths are untouched; failures only log and toast.
+     */
+    private void importNativeSave() {
+        if (folder == null || loading || checkpointBusy) return;
+        final List<File> saves = new ArrayList<>();
+        File direct = new File(folder, "save.dat");
+        File backup = new File(folder, "全CG存档/save.dat");
+        if (direct.isFile()) saves.add(direct);
+        if (backup.isFile() && !backup.equals(direct)) saves.add(backup);
+        if (saves.isEmpty()) {
+            Log.w(TAG, "No native save.dat in " + folder);
+            Toast.makeText(this, R.string.native_import_missing, Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (saves.size() == 1) {
+            inspectNativeSave(saves.get(0));
+            return;
+        }
+        String[] labels = new String[saves.size()];
+        for (int index = 0; index < labels.length; index++) labels[index] = saves.get(index).getPath();
+        new AlertDialog.Builder(this).setTitle(R.string.native_import_choose)
+                .setItems(labels, (dialog, index) -> inspectNativeSave(saves.get(index)))
+                .setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    /** Decodes the slot captions off the UI thread, then shows the slot list. */
+    private void inspectNativeSave(File save) {
+        byte[] folderPath = scenePath();
+        byte[] savePath = save.getPath().getBytes(StandardCharsets.UTF_8);
+        checkpointTask(() -> {
+            JSONArray slots = null;
+            try {
+                slots = nativeSaveSlots(folderPath, savePath);
+            } catch (Throwable error) {
+                Log.w(TAG, "Unable to inspect native save " + save, error);
+            }
+            JSONArray result = slots;
+            return () -> {
+                if (result == null) {
+                    Toast.makeText(this, R.string.native_import_failed, Toast.LENGTH_LONG).show();
+                } else if (result.length() == 0) {
+                    Toast.makeText(this, R.string.native_import_empty, Toast.LENGTH_LONG).show();
+                } else {
+                    try {
+                        showNativeSlots(save, result);
+                    } catch (Throwable error) {
+                        Log.w(TAG, "Unable to list native save slots", error);
+                        Toast.makeText(this, R.string.native_import_failed,
+                                Toast.LENGTH_LONG).show();
+                    }
+                }
+            };
+        });
+    }
+
+    /** Native slots with their original caption; newest (highest) slot first. */
+    private static JSONArray nativeSaveSlots(byte[] folderPath, byte[] savePath)
+            throws JSONException, IOException {
+        byte[] payload = NativeScene.inspectSave(folderPath, savePath);
+        if (payload == null) throw new IOException("Missing native save response");
+        JSONObject json = new JSONObject(new String(payload, StandardCharsets.UTF_8));
+        if (json.has("error")) throw new IOException(json.getString("error"));
+        return json.getJSONArray("slots");
+    }
+
+    private void showNativeSlots(File save, JSONArray slots) throws JSONException {
+        // The original menu numbers slots 0..49; the highest is the most recent.
+        // Listing it first keeps the likely target visible without scrolling.
+        Integer[] order = new Integer[slots.length()];
+        final int[] numbers = new int[slots.length()];
+        for (int index = 0; index < slots.length(); index++) {
+            order[index] = index;
+            numbers[index] = slots.getJSONObject(index).getInt("slot");
+        }
+        Arrays.sort(order, (first, second) -> Integer.compare(numbers[second], numbers[first]));
+        String[] labels = new String[slots.length()];
+        for (int position = 0; position < labels.length; position++) {
+            JSONObject item = slots.getJSONObject(order[position]);
+            String caption = item.optString("caption", "");
+            labels[position] = getString(R.string.native_import_slot, numbers[order[position]],
+                    caption.isEmpty() ? getString(R.string.empty_slot) : caption);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(getString(R.string.native_import) + " · " + save.getName())
+                .setItems(labels,
+                        (dialog, position) -> promptNativeTarget(save, numbers[order[position]]))
+                .setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    private void promptNativeTarget(File save, int slot) {
+        if (folder == null || loading || checkpointBusy) return;
+        EditText target = new EditText(this);
+        target.setSingleLine();
+        target.setText(DEFAULT_NATIVE_TARGET);
+        target.setSelection(target.length());
+        target.setRawInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        FrameLayout frame = new FrameLayout(this);
+        frame.setPadding(dp(20), dp(8), dp(20), 0);
+        frame.addView(target, new FrameLayout.LayoutParams(-1, -2));
+        new AlertDialog.Builder(this)
+                .setTitle(getString(R.string.native_import_target) + " · " + slot)
+                .setView(frame)
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
+                    String script = target.getText().toString().trim();
+                    if (script.isEmpty()) {
+                        Toast.makeText(this, R.string.native_import_failed, Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    startNativeImport(save, slot, script);
+                })
+                .setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    /**
+     * Runs the native import on the worker, then displays the returned scene
+     * through the same pipeline as evaluate: {@code Scene.fromPayload} and
+     * {@link #displayScene}. Later taps replay from the imported position.
+     */
+    private void startNativeImport(File save, int slot, String script) {
+        if (folder == null || isFinishing()) return;
+        cancelPending();
+        long token = generation;
+        byte[] folderPath = scenePath();
+        byte[] savePath = save.getPath().getBytes(StandardCharsets.UTF_8);
+        byte[] target = script.getBytes(StandardCharsets.UTF_8);
+        loading = true;
+        setControlsEnabled(false);
+        showMessage(getString(R.string.native_import_loading, slot));
+        pending = worker.submit(() -> {
+            Scene imported = null;
+            try {
+                imported = Scene.fromPayload(NativeScene.jumpSave(folderPath, savePath, slot, target));
+            } catch (Throwable error) {
+                Log.w(TAG, "Unable to import native save slot " + slot, error);
+            }
+            Scene result = imported;
+            try {
+                runOnUiThread(() -> applyNativeImport(token, slot, result));
+            } catch (Throwable error) {
+                Log.w(TAG, "Unable to deliver native save import", error);
+                main.post(() -> failLoad(token, getString(R.string.native_import_failed)));
+            }
+        });
+    }
+
+    private void applyNativeImport(long token, int slot, Scene scene) {
+        if (token != generation || isFinishing()) return;
+        pending = null;
+        if (scene == null || scene.error != null) {
+            loading = false;
+            setControlsEnabled(true);
+            resetSceneAudio(false);
+            showScene(scene != null ? scene : Scene.error(getString(R.string.native_import_failed)), null);
+            return;
+        }
+        try {
+            clearTextInput();
+            resetSceneAudio(true);
+            clearBaseline();
+            // The native side made the imported position the empty-history
+            // origin, so later taps replay from it through the normal path.
+            history = InputHistory.EMPTY;
+            nativeImportActive = true;
+            timedIndex = 0;
+            timedRemaining = -1;
+            Toast.makeText(this, getString(R.string.native_import_loaded, slot), Toast.LENGTH_SHORT).show();
+            if (scene.timedFrames.length > 0) {
+                beginTimedPlayback(scene, 0);
+            } else {
+                displayScene(token, scenePath(), scene);
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "Unable to display native save slot " + slot, error);
+            loading = false;
+            setControlsEnabled(true);
+            showScene(Scene.error(getString(R.string.native_import_failed)), null);
+        }
     }
 
     private void chooseSlot(boolean writing) {
@@ -1382,7 +1573,11 @@ public final class LaunchActivity extends Activity {
         }
 
         static Scene load(byte[] folder, InputHistory history) throws JSONException {
-            byte[] payload = NativeScene.evaluate(folder, history.bytes());
+            return fromPayload(NativeScene.evaluate(folder, history.bytes()));
+        }
+
+        /** Decodes the JSON produced by evaluate or jumpSave (null = failure). */
+        static Scene fromPayload(byte[] payload) throws JSONException {
             if (payload == null) {
                 throw new JSONException("Missing native scene response");
             }

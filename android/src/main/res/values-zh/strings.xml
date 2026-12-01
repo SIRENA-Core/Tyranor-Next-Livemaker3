@@ -30,4 +30,13 @@
     <string name="native_save_unavailable">没有可写入原作存档槽的游戏进度。</string>
     <string name="native_save_failed">写入原作存档槽失败。</string>
     <string name="native_load_unavailable">无法读取这个原作存档槽。</string>
+    <string name="native_import">原生存档导入（调试）</string>
+    <string name="native_import_missing">游戏文件夹中未找到原生存档 save.dat。</string>
+    <string name="native_import_choose">选择 save.dat</string>
+    <string name="native_import_slot">槽 %1$d · %2$s</string>
+    <string name="native_import_target">目标脚本（script.lsb:LINE）</string>
+    <string name="native_import_loading">正在导入原作存档槽 %1$d…</string>
+    <string name="native_import_loaded">已导入原作存档槽 %1$d</string>
+    <string name="native_import_empty">这个原生存档没有可用的槽位。</string>
+    <string name="native_import_failed">无法导入这个原生存档。</string>
 </resources>
