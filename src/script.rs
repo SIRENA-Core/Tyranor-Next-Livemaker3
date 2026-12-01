@@ -667,6 +667,19 @@ pub struct Vm {
 }
 
 impl Vm {
+    /// Starts a fresh VM at an arbitrary chart script. Used by the developer
+    /// `jump` command to inspect later-game maps without replaying the story.
+    pub fn start_at(&mut self, path: &str) -> Result<&Scene, ScriptError> {
+        let path = key(path).map_err(fail)?;
+        self.calls.clear();
+        self.frame = Frame::new(path);
+        self.started = true;
+        self.input_pending = false;
+        self.idle_poll = None;
+        self.failed = false;
+        self.resume()
+    }
+
     pub fn new(entry: &str) -> Result<Self, ScriptError> {
         let entry = key(entry).map_err(fail)?;
         let mut variables = Variables::default();

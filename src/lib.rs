@@ -127,6 +127,14 @@ impl GameSession {
         }
     }
 
+    /// Restarts the interpreter at an arbitrary script; developer/testing aid.
+    pub fn jump_to(&mut self, script: &str) -> Result<&script::Scene> {
+        let scene = self.vm.start_at(script).map_err(|e| e.to_string())?;
+        self.scene = scene.clone();
+        self.set_project_metadata();
+        Ok(&self.scene)
+    }
+
     pub fn scene(&self) -> &script::Scene {
         &self.scene
     }

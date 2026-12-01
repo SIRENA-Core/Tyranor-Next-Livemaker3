@@ -5,7 +5,7 @@ use std::path::Path;
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_default();
-    let usage = "Usage: livemaker-runtime list GAME | eval GAME [next|CHOICE|JSON ...] | play GAME";
+    let usage = "Usage: livemaker-runtime list GAME | eval GAME [next|CHOICE|JSON ...] | jump GAME SCRIPT [next|CHOICE|JSON ...] | play GAME";
     let path = args.next().ok_or(usage)?;
     let path = Path::new(&path);
     let file = if path.is_dir() {
@@ -22,6 +22,23 @@ fn run() -> Result<(), String> {
         }
         "eval" => {
             let mut session = GameSession::open(&mut archive)?;
+            for arg in args {
+                let input = if arg == "next" {
+                    Input::Button(-1)
+                } else {
+                    serde_json::from_str(&arg).map_err(|e| e.to_string())?
+                };
+                session.step(&input)?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string(session.scene()).map_err(|e| e.to_string())?
+            );
+        }
+        "jump" => {
+            let script = args.next().ok_or(usage)?;
+            let mut session = GameSession::open(&mut archive)?;
+            session.jump_to(&script)?;
             for arg in args {
                 let input = if arg == "next" {
                     Input::Button(-1)
