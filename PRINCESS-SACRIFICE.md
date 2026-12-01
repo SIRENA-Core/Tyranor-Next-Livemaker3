@@ -17,7 +17,7 @@
 
 ## 兼容性改动
 
-0.8.0–0.8.8 为运行该作补齐了以下能力：
+0.8.0–0.9.0 为运行该作补齐了以下能力：
 
 - LiveMaker Pro 加密封包读取：TScramble PRNG、分块重排、加密 + zlib 组合。
 - TpWord 100–105 解析：102 版没有 condition 字段，也没有 conditions/links 表；图片字形的 hover/margin 字段按版本读取。
@@ -26,6 +26,7 @@
 - 声明变量时按 LiveNovel 的变体语义宽松转换（例如 `VarNew __y 1 "T"` 不再中止）。
 - 空菜单容错：Android 上没有 MIDI 设备时，游戏生成的空设备列表菜单不再让场景失败。
 - Android 外部字体：启动时从游戏目录加载 `MSGothicM_0.ttf`（或目录内第一个 TTF/OTF），用于对白、选项、菜单和回退文本；缺失或损坏时回退系统字体。
+- 商店/城镇：通过 `inspect-save`/`jump-save` 导入玩家提供的原生 `save.dat` 后期槽位，直接进入ノズ村并完成商店买卖验证（购买「药草」、金钱 2482→2462 G）。
 - 战斗/深层流程：未声明变量按空值返回并记录警告；TpWord 动态变量名/下标、输入轮询和定时帧预算按游戏行为处理。
 - 角色名库：实现 `DBDirectGetStr/Int/Float/Bool`（及 Set）直访与 TpWord 动态名字表达式，`DB名前代替` 查询出的「海伦司祭」「菲娜」等名字正常显示。
 - `SaveScreen`/`CopyFile` 虚拟截图：抓取上一帧已显示画面为 Bitmap，支持 `mem:`/`save:`/`runimage\` 资源名；`save:` 截图以 PNG 持久化到 `livemaker-saves/native-assets/`，用于存档缩略图。
