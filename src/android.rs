@@ -2,7 +2,10 @@ use crate::{archive::Archive, find_game, replay::ReplayCache, Input};
 use jni::objects::{JByteArray, JClass};
 use jni::sys::jbyteArray;
 use jni::JNIEnv;
-use std::{path::Path, sync::Mutex};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 static REPLAY: Mutex<ReplayCache> = Mutex::new(ReplayCache::new());
 
@@ -18,10 +21,51 @@ fn game(env: &JNIEnv, folder: &JByteArray) -> Result<Archive, String> {
     Archive::open(&find_game(Path::new(&utf8(env, folder)?))?)
 }
 
+/// Resolves the native `save.dat` to read. An explicit absolute path wins;
+/// otherwise the two locations the original game writes are probed.
+fn save_file(env: &JNIEnv, folder: &JByteArray, save: &JByteArray) -> Result<PathBuf, String> {
+    let supplied = utf8(env, save)?;
+    if !supplied.trim().is_empty() {
+        let path = PathBuf::from(supplied.trim());
+        if !path.is_absolute() {
+            return Err("Save path must be absolute".into());
+        }
+        return Ok(path);
+    }
+    let folder = PathBuf::from(utf8(env, folder)?);
+    for name in ["save.dat", "全CG存档/save.dat"] {
+        let candidate = folder.join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err("No save.dat in the game folder".into())
+}
+
+/// Serializes a scene exactly like [`NativeScene.evaluate`] does, so the host
+/// can feed it through the same Java scene pipeline.
+fn scene_bytes(scene: &crate::script::Scene, revision: u64) -> Result<Vec<u8>, String> {
+    #[derive(serde::Serialize)]
+    struct Response<'s> {
+        #[serde(flatten)]
+        scene: &'s crate::script::Scene,
+        archive_revision: String,
+    }
+    serde_json::to_vec(&Response {
+        scene,
+        archive_revision: revision.to_string(),
+    })
+    .map_err(|e| e.to_string())
+}
+
 fn response(env: &JNIEnv, bytes: &[u8]) -> jbyteArray {
     env.byte_array_from_slice(bytes)
         .map(|b| b.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+fn error_bytes(error: String) -> Vec<u8> {
+    serde_json::json!({"error": error}).to_string().into_bytes()
 }
 
 #[no_mangle]
@@ -43,19 +87,72 @@ pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_evaluate(
         let path = find_game(Path::new(&utf8(&env, &folder)?))?;
         let mut replay = REPLAY.lock().map_err(|_| "Unavailable game session")?;
         let (scene, revision) = replay.evaluate(&path, inputs)?;
-        #[derive(serde::Serialize)]
-        struct Response<'s> {
-            #[serde(flatten)]
-            scene: &'s crate::script::Scene,
-            archive_revision: String,
-        }
-        serde_json::to_vec(&Response {
-            scene,
-            archive_revision: revision.to_string(),
-        })
+        scene_bytes(scene, revision)
+    })();
+    let bytes = result.unwrap_or_else(error_bytes);
+    response(&env, &bytes)
+}
+
+/// `inspectSave(FOLDER, SAVE_PATH)` returns the native `save.dat` slots as
+/// JSON: `{"save_path": "...", "slots": [{"slot": 49, "caption": "..."}]}`.
+/// An empty `SAVE_PATH` probes `<folder>/save.dat` and
+/// `<folder>/全CG存档/save.dat`. Decoding failures come back as
+/// `{"error": "..."}` instead of throwing.
+#[no_mangle]
+pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_inspectSave(
+    env: JNIEnv,
+    _class: JClass,
+    folder: JByteArray,
+    save: JByteArray,
+) -> jbyteArray {
+    let result = (|| {
+        let path = save_file(&env, &folder, &save)?;
+        let mut saves = crate::save::SaveArchive::open(&path)?;
+        let slots: Vec<serde_json::Value> = saves
+            .captions()
+            .into_iter()
+            .map(|(slot, caption)| serde_json::json!({"slot": slot, "caption": caption}))
+            .collect();
+        serde_json::to_vec(&serde_json::json!({
+            "save_path": path.display().to_string(),
+            "slots": slots,
+        }))
         .map_err(|e| e.to_string())
     })();
-    let bytes = result.unwrap_or_else(|e| serde_json::json!({"error":e}).to_string().into_bytes());
+    let bytes = result.unwrap_or_else(error_bytes);
+    response(&env, &bytes)
+}
+
+/// `jumpSave(FOLDER, SAVE_PATH, SLOT, TARGET)` starts a session from one
+/// decoded native save slot (variables imported after the initialization
+/// chart), jumps to `TARGET` (`script.lsb[:LINE]`, empty = map dispatcher) and
+/// installs it as the active session, so later `evaluate` calls continue from
+/// the imported scene. Returns the same JSON payload as `evaluate`.
+#[no_mangle]
+pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_jumpSave(
+    env: JNIEnv,
+    _class: JClass,
+    folder: JByteArray,
+    save: JByteArray,
+    slot: jni::sys::jint,
+    target: JByteArray,
+) -> jbyteArray {
+    let result = (|| {
+        if slot < 0 {
+            return Err("Save slot must not be negative".into());
+        }
+        let folder_path = utf8(&env, &folder)?;
+        let game_path = find_game(Path::new(&folder_path))?;
+        let save_path = save_file(&env, &folder, &save)?;
+        let target = utf8(&env, &target)?;
+        if target.len() > 4096 {
+            return Err("Target script name is too long".into());
+        }
+        let mut replay = REPLAY.lock().map_err(|_| "Unavailable game session")?;
+        let (scene, revision) = replay.import_save(&game_path, &save_path, slot, &target)?;
+        scene_bytes(scene, revision)
+    })();
+    let bytes = result.unwrap_or_else(error_bytes);
     response(&env, &bytes)
 }
 

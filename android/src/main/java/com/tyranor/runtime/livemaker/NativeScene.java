@@ -15,4 +15,11 @@ final class NativeScene {
     // Packed ARGB pixels after the width and height.
     // frame selects the display frame of a multi-frame GAL; 0 is the poster.
     static native int[] pixels(byte[] folder, byte[] member, int frame);
+    // UTF-8 JSON: {"save_path": "...", "slots": [{"slot": 49, "caption": "..."}]}.
+    // An empty save path probes <folder>/save.dat and <folder>/全CG存档/save.dat.
+    static native byte[] inspectSave(byte[] folder, byte[] savePath);
+    // Starts the cached session from a decoded native save slot (variables are
+    // imported, then target script.lsb:line starts) and returns scene JSON
+    // identical to evaluate(); later evaluate() calls continue from it.
+    static native byte[] jumpSave(byte[] folder, byte[] savePath, int slot, byte[] target);
 }

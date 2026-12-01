@@ -30,4 +30,13 @@
     <string name="native_save_unavailable">No gameplay position to store for the original save slot.</string>
     <string name="native_save_failed">Could not write the original save slot.</string>
     <string name="native_load_unavailable">Could not load this original save slot.</string>
+    <string name="native_import">原生存档导入（调试）</string>
+    <string name="native_import_missing">No native save.dat found in the game folder.</string>
+    <string name="native_import_choose">Choose save.dat</string>
+    <string name="native_import_slot">Slot %1$d · %2$s</string>
+    <string name="native_import_target">Target script (script.lsb:LINE)</string>
+    <string name="native_import_loading">Importing native save slot %1$d…</string>
+    <string name="native_import_loaded">Imported native save slot %1$d</string>
+    <string name="native_import_empty">This native save has no usable slots.</string>
+    <string name="native_import_failed">Could not import this native save.</string>
 </resources>

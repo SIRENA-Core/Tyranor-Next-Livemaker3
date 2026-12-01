@@ -133,6 +133,23 @@ final class StageView extends ImageView {
         }
     }
 
+    /**
+     * Debug aid for the native save import flow: logs each choice's on-screen
+     * tap rectangle so the flow can be exercised with adb input taps.
+     */
+    void logChoices() {
+        if (content == null || content.choices.length == 0) return;
+        StringBuilder line = new StringBuilder("choice tap targets:");
+        for (int index = 0; index < content.choices.length; index++) {
+            Rect bounds = nodeBounds(FIRST_CHOICE + index);
+            line.append(" [").append(index).append("] ")
+                    .append(bounds.left).append(',').append(bounds.top).append('-')
+                    .append(bounds.right).append(',').append(bounds.bottom).append(' ')
+                    .append(content.choices[index]);
+        }
+        Log.i(TAG, line.toString());
+    }
+
     @Override
     protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
         super.onSizeChanged(width, height, oldWidth, oldHeight);
