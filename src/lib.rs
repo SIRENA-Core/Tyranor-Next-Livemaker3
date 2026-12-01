@@ -135,19 +135,36 @@ impl GameSession {
     /// Starts `target` after optionally running `init`; `target` may be
     /// `script.lsb` or `script.lsb:LINE/LABEL`.
     pub fn jump_with_init(&mut self, init: Option<&str>, target: &str) -> Result<&script::Scene> {
-        let (path, line) = match target.rsplit_once(':') {
-            Some((path, line)) if line.chars().all(|c| c.is_ascii_digit()) => {
-                (path, line.parse::<u32>().map_err(|e| e.to_string())?)
-            }
-            _ => (target, 0),
-        };
+        self.jump_with_state(init, target, &[])
+    }
+
+    /// Like [`GameSession::jump_with_init`], but imports decoded native save
+    /// variables after the initialization chart and before `target` starts.
+    pub fn jump_with_state(
+        &mut self,
+        init: Option<&str>,
+        target: &str,
+        state: &[(String, u8, script::ImportedValue)],
+    ) -> Result<&script::Scene> {
+        let (path, line) = split_target(target)?;
         let scene = self
             .vm
-            .start_at_target(init, path, line)
+            .start_at_target_with(init, path, line, state)
             .map_err(|e| e.to_string())?;
         self.scene = scene.clone();
         self.set_project_metadata();
         Ok(&self.scene)
+    }
+
+    /// Imports the variables of a decoded native save slot, mapping arrays to
+    /// the interpreter's nested [`script::ImportedValue`] representation.
+    pub fn import_save_variables(
+        &mut self,
+        slot: &save::SaveSlot,
+        target: &str,
+    ) -> Result<&script::Scene> {
+        let state = save_state(slot);
+        self.jump_with_state(None, target, &state)
     }
 
     pub fn scene(&self) -> &script::Scene {
@@ -187,6 +204,54 @@ impl GameSession {
         self.scene = scene.clone();
         self.set_project_metadata();
         Ok(&self.scene)
+    }
+}
+
+/// Splits `script.lsb:LINE` into its path and line (0 when absent).
+pub fn split_target(target: &str) -> Result<(&str, u32)> {
+    Ok(match target.rsplit_once(':') {
+        Some((path, line)) if line.chars().all(|c| c.is_ascii_digit()) => {
+            (path, line.parse::<u32>().map_err(|e| e.to_string())?)
+        }
+        _ => (target, 0),
+    })
+}
+
+/// Converts a decoded native save slot into interpreter variable state.
+pub fn save_state(slot: &save::SaveSlot) -> Vec<(String, u8, script::ImportedValue)> {
+    slot.variables
+        .iter()
+        .map(|variable| {
+            let value = import_value(&variable.values, &variable.dims, variable.rank as usize);
+            (variable.name.clone(), variable.kind, value)
+        })
+        .collect()
+}
+
+/// Rebuilds nested arrays from the engine's row-major flat value list.
+fn import_value(values: &[save::SaveValue], dims: &[u32], rank: usize) -> script::ImportedValue {
+    if rank == 0 {
+        return match values.first() {
+            Some(value) => import_scalar(value),
+            None => script::ImportedValue::Int(0),
+        };
+    }
+    let row = dims[rank..].iter().map(|&dim| dim as usize).product::<usize>();
+    let row = row.max(1);
+    script::ImportedValue::Array(
+        values
+            .chunks(row)
+            .map(|chunk| import_value(chunk, dims, rank - 1))
+            .collect(),
+    )
+}
+
+fn import_scalar(value: &save::SaveValue) -> script::ImportedValue {
+    match value {
+        save::SaveValue::Int(value) => script::ImportedValue::Int(*value),
+        save::SaveValue::Float(value) => script::ImportedValue::Float(*value),
+        save::SaveValue::Flag(value) => script::ImportedValue::Flag(*value),
+        save::SaveValue::Str(value) => script::ImportedValue::Str(value.clone()),
     }
 }
 
