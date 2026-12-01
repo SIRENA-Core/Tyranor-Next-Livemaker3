@@ -129,7 +129,22 @@ impl GameSession {
 
     /// Restarts the interpreter at an arbitrary script; developer/testing aid.
     pub fn jump_to(&mut self, script: &str) -> Result<&script::Scene> {
-        let scene = self.vm.start_at(script).map_err(|e| e.to_string())?;
+        self.jump_with_init(None, script)
+    }
+
+    /// Starts `target` after optionally running `init`; `target` may be
+    /// `script.lsb` or `script.lsb:LINE/LABEL`.
+    pub fn jump_with_init(&mut self, init: Option<&str>, target: &str) -> Result<&script::Scene> {
+        let (path, line) = match target.rsplit_once(':') {
+            Some((path, line)) if line.chars().all(|c| c.is_ascii_digit()) => {
+                (path, line.parse::<u32>().map_err(|e| e.to_string())?)
+            }
+            _ => (target, 0),
+        };
+        let scene = self
+            .vm
+            .start_at_target(init, path, line)
+            .map_err(|e| e.to_string())?;
         self.scene = scene.clone();
         self.set_project_metadata();
         Ok(&self.scene)

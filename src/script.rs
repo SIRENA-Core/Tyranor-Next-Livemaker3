@@ -670,6 +670,18 @@ impl Vm {
     /// Starts a fresh VM at an arbitrary chart script. Used by the developer
     /// `jump` command to inspect later-game maps without replaying the story.
     pub fn start_at(&mut self, path: &str) -> Result<&Scene, ScriptError> {
+        self.start_at_target(None, path, 0)
+    }
+
+    /// Resets the VM and optionally runs an initialization chart before starting
+    /// `path` at `line` (0 = script start). `line` may be an instruction line or a
+    /// label value; labels resolve through the compiled label table.
+    pub fn start_at_target(
+        &mut self,
+        init: Option<&str>,
+        path: &str,
+        line: u32,
+    ) -> Result<&Scene, ScriptError> {
         let path = key(path).map_err(fail)?;
         // Drop all state produced by the normal entry point so the jump starts
         // from a clean scene instead of inheriting the title menu's choices.
@@ -689,11 +701,34 @@ impl Vm {
         self.pending_loads.clear();
         self.history_count = 0;
         self.calls.clear();
-        self.frame = Frame::new(path);
         self.started = true;
         self.input_pending = false;
         self.idle_poll = None;
         self.failed = false;
+        if let Some(init) = init {
+            self.frame = Frame::new(key(init).map_err(fail)?);
+            let _ = self.resume();
+            self.calls.clear();
+        }
+        let program = self.program(&path)?;
+        let pc = if line == 0 {
+            0
+        } else if program
+            .instructions
+            .get(line as usize)
+            .is_some_and(|item| matches!(item.command, Command::Label(_)))
+        {
+            line as usize
+        } else if let Some(target) = program.labels.get(&line) {
+            *target
+        } else if (line as usize) < program.instructions.len() {
+            // Developer jumps also accept a raw instruction line.
+            line as usize
+        } else {
+            return Err(fail(format!("{path}: missing label at line {line}")));
+        };
+        self.frame = Frame::new(path);
+        self.frame.pc = pc;
         self.resume()
     }
 
