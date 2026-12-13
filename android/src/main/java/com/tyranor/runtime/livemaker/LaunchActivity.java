@@ -889,6 +889,16 @@ public final class LaunchActivity extends Activity {
         }
     }
 
+    private void activateLink(int linkIndex) {
+        if (loading || checkpointBusy || currentScene == null || currentScene.textInput != null) return;
+        if (linkIndex < 0) return;
+        try {
+            acceptStep(new JSONObject().put("link", linkIndex).toString());
+        } catch (JSONException invalid) {
+            Log.w(TAG, "Unable to encode link input", invalid);
+        }
+    }
+
     private void acceptStep(String singleInputJson) {
         clearTextInput();
         timedIndex = 0;
@@ -935,6 +945,8 @@ public final class LaunchActivity extends Activity {
         } else if (scene.textInput != null) {
             scroll.setVisibility(View.VISIBLE);
             showTextInput(scene);
+        } else if (scene.backlogRequest != null) {
+            showBacklog(scene, scene.backlogRequest);
         }
     }
 
@@ -1087,7 +1099,7 @@ public final class LaunchActivity extends Activity {
     private void createView() {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
-        artwork = new StageView(this, this::advance, this::slide);
+        artwork = new StageView(this, this::advance, this::slide, this::activateLink);
         root.addView(artwork, new FrameLayout.LayoutParams(-1, -1));
 
         // Permissions, errors and script input are transient overlays.
@@ -1163,16 +1175,19 @@ public final class LaunchActivity extends Activity {
         if (openMenu != null || isFinishing()) return;
         PopupMenu popup = new PopupMenu(this, menuButton, Gravity.END);
         boolean ready = folder != null && !waitingForStorage && !loading && !checkpointBusy;
-        popup.getMenu().add(0, R.string.save_progress, 0, R.string.save_progress)
+        popup.getMenu().add(0, R.string.backlog, 0, R.string.backlog)
+                .setEnabled(ready && currentScene != null && currentScene.history.length > 0);
+        popup.getMenu().add(0, R.string.save_progress, 1, R.string.save_progress)
                 .setEnabled(ready && currentScene != null);
-        popup.getMenu().add(0, R.string.load_progress, 1, R.string.load_progress)
+        popup.getMenu().add(0, R.string.load_progress, 2, R.string.load_progress)
                 .setEnabled(ready && hasStorageAccess());
-        popup.getMenu().add(0, R.string.native_import, 2, R.string.native_import)
+        popup.getMenu().add(0, R.string.native_import, 3, R.string.native_import)
                 .setEnabled(ready && hasStorageAccess());
-        popup.getMenu().add(0, R.string.close_game, 3, R.string.close_game);
+        popup.getMenu().add(0, R.string.close_game, 4, R.string.close_game);
         popup.setOnMenuItemClickListener(item -> {
             int id = item.getItemId();
-            if (id == R.string.save_progress) chooseSlot(true);
+            if (id == R.string.backlog) showBacklog(currentScene, null);
+            else if (id == R.string.save_progress) chooseSlot(true);
             else if (id == R.string.load_progress) chooseSlot(false);
             else if (id == R.string.native_import) importNativeSave();
             else if (id == R.string.close_game) finish();
@@ -1191,6 +1206,70 @@ public final class LaunchActivity extends Activity {
             }
         });
         popup.show();
+    }
+
+    private void showBacklog(Scene scene, BacklogRequest request) {
+        if (scene == null || isFinishing()) return;
+        HistoryEntry[] all = scene.history;
+        if (all == null || all.length == 0) {
+            Toast.makeText(this, R.string.backlog_empty, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        int start = 0;
+        int end = all.length;
+        boolean cutBreak = false;
+        if (request != null) {
+            cutBreak = request.cutBreak;
+            start = request.index < 0 ? Math.max(0, all.length + request.index)
+                    : Math.min(all.length, request.index);
+            if (request.count > 0) {
+                end = Math.min(all.length, start + request.count);
+            }
+        }
+        ScrollView container = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(18), dp(14), dp(18), dp(14));
+        for (int i = start; i < end; i++) {
+            HistoryEntry entry = all[i];
+            if (i > start && !cutBreak) {
+                View divider = new View(this);
+                divider.setBackgroundColor(0x33ffffff);
+                LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
+                divLp.topMargin = dp(8);
+                divLp.bottomMargin = dp(8);
+                list.addView(divider, divLp);
+            }
+            if (entry.speaker != null && !entry.speaker.isEmpty()) {
+                TextView speakerView = new TextView(this);
+                speakerView.setText(entry.speaker);
+                speakerView.setTextColor(0xff9ad0ff);
+                speakerView.setTextSize(15);
+                speakerView.setTypeface(speakerView.getTypeface(), android.graphics.Typeface.BOLD);
+                list.addView(speakerView, new LinearLayout.LayoutParams(-1, -2));
+            }
+            if (!entry.text.isEmpty()) {
+                TextView bodyView = new TextView(this);
+                bodyView.setText(entry.text);
+                bodyView.setTextColor(INK);
+                bodyView.setTextSize(15);
+                bodyView.setLineSpacing(dp(3), 1f);
+                LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(-1, -2);
+                if (cutBreak) bodyLp.bottomMargin = dp(4);
+                list.addView(bodyView, bodyLp);
+            }
+        }
+        container.addView(list, new ScrollView.LayoutParams(-1, -2));
+        container.post(() -> container.fullScroll(View.FOCUS_DOWN));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.backlog)
+                .setView(container)
+                .setPositiveButton(R.string.close, null)
+                .create();
+        dialog.setOnDismissListener(closed -> {
+            if (resumed && !isFinishing() && !isDestroyed()) hideSystemBars();
+        });
+        dialog.show();
     }
 
     /**
@@ -1622,6 +1701,10 @@ public final class LaunchActivity extends Activity {
         final SaveRequest[] saveRequests;
         /** Original save-slot load requests recorded while producing this scene. */
         final LoadRequest[] loadRequests;
+        /** Dialogue backlog entries committed so far. */
+        final HistoryEntry[] history;
+        /** One-shot backlog modal request triggered by CallHist (0x1D). */
+        final BacklogRequest backlogRequest;
         /** Parsed scene payload without host-only fields, used for identity hashing. */
         final JSONObject source;
         /** VM snapshot captured on the worker when this scene is a gameplay baseline. */
@@ -1632,7 +1715,8 @@ public final class LaunchActivity extends Activity {
         Scene(String title, String[] choices, boolean finished, int width, int height,
                 Frame finalFrame, Frame[] timedFrames, TextInput textInput, String archiveRevision,
                 String error, JSONObject source, ScreenCapture[] captures, FileCopy[] fileCopies,
-                SaveRequest[] saveRequests, LoadRequest[] loadRequests) {
+                SaveRequest[] saveRequests, LoadRequest[] loadRequests, HistoryEntry[] history,
+                BacklogRequest backlogRequest) {
             this.title = title;
             this.choices = choices;
             this.finished = finished;
@@ -1648,6 +1732,8 @@ public final class LaunchActivity extends Activity {
             this.fileCopies = fileCopies;
             this.saveRequests = saveRequests;
             this.loadRequests = loadRequests;
+            this.history = history;
+            this.backlogRequest = backlogRequest;
         }
 
         int stageOptions() {
@@ -1687,7 +1773,8 @@ public final class LaunchActivity extends Activity {
 
         static Scene error(String message) {
             return new Scene("", new String[0], true, 0, 0, null, new Frame[0], null, "", message,
-                    null, new ScreenCapture[0], new FileCopy[0], new SaveRequest[0], new LoadRequest[0]);
+                    null, new ScreenCapture[0], new FileCopy[0], new SaveRequest[0], new LoadRequest[0],
+                    new HistoryEntry[0], null);
         }
 
         static Scene load(byte[] folder, InputHistory history) throws JSONException {
@@ -1745,6 +1832,13 @@ public final class LaunchActivity extends Activity {
             for (int index = 0; index < loads.length; index++) {
                 loads[index] = new LoadRequest(loadItems.getJSONObject(index));
             }
+            JSONArray historyItems = json.optJSONArray("history");
+            HistoryEntry[] history = new HistoryEntry[historyItems == null ? 0 : historyItems.length()];
+            for (int index = 0; index < history.length; index++) {
+                history[index] = new HistoryEntry(historyItems.getJSONObject(index));
+            }
+            JSONObject backlogObj = json.optJSONObject("backlog_request");
+            BacklogRequest backlogRequest = backlogObj == null ? null : new BacklogRequest(backlogObj);
             // Keep the revision for asset-cache invalidation but out of the identity: it is
             // process-local and would change after a restart even for identical game files.
             // Host-only requests are consumed once, so they stay out of the identity too.
@@ -1754,8 +1848,10 @@ public final class LaunchActivity extends Activity {
             json.remove("file_copies");
             json.remove("save_requests");
             json.remove("load_requests");
+            json.remove("backlog_request");
             return new Scene(title, choices, finished, width, height, new Frame(json, 0),
-                    timedFrames, form, revision, null, json, captures, copies, saves, loads);
+                    timedFrames, form, revision, null, json, captures, copies, saves, loads,
+                    history, backlogRequest);
         }
     }
 
@@ -1810,6 +1906,28 @@ public final class LaunchActivity extends Activity {
 
         LoadRequest(JSONObject properties) throws JSONException {
             slot = properties.getInt("slot");
+        }
+    }
+
+    private static final class HistoryEntry {
+        final String speaker;
+        final String text;
+
+        HistoryEntry(JSONObject properties) {
+            speaker = properties.isNull("speaker") ? null : properties.optString("speaker", null);
+            text = properties.optString("text", "");
+        }
+    }
+
+    private static final class BacklogRequest {
+        final int index;
+        final int count;
+        final boolean cutBreak;
+
+        BacklogRequest(JSONObject properties) {
+            index = properties.optInt("index", 0);
+            count = properties.optInt("count", 0);
+            cutBreak = properties.optBoolean("cut_break", false);
         }
     }
 

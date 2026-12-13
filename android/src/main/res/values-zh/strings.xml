@@ -39,4 +39,6 @@
     <string name="native_import_loaded">已导入原作存档槽 %1$d</string>
     <string name="native_import_empty">这个原生存档没有可用的槽位。</string>
     <string name="native_import_failed">无法导入这个原生存档。</string>
+    <string name="backlog">对话历史</string>
+    <string name="backlog_empty">暂无对话历史。</string>
 </resources>

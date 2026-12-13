@@ -39,4 +39,6 @@
     <string name="native_import_loaded">Imported native save slot %1$d</string>
     <string name="native_import_empty">This native save has no usable slots.</string>
     <string name="native_import_failed">Could not import this native save.</string>
+    <string name="backlog">Backlog</string>
+    <string name="backlog_empty">No dialogue history yet.</string>
 </resources>

@@ -72,6 +72,13 @@ final class InputHistory {
         return append(new JSONObject().put("slider", name).put("value", value).toString());
     }
 
+    InputHistory link(int linkIndex) throws JSONException {
+        if (linkIndex < 0) {
+            throw new JSONException("Invalid text link index");
+        }
+        return append(new JSONObject().put("link", linkIndex).toString());
+    }
+
     private InputHistory append(String action) throws JSONException {
         int length = action.getBytes(StandardCharsets.UTF_8).length;
         int revised = payload + (size == 0 ? 0 : 1) + length;
@@ -160,6 +167,12 @@ final class InputHistory {
                             || fieldBytes((String) sliderName) < 0
                             || !(sliderValue instanceof Integer)) {
                         throw new JSONException("Invalid slider action");
+                    }
+                    encoded = object.toString();
+                } else if (object.length() == 1 && object.has("link")) {
+                    Object linkValue = object.opt("link");
+                    if (!(linkValue instanceof Integer) || (Integer) linkValue < 0) {
+                        throw new JSONException("Invalid link action");
                     }
                     encoded = object.toString();
                 } else {

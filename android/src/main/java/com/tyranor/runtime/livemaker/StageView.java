@@ -6,6 +6,9 @@ import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.Bundle;
@@ -42,11 +45,16 @@ final class StageView extends ImageView {
         void onSlide(String name, int value);
     }
 
+    interface LinkListener {
+        void onLink(int linkIndex);
+    }
+
     private static final float SLIDER_HIT_PADDING = 8f;
 
     private final GestureDetector taps;
     private final IntConsumer choose;
     private final SliderListener slide;
+    private final LinkListener linkListener;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final AccessibilityManager accessibilityManager;
     private final StageNodes nodes = new StageNodes();
@@ -59,6 +67,8 @@ final class StageView extends ImageView {
     private Content gameplaySnapshot;
     private boolean canAdvance;
     private int contentVersion;
+    private long stageShownAtMs;
+    private boolean typewriterSkipped;
     private Slider activeSlider;
     private int activeSliderVersion;
     private int activeSliderValue;
@@ -72,26 +82,29 @@ final class StageView extends ImageView {
     private float originX;
     private float originY;
 
-    StageView(Context context, IntConsumer choose, SliderListener slide) {
+    StageView(Context context, IntConsumer choose, SliderListener slide, LinkListener linkListener) {
         super(context);
         this.choose = choose;
         this.slide = slide;
+        this.linkListener = linkListener;
         accessibilityManager = context.getSystemService(AccessibilityManager.class);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         setBackgroundColor(Color.BLACK);
         taps = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
             private int pressed = NO_NODE;
             private int pressedVersion;
+            private int pressedLink = -1;
             private boolean menuDrag;
 
             @Override
             public boolean onDown(MotionEvent event) {
                 pressed = nodeAt(event.getX(), event.getY());
                 pressedVersion = contentVersion;
+                pressedLink = linkAtScreen(event.getX(), event.getY());
                 menuDrag = content != null && content.menu != null && content.menu.maxScroll > 0
                         && scale > 0 && content.menu.contains((event.getX() - originX) / scale,
                                 (event.getY() - originY) / scale);
-                return actionable(pressed) || menuDrag;
+                return pressedLink >= 0 || actionable(pressed) || menuDrag || isTypewriterRunning();
             }
 
             @Override
@@ -101,8 +114,18 @@ final class StageView extends ImageView {
 
             @Override
             public boolean onSingleTapUp(MotionEvent event) {
-                return pressedVersion == contentVersion
-                        && pressed == nodeAt(event.getX(), event.getY()) && activate(pressed);
+                if (pressedVersion != contentVersion) return false;
+                if (pressedLink >= 0 && pressedLink == linkAtScreen(event.getX(), event.getY())
+                        && linkListener != null) {
+                    linkListener.onLink(pressedLink);
+                    return true;
+                }
+                if (isTypewriterRunning() && pressed == DIALOGUE) {
+                    typewriterSkipped = true;
+                    invalidate();
+                    return true;
+                }
+                return pressed == nodeAt(event.getX(), event.getY()) && activate(pressed);
             }
         });
         taps.setIsLongpressEnabled(false);
@@ -128,6 +151,8 @@ final class StageView extends ImageView {
         this.content = content;
         this.canAdvance = content != null && canAdvance && content.choices.length == 0;
         contentVersion++;
+        stageShownAtMs = SystemClock.uptimeMillis();
+        typewriterSkipped = false;
         activeSlider = null;
         scroll = 0;
         setVisibility(content == null ? GONE : VISIBLE);
@@ -181,11 +206,13 @@ final class StageView extends ImageView {
     @Override
     protected void onDraw(Canvas canvas) {
         if (content == null || scale <= 0) return;
+        long elapsedMs = typewriterSkipped ? Long.MAX_VALUE
+                : Math.max(0L, SystemClock.uptimeMillis() - stageShownAtMs);
         int save = canvas.save();
         canvas.translate(originX, originY);
         canvas.scale(scale, scale);
         canvas.clipRect(0, 0, content.width, content.height);
-        drawStage(canvas, content);
+        drawStage(canvas, content, paint, scroll, elapsedMs);
         if (activeSlider != null && activeSliderVersion == contentVersion) {
             RectF preview = activeSlider.thumbRect(activeSliderValue);
             paint.setColor(0x99ffffff);
@@ -197,7 +224,10 @@ final class StageView extends ImageView {
             canvas.drawRect(preview, paint);
             paint.setStyle(Paint.Style.FILL);
         }
-        if (content.animated) postInvalidateOnAnimation();
+        if (content.animated || (!typewriterSkipped && content.typewriterDurationMs > 0
+                && elapsedMs < content.typewriterDurationMs)) {
+            postInvalidateOnAnimation();
+        }
         canvas.restoreToCount(save);
         if (hasFocus() && !isInTouchMode() && actionable(keyboardFocus)) {
             Rect bounds = nodeBounds(keyboardFocus);
@@ -212,32 +242,158 @@ final class StageView extends ImageView {
         }
     }
 
-    /** Paints one composited stage at logical coordinates (no letterbox or focus ring). */
-    private void drawStage(Canvas canvas, Content stage) {
-        drawStage(canvas, stage, paint, scroll);
+    private boolean isTypewriterRunning() {
+        return content != null && !typewriterSkipped && content.typewriterDurationMs > 0
+                && (SystemClock.uptimeMillis() - stageShownAtMs) < content.typewriterDurationMs;
     }
 
-    private static void drawStage(Canvas canvas, Content stage, Paint stagePaint, float menuScroll) {
+    private int linkAtScreen(float x, float y) {
+        if (content == null || scale <= 0) return -1;
+        float logicalX = (x - originX) / scale;
+        float logicalY = (y - originY) / scale;
+        return content.linkAt(logicalX, logicalY);
+    }
+
+    private static void drawPicture(Canvas canvas, Picture picture, Paint stagePaint) {
+        stagePaint.setColor(picture.color);
+        stagePaint.setAlpha(picture.opacity);
+        int saved = picture.clip == null ? -1 : canvas.save();
+        if (saved != -1) canvas.clipRect(picture.clip);
+        Bitmap frame = picture.frame();
+        if (frame != null) {
+            canvas.drawBitmap(frame, null, picture.area, stagePaint);
+        } else {
+            canvas.drawRect(picture.area, stagePaint);
+        }
+        if (saved != -1) canvas.restoreToCount(saved);
+    }
+
+    private static void drawTransitionPictures(Canvas canvas, Content stage, Paint stagePaint) {
+        Content.TransitionSpec tx = stage.transition;
+        int split = Math.max(0, Math.min(stage.pictures.size(), tx.splitIndex));
+        for (int i = 0; i < split; i++) {
+            drawPicture(canvas, stage.pictures.get(i), stagePaint);
+        }
+        if (split >= stage.pictures.size()) return;
+        float p = Math.max(0f, Math.min(1f, tx.progressMilli / 1000f));
+        if (p <= 0f) return;
+        if (p >= 1f) {
+            for (int i = split; i < stage.pictures.size(); i++) {
+                drawPicture(canvas, stage.pictures.get(i), stagePaint);
+            }
+            return;
+        }
+        int width = stage.width;
+        int height = stage.height;
+        if (tx.maskAlpha != null) {
+            int layer = canvas.saveLayer(0, 0, width, height, null);
+            for (int i = split; i < stage.pictures.size(); i++) {
+                drawPicture(canvas, stage.pictures.get(i), stagePaint);
+            }
+            Paint maskPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+            maskPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
+            canvas.drawBitmap(tx.maskAlpha, null, stage.area, maskPaint);
+            canvas.restoreToCount(layer);
+            return;
+        }
+        int save = canvas.save();
+        boolean alphaLayer = false;
+        switch (tx.wipe) {
+            case 2: {
+                // Horizontal wipe (left->right, or right->left when reversed).
+                float edge = width * p;
+                if (tx.reverse) canvas.clipRect(width - edge, 0, width, height);
+                else canvas.clipRect(0, 0, edge, height);
+                break;
+            }
+            case 3: {
+                // Vertical wipe (top->bottom, or bottom->top when reversed).
+                float edge = height * p;
+                if (tx.reverse) canvas.clipRect(0, height - edge, width, height);
+                else canvas.clipRect(0, 0, width, edge);
+                break;
+            }
+            case 4: {
+                // Horizontal blinds.
+                int bands = tx.param0 > 0 ? Math.max(2, Math.min(32, tx.param0)) : 8;
+                float bandH = (float) height / bands;
+                Path clip = new Path();
+                for (int b = 0; b < bands; b++) {
+                    float top = b * bandH;
+                    float h = bandH * p;
+                    if (tx.reverse) clip.addRect(0, top + bandH - h, width, top + bandH, Path.Direction.CW);
+                    else clip.addRect(0, top, width, top + h, Path.Direction.CW);
+                }
+                canvas.clipPath(clip);
+                break;
+            }
+            case 5: {
+                // Vertical blinds.
+                int bands = tx.param0 > 0 ? Math.max(2, Math.min(32, tx.param0)) : 8;
+                float bandW = (float) width / bands;
+                Path clip = new Path();
+                for (int b = 0; b < bands; b++) {
+                    float left = b * bandW;
+                    float w = bandW * p;
+                    if (tx.reverse) clip.addRect(left + bandW - w, 0, left + bandW, height, Path.Direction.CW);
+                    else clip.addRect(left, 0, left + w, height, Path.Direction.CW);
+                }
+                canvas.clipPath(clip);
+                break;
+            }
+            case 6: {
+                // Center box / iris wipe.
+                float hw = width * 0.5f * (tx.reverse ? (1f - p) : p);
+                float hh = height * 0.5f * (tx.reverse ? (1f - p) : p);
+                float cx = width * 0.5f;
+                float cy = height * 0.5f;
+                if (tx.reverse) {
+                    Path clip = new Path();
+                    clip.setFillType(Path.FillType.EVEN_ODD);
+                    clip.addRect(0, 0, width, height, Path.Direction.CW);
+                    clip.addRect(cx - hw, cy - hh, cx + hw, cy + hh, Path.Direction.CW);
+                    canvas.clipPath(clip);
+                } else {
+                    canvas.clipRect(cx - hw, cy - hh, cx + hw, cy + hh);
+                }
+                break;
+            }
+            case 7: {
+                // Horizontal slide / push in.
+                float offset = (tx.reverse ? -1f : 1f) * width * (1f - p);
+                canvas.translate(offset, 0);
+                break;
+            }
+            default: {
+                // Smooth crossfade fallback for remaining wipe IDs.
+                canvas.restoreToCount(save);
+                save = canvas.saveLayerAlpha(0, 0, width, height, Math.round(p * 255f));
+                alphaLayer = true;
+                break;
+            }
+        }
+        for (int i = split; i < stage.pictures.size(); i++) {
+            drawPicture(canvas, stage.pictures.get(i), stagePaint);
+        }
+        if (alphaLayer || save != -1) canvas.restoreToCount(save);
+    }
+
+    private static void drawStage(Canvas canvas, Content stage, Paint stagePaint, float menuScroll,
+            long elapsedMs) {
         if (stage.base != null) {
             stagePaint.setColor(Color.WHITE);
             stagePaint.setAlpha(255);
             canvas.drawBitmap(stage.base, null, stage.baseArea, stagePaint);
         }
-        for (Picture picture : stage.pictures) {
-            stagePaint.setColor(picture.color);
-            stagePaint.setAlpha(picture.opacity);
-            int saved = picture.clip == null ? -1 : canvas.save();
-            if (saved != -1) canvas.clipRect(picture.clip);
-            Bitmap frame = picture.frame();
-            if (frame != null) {
-                canvas.drawBitmap(frame, null, picture.area, stagePaint);
-            } else {
-                canvas.drawRect(picture.area, stagePaint);
+        if (stage.transition != null) {
+            drawTransitionPictures(canvas, stage, stagePaint);
+        } else {
+            for (Picture picture : stage.pictures) {
+                drawPicture(canvas, picture, stagePaint);
             }
-            if (saved != -1) canvas.restoreToCount(saved);
         }
         stagePaint.setAlpha(255);
-        for (StageText message : stage.messages) message.draw(canvas, stagePaint);
+        for (StageText message : stage.messages) message.draw(canvas, stagePaint, elapsedMs);
         if (stage.menu != null) stage.menu.draw(canvas, stagePaint, menuScroll);
     }
 
@@ -250,7 +406,8 @@ final class StageView extends ImageView {
         Canvas canvas = new Canvas(bitmap);
         canvas.drawColor(Color.BLACK);
         canvas.scale((float) target[0] / source.width, (float) target[1] / source.height);
-        drawStage(canvas, source, new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG), 0);
+        drawStage(canvas, source, new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG), 0,
+                Long.MAX_VALUE);
         return bitmap;
     }
 
@@ -702,13 +859,17 @@ final class StageView extends ImageView {
         final RectF[] imageBounds;
         final StageText.Menu menu;
         final Slider[] sliders;
+        final TransitionSpec transition;
+        final long typewriterDurationMs;
 
         Content(Artwork background, List<Picture> pictures, int width, int height,
-                boolean missingBackground, JSONObject scene, String[] choices, RectF[] imageBounds) {
+                boolean missingBackground, JSONObject scene, String[] choices, RectF[] imageBounds,
+                StageText.ImageLoader inlineLoader, TransitionSpec transition) {
             base = background == null ? null : background.bitmap;
             baseArea = background == null ? null
                     : new RectF(0, 0, background.width, background.height);
             this.pictures = pictures;
+            this.transition = transition;
             boolean animates = false;
             for (Picture picture : pictures) animates |= picture.animated();
             animated = animates;
@@ -718,18 +879,92 @@ final class StageView extends ImageView {
             this.choices = choices;
             this.imageBounds = imageBounds;
             area = new RectF(0, 0, width, height);
-            messages = StageText.messages(scene, width, height);
+            messages = StageText.messages(scene, width, height, inlineLoader);
             dialogueBounds = StageText.messageBounds(messages);
+            long maxTypewriter = 0;
             StringBuilder text = new StringBuilder();
             for (StageText message : messages) {
+                if (message.typewriterDurationMs > maxTypewriter) {
+                    maxTypewriter = message.typewriterDurationMs;
+                }
                 if (message.text.isEmpty()) continue;
                 if (text.length() != 0) text.append('\n');
                 text.append(message.text);
             }
+            typewriterDurationMs = maxTypewriter;
             dialogue = text.toString();
             menu = StageText.Menu.load(scene.optJSONObject("choice_menu"), choices, imageBounds, dialogueBounds,
                     width, height);
             sliders = Slider.loadAll(scene.optJSONArray("sliders"));
+        }
+
+        int linkAt(float logicalX, float logicalY) {
+            for (int index = messages.size() - 1; index >= 0; index--) {
+                int hit = messages.get(index).linkAt(logicalX, logicalY);
+                if (hit >= 0) return hit;
+            }
+            return -1;
+        }
+
+        static final class TransitionSpec {
+            final int wipe;
+            final int progressMilli;
+            final boolean reverse;
+            final int param0;
+            final int param1;
+            final int splitIndex;
+            final Bitmap maskAlpha;
+
+            TransitionSpec(int wipe, int progressMilli, boolean reverse, int param0, int param1,
+                    int splitIndex, Bitmap maskAlpha) {
+                this.wipe = wipe;
+                this.progressMilli = progressMilli;
+                this.reverse = reverse;
+                this.param0 = param0;
+                this.param1 = param1;
+                this.splitIndex = splitIndex;
+                this.maskAlpha = maskAlpha;
+            }
+
+            static TransitionSpec load(byte[] folder, JSONObject tx, AssetCache cache) {
+                if (tx == null) return null;
+                int wipe = tx.optInt("wipe", 1);
+                int progress = Math.max(0, Math.min(1000, tx.optInt("progress_milli", 0)));
+                boolean reverse = tx.optBoolean("reverse", false);
+                JSONArray params = tx.optJSONArray("params");
+                int p0 = params != null && params.length() > 0 ? params.optInt(0, 0) : 0;
+                int p1 = params != null && params.length() > 1 ? params.optInt(1, 0) : 0;
+                int split = Math.max(0, tx.optInt("split_index", 0));
+                String maskPath = tx.isNull("mask_source") ? null : tx.optString("mask_source", null);
+                Bitmap maskAlpha = null;
+                if (maskPath != null && !maskPath.isEmpty()) {
+                    Artwork maskArt = loadArtwork(folder, maskPath, 0, cache);
+                    if (maskArt != null && maskArt.bitmap != null) {
+                        maskAlpha = buildMaskAlpha(maskArt.bitmap, progress / 1000f, reverse);
+                    }
+                }
+                return new TransitionSpec(wipe, progress, reverse, p0, p1, split, maskAlpha);
+            }
+
+            private static Bitmap buildMaskAlpha(Bitmap rule, float progress, boolean reverse) {
+                int w = rule.getWidth();
+                int h = rule.getHeight();
+                if (w <= 0 || h <= 0) return null;
+                int[] pixels = new int[w * h];
+                rule.getPixels(pixels, 0, w, 0, 0, w, h);
+                int[] out = new int[w * h];
+                float feather = 32f;
+                float threshold = progress * (255f + feather);
+                for (int i = 0; i < pixels.length; i++) {
+                    int px = pixels[i];
+                    int lum = (((px >> 16) & 0xff) * 77 + ((px >> 8) & 0xff) * 150
+                            + (px & 0xff) * 29) >> 8;
+                    int value = reverse ? (255 - lum) : lum;
+                    int alpha = Math.max(0, Math.min(255, Math.round((threshold - value) * (255f / feather))));
+                    out[i] = alpha << 24;
+                }
+                return Bitmap.createBitmap(out, w, h, Bitmap.Config.ARGB_8888);
+            }
         }
 
         RectF choiceBounds(int index, float scroll, boolean visibleOnly) {
@@ -766,7 +1001,13 @@ final class StageView extends ImageView {
                 if (picture.clip != null) visible.intersect(picture.clip);
                 if (!visible.isEmpty()) bounds[picture.index] = visible;
             }
-            return new Content(base, pictures, width, height, missingBackground, scene, labels, bounds);
+            StageText.ImageLoader inlineLoader = source -> {
+                Artwork art = loadArtwork(folder, source, 0, cache);
+                return art == null ? null : art.bitmap;
+            };
+            TransitionSpec transition = TransitionSpec.load(folder, scene.optJSONObject("transition"), cache);
+            return new Content(base, pictures, width, height, missingBackground, scene, labels, bounds,
+                    inlineLoader, transition);
         }
 
         private static RectF clipRect(JSONObject item) {
