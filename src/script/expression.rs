@@ -2,9 +2,11 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     cmp::Ordering,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::Arc,
 };
+
+use serde::{Deserialize, Serialize};
 
 use super::{fail, ScriptError};
 
@@ -130,6 +132,82 @@ pub(super) struct Operation {
 #[derive(Debug)]
 pub(super) struct Expression(pub Vec<Operation>);
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", content = "v", rename_all = "snake_case")]
+pub(super) enum ValueSnapshot {
+    Empty,
+    Int(i32),
+    Float(f64),
+    Flag(bool),
+    Str(String),
+    Array(Vec<ValueSnapshot>),
+}
+
+impl ValueSnapshot {
+    pub fn from_value(value: &Value) -> Self {
+        match value {
+            Value::Empty => Self::Empty,
+            Value::Int(v) => Self::Int(*v),
+            Value::Float(v) => Self::Float(if v.is_finite() { *v } else { 0.0 }),
+            Value::Flag(v) => Self::Flag(*v),
+            Value::Str(v) => Self::Str(v.clone()),
+            Value::Array(items) => {
+                Self::Array(items.iter().map(Self::from_value).collect())
+            }
+        }
+    }
+
+    pub fn into_value(self) -> Result<Value, ScriptError> {
+        let mut budget = MAX_ARRAY_ELEMENTS;
+        self.into_value_bounded(0, &mut budget)
+    }
+
+    fn into_value_bounded(self, depth: usize, budget: &mut usize) -> Result<Value, ScriptError> {
+        if depth > 16 {
+            return Err(fail("snapshot array nesting exceeds limit"));
+        }
+        match self {
+            Self::Empty => Ok(Value::Empty),
+            Self::Int(v) => Ok(Value::Int(v)),
+            Self::Float(v) => Ok(Value::Float(if v.is_finite() { v } else { 0.0 })),
+            Self::Flag(v) => Ok(Value::Flag(v)),
+            Self::Str(v) => {
+                if v.len() > MAX_VALUE_BYTES {
+                    return Err(fail("snapshot string exceeds size limit"));
+                }
+                Ok(Value::Str(v))
+            }
+            Self::Array(items) => {
+                if items.len() > MAX_ARRAY_ITEMS || items.len() > *budget {
+                    return Err(fail("snapshot array exceeds element limit"));
+                }
+                *budget -= items.len();
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(item.into_value_bounded(depth + 1, budget)?);
+                }
+                Ok(Value::Array(Arc::new(values)))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct VariableSnapshot {
+    pub kind: u8,
+    pub value: ValueSnapshot,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct VariablesSnapshot {
+    #[serde(default)]
+    pub globals: BTreeMap<String, VariableSnapshot>,
+    #[serde(default)]
+    pub frames: Vec<BTreeMap<String, VariableSnapshot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_alias: Option<String>,
+}
+
 #[derive(Debug)]
 struct Variable {
     kind: u8,
@@ -241,6 +319,107 @@ impl Variables {
             .and_then(|frame| frame.remove(name))
             .or_else(|| self.globals.remove(name))
             .map_or(Value::Empty, |variable| variable.value)
+    }
+
+    pub fn snapshot(&self) -> VariablesSnapshot {
+        let globals = self
+            .globals
+            .iter()
+            .map(|(name, var)| {
+                (
+                    name.clone(),
+                    VariableSnapshot {
+                        kind: var.kind,
+                        value: ValueSnapshot::from_value(&var.value),
+                    },
+                )
+            })
+            .collect();
+        let frames = self
+            .frames
+            .iter()
+            .map(|frame| {
+                frame
+                    .iter()
+                    .map(|(name, var)| {
+                        (
+                            name.clone(),
+                            VariableSnapshot {
+                                kind: var.kind,
+                                value: ValueSnapshot::from_value(&var.value),
+                            },
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        VariablesSnapshot {
+            globals,
+            frames,
+            temp_alias: self.temp_alias.clone(),
+        }
+    }
+
+    pub fn restore(snapshot: VariablesSnapshot) -> Result<Self, ScriptError> {
+        let mut globals = HashMap::with_capacity(snapshot.globals.len());
+        for (name, var) in snapshot.globals {
+            if var.kind > 4 {
+                return Err(fail(format!("invalid snapshot variable kind {}", var.kind)));
+            }
+            globals.insert(
+                name,
+                Variable {
+                    kind: var.kind,
+                    value: var.value.into_value()?,
+                },
+            );
+        }
+        let mut frames = Vec::with_capacity(snapshot.frames.len());
+        for frame_snap in snapshot.frames {
+            let mut frame = HashMap::with_capacity(frame_snap.len());
+            for (name, var) in frame_snap {
+                if var.kind > 4 {
+                    return Err(fail(format!("invalid snapshot variable kind {}", var.kind)));
+                }
+                frame.insert(
+                    name,
+                    Variable {
+                        kind: var.kind,
+                        value: var.value.into_value()?,
+                    },
+                );
+            }
+            frames.push(frame);
+        }
+        Ok(Self {
+            globals,
+            frames,
+            temp_alias: snapshot.temp_alias,
+            pending: RefCell::new(Vec::new()),
+        })
+    }
+
+    /// Declared global variable kinds (1=int, 2=float, 3=flag, 4=string),
+    /// inferring from the runtime value when `kind == 0`.
+    pub fn declared_global_kinds(&self) -> HashMap<String, u8> {
+        let mut kinds = HashMap::new();
+        for (name, var) in &self.globals {
+            let kind = if (1..=4).contains(&var.kind) {
+                var.kind
+            } else {
+                match var.value.scalar() {
+                    Value::Int(_) => 1,
+                    Value::Float(_) => 2,
+                    Value::Flag(_) => 3,
+                    Value::Str(_) => 4,
+                    Value::Empty | Value::Array(_) => 0,
+                }
+            };
+            if (1..=4).contains(&kind) {
+                kinds.insert(name.clone(), kind);
+            }
+        }
+        kinds
     }
 
     pub fn evaluate(

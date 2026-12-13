@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub(super) const PAUSED: usize = 0x1c;
 pub(super) const VOLUME: usize = 0x1d;
@@ -12,7 +12,7 @@ pub(super) fn volume_percent(value: i32) -> u16 {
     ((value.clamp(0, 1000) + 5) / 10) as u16
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioTrack {
     pub channel: String,
     pub source: String,
@@ -21,7 +21,7 @@ pub struct AudioTrack {
     pub id: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum AudioEvent {
     Play {
@@ -135,4 +135,27 @@ impl Audio {
             self.stop(&channel, 0);
         }
     }
+
+    pub fn snapshot(&self) -> AudioSnapshot {
+        AudioSnapshot {
+            active: self.active.clone(),
+            sequence: self.sequence,
+        }
+    }
+
+    pub fn restore(snapshot: AudioSnapshot) -> Self {
+        Self {
+            active: snapshot.active,
+            events: Vec::new(),
+            sequence: snapshot.sequence,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct AudioSnapshot {
+    #[serde(default)]
+    pub active: BTreeMap<String, AudioTrack>,
+    #[serde(default)]
+    pub sequence: u64,
 }

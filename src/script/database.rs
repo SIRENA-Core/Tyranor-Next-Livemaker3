@@ -1,6 +1,11 @@
 use std::{collections::HashMap, mem::size_of};
 
-use super::{expression::Value, key, ScriptError};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    expression::{Value, ValueSnapshot},
+    fail, key, ScriptError,
+};
 
 const MAX_TABLES: usize = 256;
 const MAX_TABLE_NAME_BYTES: usize = 1024;
@@ -33,11 +38,36 @@ struct Field {
     kind: FieldKind,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum FieldKind {
     Int,
     Float,
     Flag,
     Text(usize),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct DatabaseSnapshot {
+    #[serde(default)]
+    tables: Vec<TableSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct TableSnapshot {
+    name: String,
+    status: bool,
+    #[serde(default)]
+    fields: Vec<FieldSnapshot>,
+    #[serde(default)]
+    rows: Vec<Vec<ValueSnapshot>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FieldSnapshot {
+    name: String,
+    kind: FieldKind,
 }
 
 impl Database {
@@ -195,6 +225,93 @@ impl Database {
         self.data_bytes = other_data + data.memory_size();
         table.data = data;
         true
+    }
+
+    pub fn snapshot(&self) -> DatabaseSnapshot {
+        let tables = self
+            .tables
+            .iter()
+            .map(|table| TableSnapshot {
+                name: table.name.clone(),
+                status: table.status,
+                fields: table
+                    .data
+                    .fields
+                    .iter()
+                    .map(|field| FieldSnapshot {
+                        name: field.name.clone(),
+                        kind: field.kind.clone(),
+                    })
+                    .collect(),
+                rows: table
+                    .data
+                    .rows
+                    .iter()
+                    .map(|row| row.iter().map(ValueSnapshot::from_value).collect())
+                    .collect(),
+            })
+            .collect();
+        DatabaseSnapshot {
+            tables,
+            active: self.active,
+        }
+    }
+
+    pub fn restore(snapshot: DatabaseSnapshot) -> Result<Self, ScriptError> {
+        if snapshot.tables.len() > MAX_TABLES {
+            return Err(fail("snapshot database exceeds table limit"));
+        }
+        if snapshot
+            .active
+            .is_some_and(|index| index >= snapshot.tables.len())
+        {
+            return Err(fail("snapshot database active table out of range"));
+        }
+        let mut tables = Vec::with_capacity(snapshot.tables.len());
+        let mut data_bytes = 0usize;
+        for table_snap in snapshot.tables {
+            if table_snap.name.is_empty() || table_snap.name.len() > MAX_TABLE_NAME_BYTES {
+                return Err(fail("invalid snapshot database table name"));
+            }
+            if table_snap.fields.len() > MAX_FIELDS || table_snap.rows.len() > MAX_ROWS {
+                return Err(fail("snapshot database table exceeds dimensions"));
+            }
+            let fields: Vec<Field> = table_snap
+                .fields
+                .into_iter()
+                .map(|field| Field {
+                    name: field.name,
+                    kind: field.kind,
+                })
+                .collect();
+            let mut rows = Vec::with_capacity(table_snap.rows.len());
+            for row_snap in table_snap.rows {
+                if row_snap.len() != fields.len() {
+                    return Err(fail("snapshot database row column count mismatch"));
+                }
+                let mut row = Vec::with_capacity(row_snap.len());
+                for cell in row_snap {
+                    row.push(cell.into_value()?);
+                }
+                rows.push(row);
+            }
+            let data = TableData { fields, rows };
+            let mem = data.memory_size();
+            data_bytes = data_bytes
+                .checked_add(mem)
+                .filter(|&total| total <= MAX_DATABASE_BYTES)
+                .ok_or_else(|| fail("snapshot database exceeds memory budget"))?;
+            tables.push(Table {
+                name: table_snap.name,
+                status: table_snap.status,
+                data,
+            });
+        }
+        Ok(Self {
+            tables,
+            active: snapshot.active,
+            data_bytes,
+        })
     }
 }
 

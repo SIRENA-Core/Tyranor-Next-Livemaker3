@@ -2,12 +2,13 @@
 use crate::archive::{key, Result};
 use encoding_rs::{Encoding, SHIFT_JIS, UTF_8};
 use roxmltree::{Document, ParsingOptions};
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 const MAX_BUTTONS: usize = 1024;
 const MAX_XML_BYTES: usize = 2 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuButton {
     pub name: String,
     pub x: i32,

@@ -4,6 +4,7 @@ mod audio;
 mod binary;
 mod database;
 mod expression;
+mod snapshot;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -12,7 +13,7 @@ use std::{
     sync::Arc,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::archive::key;
 use crate::menu::MenuButton;
@@ -25,6 +26,7 @@ use expression::{append, Expression, NameExpression, Value, Variables};
 
 pub use audio::{AudioEvent, AudioTrack};
 pub use binary::Program;
+pub use snapshot::{ResumeTarget, VmSnapshot, SNAPSHOT_VERSION};
 
 const STEP_LIMIT: usize = 20_000;
 const CALL_LIMIT: usize = 64;
@@ -76,57 +78,63 @@ fn fail(message: impl Into<String>) -> ScriptError {
     ScriptError(message.into())
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Scene {
     pub canvas_width: i32,
     pub canvas_height: i32,
+    #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
     pub background: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_layers: Vec<ImageLayer>,
+    #[serde(default)]
     pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_layers: Option<Vec<MessageLayer>>,
+    #[serde(default)]
     pub choices: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choice_images: Vec<ChoiceImage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice_menu: Option<ChoiceMenu>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_input: Option<TextInput>,
     /// Interactive visible Slider and Scrollbar controls on the primary screen.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sliders: Vec<SliderControl>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timed_frames: Vec<TimedFrame>,
     /// Looping tracks to restore when loading this point in input history.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio: Vec<AudioTrack>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_events: Vec<AudioEvent>,
+    #[serde(default)]
     pub audio_sequence: u64,
     /// Host-side screenshot requests (`SaveScreen`) recorded while producing this
     /// scene. The host captures the previously displayed stage, then clears them.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub captures: Vec<ScreenCapture>,
     /// Host-side virtual file copies (`CopyFile`) recorded while producing this scene.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_copies: Vec<FileCopy>,
     /// Native save requests (`GameSave`) recorded while producing this scene.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub save_requests: Vec<SaveRequest>,
     /// Native load requests (`GameLoad`) recorded while producing this scene.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub load_requests: Vec<LoadRequest>,
     /// Non-fatal degradation diagnostics, deduplicated and stable for replay.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(default)]
     pub finished: bool,
 }
 
 /// A `SaveScreen` request: the host captures the stage that was displayed before
 /// this scene into a virtual image. `width`/`height` are 0 for the original size.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenCapture {
     pub name: String,
     pub width: i32,
@@ -135,43 +143,49 @@ pub struct ScreenCapture {
     pub back: bool,
     /// Snapshot of visible back-buffer layers when `back` is true and the back
     /// buffer contains content at capture time.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub back_frame: Option<CaptureFrame>,
 }
 
 /// Composed offscreen frame captured from the back buffer for `SaveScreen(..., TRUE)`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureFrame {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_layers: Vec<ImageLayer>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_layers: Option<Vec<MessageLayer>>,
 }
 
 /// A `CopyFile` request between virtual files, e.g. `mem:` -> `save:`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileCopy {
     pub from: String,
     pub to: String,
 }
 
-/// A `GameSave` request: the host stores the current deterministic position in
-/// the original save slot `slot`, captioned with `caption`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// A `GameSave` request: the host stores the current position in the original
+/// save slot `slot`, captioned with `caption`, optionally resuming at `page:label`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveRequest {
     pub slot: i32,
     pub caption: String,
+    /// Compiled resume chart from `GameSave (0x26)` when non-empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    /// Compiled resume label/line from `GameSave (0x26)` when a resume point is specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<u32>,
 }
 
 /// A `GameLoad` request: the host replaces the current position with slot `slot`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadRequest {
     pub slot: i32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SliderControl {
     pub name: String,
     pub left: i32,
@@ -185,29 +199,30 @@ pub struct SliderControl {
     pub bar_size: i32,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TextInput {
     pub prompt: String,
     pub fields: Vec<TextField>,
     pub submit_label: String,
+    #[serde(default)]
     pub cancel_label: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TextField {
     pub text: String,
     pub ime_mode: i32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageLayer {
     pub left: i32,
     pub top: i32,
-    #[serde(skip_serializing_if = "opaque")]
+    #[serde(default = "default_opacity", skip_serializing_if = "opaque")]
     pub opacity: u8,
     /// Clip rectangle `[left, top, width, height]` in scene coordinates.
     /// Also used by tiled surfaces and (later) Flip transition frames.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip: Option<[i32; 4]>,
     #[serde(flatten)]
     pub content: LayerContent,
@@ -309,20 +324,36 @@ fn transition_scene_frames(
     )
 }
 
+fn default_opacity() -> u8 {
+    255
+}
+
 fn opaque(opacity: &u8) -> bool {
     *opacity == 255
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+fn deserialize_align<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    Ok(match value.as_str() {
+        "center" => "center".into(),
+        "right" => "right".into(),
+        _ => "left".into(),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LayerContent {
     Image {
         source: String,
         /// Selected display frame, only present for animated (multi-frame) GALs.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         frame: Option<u32>,
         /// Display frame count, only present for animated (multi-frame) GALs.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         frames: Option<u32>,
     },
     Fill {
@@ -332,26 +363,29 @@ pub enum LayerContent {
     },
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TimedFrame {
     pub duration_ms: u32,
+    #[serde(default)]
     pub background: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_layers: Vec<ImageLayer>,
+    #[serde(default)]
     pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_layers: Option<Vec<MessageLayer>>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio: Vec<AudioTrack>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_events: Vec<AudioEvent>,
+    #[serde(default)]
     pub audio_sequence: u64,
     /// One-shot playback IDs that must finish before the next frame.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wait_audio: Vec<u64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChoiceImage {
     pub index: usize,
     pub source: String,
@@ -359,7 +393,7 @@ pub struct ChoiceImage {
     pub top: i32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageLayer {
     pub name: String,
     pub text: String,
@@ -372,7 +406,7 @@ pub struct MessageLayer {
     pub style: StageTextStyle,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageTextStyle {
     pub margin_left: i32,
     pub margin_top: i32,
@@ -380,40 +414,42 @@ pub struct StageTextStyle {
     pub margin_bottom: i32,
     pub font_size: i32,
     pub line_spacing: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_family: Option<String>,
     pub color: String,
-    pub align: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "deserialize_align")]
+    pub align: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_color: Option<String>,
     pub opacity: u8,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow_color: Option<String>,
     pub shadow_size: i32,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChoiceMenu {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub y: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<i32>,
     #[serde(flatten)]
     pub style: StageTextStyle,
+    #[serde(default)]
     pub rows: Vec<ChoiceMenuRow>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChoiceMenuRow {
     pub row: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
     pub text: String,
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub checked: bool,
 }
 
@@ -649,9 +685,9 @@ impl StageTextStyle {
                 .filter(|font| !font.is_empty()),
             color: color(FONT_COLOR).unwrap_or_else(|| "#FFFFFF".into()),
             align: match object.number(H_ALIGN, 0) {
-                1 => "center",
-                2 => "right",
-                _ => "left",
+                1 => "center".into(),
+                2 => "right".into(),
+                _ => "left".into(),
             },
             background_color: color(9),
             opacity: object.number(0x0c, 255).clamp(0, 255) as u8,
@@ -663,6 +699,7 @@ impl StageTextStyle {
 }
 
 pub struct Vm {
+    entry: String,
     scripts: HashMap<String, Script>,
     previews: HashMap<String, Result<Arc<Vec<MenuButton>>, String>>,
     image_sizes: HashMap<String, (i32, i32)>,
@@ -699,6 +736,9 @@ pub struct Vm {
     pending_copies: Vec<FileCopy>,
     /// Native save requests recorded since the last yielded scene.
     pending_saves: Vec<SaveRequest>,
+    /// Snapshots captured at `GameSave (0x26)` when a `page`/`label` resume
+    /// point was compiled into the instruction.
+    pending_save_snapshots: BTreeMap<i32, VmSnapshot>,
     /// Native load requests recorded since the last yielded scene.
     pending_loads: Vec<LoadRequest>,
     /// Game folder owning `livemaker-saves/native` (None outside a real game).
@@ -801,6 +841,7 @@ impl Vm {
         self.pending_captures.clear();
         self.pending_copies.clear();
         self.pending_saves.clear();
+        self.pending_save_snapshots.clear();
         self.pending_loads.clear();
         self.history_count = 0;
         self.calls.clear();
@@ -817,25 +858,70 @@ impl Vm {
             self.import_variable(name, *kind, value.clone())?;
         }
         let program = self.program(&path)?;
-        let pc = if line == 0 {
-            0
-        } else if program
-            .instructions
-            .get(line as usize)
-            .is_some_and(|item| matches!(item.command, Command::Label(_)))
-        {
-            line as usize
-        } else if let Some(target) = program.labels.get(&line) {
-            *target
-        } else if (line as usize) < program.instructions.len() {
-            // Developer jumps also accept a raw instruction line.
-            line as usize
-        } else {
-            return Err(fail(format!("{path}: missing label at line {line}")));
-        };
+        let pc = snapshot::resolve_target_pc(&program, &path, line)?;
         self.frame = Frame::new(path);
         self.frame.pc = pc;
         self.resume()
+    }
+
+    /// Snapshot captured when `GameSave (0x26)` ran for `slot` with an explicit
+    /// `page`/`label` resume target during the most recent yielded scene.
+    pub fn save_snapshot(&self, slot: i32) -> Option<&VmSnapshot> {
+        self.pending_save_snapshots.get(&slot)
+    }
+
+    /// Returns declared global variable kinds (1=int, 2=float, 3=flag, 4=string)
+    /// gathered from `live.lpb` project settings, engine defaults, and global
+    /// `VarNew` instructions across loaded scripts.
+    pub fn declared_variable_kinds(&mut self) -> HashMap<String, u8> {
+        let mut kinds = self.variables.declared_global_kinds();
+        let script_paths: Vec<String> = self.scripts.keys().cloned().collect();
+        for path in script_paths {
+            let Ok(program) = self.program(&path) else {
+                continue;
+            };
+            for item in &program.instructions {
+                if let Command::Declare {
+                    name, kind, scope, ..
+                } = &item.command
+                {
+                    if *scope == 0 && (1..=4).contains(kind) {
+                        kinds.entry(name.clone()).or_insert(*kind);
+                    }
+                }
+            }
+        }
+        kinds
+    }
+
+    /// Discovers startup initialization charts called by the project's entry
+    /// script before the first interactive wait/text yield, without hardcoding
+    /// game-specific filenames.
+    pub fn startup_init_charts(&mut self) -> Vec<String> {
+        let entry = self.entry.clone();
+        let Ok(program) = self.program(&entry) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for item in &program.instructions {
+            match &item.command {
+                Command::Call { target, .. } => {
+                    if !target.path.is_empty() {
+                        if let Ok(normalized) = key(&target.path) {
+                            if normalized != entry
+                                && self.scripts.contains_key(&normalized)
+                                && !found.contains(&normalized)
+                            {
+                                found.push(normalized);
+                            }
+                        }
+                    }
+                }
+                Command::Wait { .. } | Command::Text { .. } | Command::Menu(_) => break,
+                _ => {}
+            }
+        }
+        found
     }
 
     pub fn new(entry: &str) -> Result<Self, ScriptError> {
@@ -843,6 +929,7 @@ impl Vm {
         let mut variables = Variables::default();
         init_variables(&mut variables)?;
         Ok(Self {
+            entry: entry.clone(),
             scripts: HashMap::new(),
             previews: HashMap::new(),
             image_sizes: HashMap::new(),
@@ -871,6 +958,7 @@ impl Vm {
             pending_captures: Vec::new(),
             pending_copies: Vec::new(),
             pending_saves: Vec::new(),
+            pending_save_snapshots: BTreeMap::new(),
             pending_loads: Vec::new(),
             game_folder: None,
             history_count: 0,
@@ -1147,6 +1235,7 @@ impl Vm {
 
     fn resume(&mut self) -> Result<&Scene, ScriptError> {
         self.scene.timed_frames.clear();
+        self.pending_save_snapshots.clear();
         self.presented_buttons = None;
         self.parked_at_wait = false;
         let input = self.input_pending;
@@ -1915,14 +2004,27 @@ impl Vm {
                 label,
                 caption,
             } => {
-                // The compiled page/label identify where the original engine
-                // resumes a save; host replay replaces that mechanism. Keep them
-                // consumed so the record boundary and future use stay explicit.
-                let _ = (page, label);
                 let slot = self.eval(slot)?;
                 let caption = self.eval_string(caption)?;
+                let has_resume = !page.is_empty() || *label != 0;
                 match save_slot_number(&slot) {
-                    Some(slot) => self.pending_saves.push(SaveRequest { slot, caption }),
+                    Some(slot) => {
+                        if has_resume {
+                            let target = ResumeTarget {
+                                page: page.clone(),
+                                label: *label,
+                            };
+                            if let Ok(snap) = self.snapshot_with_resume(Some(target)) {
+                                self.pending_save_snapshots.insert(slot, snap);
+                            }
+                        }
+                        self.pending_saves.push(SaveRequest {
+                            slot,
+                            caption,
+                            page: (!page.is_empty()).then(|| page.clone()),
+                            label: has_resume.then_some(*label),
+                        });
+                    }
                     None => self.warn(format!(
                         "GameSave (0x26) slot {slot:?} is not a valid save slot; request skipped"
                     )),
@@ -5374,14 +5476,16 @@ mod tests {
             scene.save_requests,
             [SaveRequest {
                 slot: 3,
-                caption: "4. 12/24 13:45 label".into()
+                caption: "4. 12/24 13:45 label".into(),
+                page: Some("save.lsb".into()),
+                label: Some(46),
             }]
         );
         assert_eq!(scene.load_requests, [LoadRequest { slot: 3 }]);
         let json = serde_json::to_value(scene).unwrap();
         assert_eq!(
             json["save_requests"],
-            json!([{"slot": 3, "caption": "4. 12/24 13:45 label"}])
+            json!([{"slot": 3, "caption": "4. 12/24 13:45 label", "page": "save.lsb", "label": 46}])
         );
         assert_eq!(json["load_requests"], json!([{"slot": 3}]));
 
@@ -6025,6 +6129,349 @@ mod tests {
                 scene.warnings
             );
         }
+    }
+
+    #[test]
+    fn vm_snapshot_round_trips_full_runtime_state_losslessly() {
+        use super::expression::{Operand, Operation};
+
+        let make_vm = || {
+            let mut vm = Vm::new("main.lsb").unwrap();
+            let mut program = Program {
+                version: 117,
+                flags: 0,
+                instructions: vec![
+                    instruction(Command::Declare {
+                        name: "SCORE".into(),
+                        kind: 1,
+                        initial: number(10),
+                        scope: 0,
+                    }),
+                    instruction(Command::Declare {
+                        name: "HERO".into(),
+                        kind: 4,
+                        initial: string("Fina"),
+                        scope: 0,
+                    }),
+                    instruction(Command::Sound(BTreeMap::from([
+                        (1, string("bgm")),
+                        (3, string("sound\\town.ogg")),
+                        (REPEAT, number(1)),
+                        (VOLUME, number(800)),
+                    ]))),
+                    instruction(Command::MediaPlay(string("bgm"))),
+                    instruction(Command::MessageBox(BTreeMap::from([
+                        (1, string("msg")),
+                        (4, number(10)),
+                        (5, number(20)),
+                        (6, number(400)),
+                        (7, number(120)),
+                    ]))),
+                    instruction(Command::Slider(BTreeMap::from([
+                        (1, string("vol")),
+                        (4, number(20)),
+                        (5, number(200)),
+                        (6, number(200)),
+                        (7, number(24)),
+                        (MIN_VALUE, number(0)),
+                        (MAX_VALUE, number(100)),
+                        (CURRENT_VALUE, number(50)),
+                    ]))),
+                    instruction(Command::Text {
+                        text: vec![Word::Text("first page".into()), Word::Variable("HERO".into())],
+                        target: string("msg"),
+                        history: Expression(Vec::new()),
+                        wait: Expression(Vec::new()),
+                        stop_event: Expression(Vec::new()),
+                    }),
+                    instruction(wait_for(literal(Value::Flag(true)), 0)),
+                    instruction(Command::Calc(Expression(vec![Operation {
+                        opcode: 2,
+                        destination: "SCORE".into(),
+                        function: None,
+                        args: vec![Operand::Variable("SCORE".into()), Operand::Literal(Value::Int(5))],
+                    }]))),
+                    instruction(Command::Text {
+                        text: vec![Word::Text("after ".into()), Word::Variable("SCORE".into())],
+                        target: string("msg"),
+                        history: Expression(Vec::new()),
+                        wait: Expression(Vec::new()),
+                        stop_event: Expression(Vec::new()),
+                    }),
+                    instruction(Command::Terminate),
+                ],
+                labels: HashMap::new(),
+                warnings: Vec::new(),
+            };
+            program.labels.insert(1, 0);
+            vm.scripts
+                .insert("main.lsb".into(), Script::Loaded(Arc::new(program)));
+            vm.insert_text_resource("items.tsv", b"ID\tNAME\n1\tHerb\n")
+                .unwrap();
+            vm
+        };
+
+        let mut live = make_vm();
+        // Create & mutate a database table before yielding.
+        assert_eq!(
+            live.eval(&function(0x57, vec![Value::Str("items".into()), Value::Flag(false)]))
+                .unwrap(),
+            Value::Flag(true)
+        );
+        assert_eq!(
+            live.eval(&function(0x6b, vec![Value::Str("items.tsv".into())]))
+                .unwrap(),
+            Value::Flag(true)
+        );
+        assert_eq!(
+            live.eval(&function(
+                0x73,
+                vec![
+                    Value::Str("items".into()),
+                    Value::Str("ID".into()),
+                    Value::Str("1".into()),
+                    Value::Flag(false),
+                    Value::Flag(false),
+                    Value::Str("NAME".into()),
+                    Value::Str("Potion".into()),
+                ]
+            ))
+            .unwrap(),
+            Value::Flag(true)
+        );
+
+        let before = live.advance(None).unwrap().clone();
+        assert_eq!(before.text, "first pageFina");
+        assert_eq!(before.audio.len(), 1);
+        assert_eq!(before.audio[0].source, "sound\\town.ogg");
+        assert_eq!(before.sliders.len(), 1);
+        assert_eq!(before.sliders[0].value, 50);
+
+        let json = serde_json::to_string(&live.snapshot().unwrap()).unwrap();
+        let parsed: VmSnapshot = serde_json::from_str(&json).unwrap();
+        let mut restored = make_vm();
+        let restored_scene = restored.restore_snapshot(parsed).unwrap().clone();
+        assert_eq!(
+            serde_json::to_string(&restored_scene).unwrap(),
+            serde_json::to_string(&before).unwrap()
+        );
+        // Verify database mutation survived snapshot round-trip.
+        assert_eq!(
+            restored
+                .eval(&function(
+                    0x72,
+                    vec![
+                        Value::Str("items".into()),
+                        Value::Str("ID".into()),
+                        Value::Str("1".into()),
+                        Value::Flag(false),
+                        Value::Flag(false),
+                        Value::Str("NAME".into()),
+                        Value::Str("missing".into()),
+                    ]
+                ))
+                .unwrap(),
+            Value::Str("Potion".into())
+        );
+        // Continuing both VMs must produce identical next scenes.
+        let live_next = serde_json::to_string(live.advance(None).unwrap()).unwrap();
+        let restored_next = serde_json::to_string(restored.advance(None).unwrap()).unwrap();
+        assert_eq!(restored_next, live_next);
+        assert!(restored_next.contains("after 15"));
+    }
+
+    #[test]
+    fn vm_snapshot_long_session_exceeding_5000_steps_restores_losslessly() {
+        use super::expression::{Operand, Operation};
+
+        let make_loop_vm = || {
+            let mut vm = Vm::new("loop.lsb").unwrap();
+            let program = Program {
+                version: 117,
+                flags: 0,
+                instructions: vec![
+                    instruction(Command::Declare {
+                        name: "STEP".into(),
+                        kind: 1,
+                        initial: number(0),
+                        scope: 0,
+                    }),
+                    instruction(Command::Label("loop".into())),
+                    instruction(Command::Calc(Expression(vec![Operation {
+                        opcode: 2,
+                        destination: "STEP".into(),
+                        function: None,
+                        args: vec![
+                            Operand::Variable("STEP".into()),
+                            Operand::Literal(Value::Int(1)),
+                        ],
+                    }]))),
+                    instruction(Command::ClearText(Expression(Vec::new()))),
+                    instruction(Command::Text {
+                        text: vec![Word::Text("step=".into()), Word::Variable("STEP".into())],
+                        target: Expression(Vec::new()),
+                        history: Expression(Vec::new()),
+                        wait: Expression(Vec::new()),
+                        stop_event: Expression(Vec::new()),
+                    }),
+                    instruction(wait_for(literal(Value::Flag(true)), 0)),
+                    instruction(Command::Jump(
+                        Target {
+                            path: String::new(),
+                            line: 1,
+                        },
+                        Expression(Vec::new()),
+                    )),
+                ],
+                labels: HashMap::from([(1, 1)]),
+                warnings: Vec::new(),
+            };
+            vm.scripts
+                .insert("loop.lsb".into(), Script::Loaded(Arc::new(program)));
+            vm
+        };
+
+        let mut vm = make_loop_vm();
+        let first = vm.advance(None).unwrap();
+        assert_eq!(first.text, "step=1");
+        // Advance past MAX_INPUTS (4096) to 5,050 steps total.
+        for _ in 1..5050 {
+            vm.advance(None).unwrap();
+        }
+        assert_eq!(vm.scene.text, "step=5050");
+
+        let json = serde_json::to_string(&vm.snapshot().unwrap()).unwrap();
+        let snap: VmSnapshot = serde_json::from_str(&json).unwrap();
+        let mut restored = make_loop_vm();
+        assert_eq!(restored.restore_snapshot(snap).unwrap().text, "step=5050");
+
+        for expected in 5051..=5060 {
+            let live_text = vm.advance(None).unwrap().text.clone();
+            let restored_text = restored.advance(None).unwrap().text.clone();
+            assert_eq!(live_text, format!("step={expected}"));
+            assert_eq!(restored_text, live_text);
+        }
+    }
+
+    #[test]
+    fn game_save_resume_target_snapshot_jumps_to_compiled_page_and_label() {
+        let make_vm = || {
+            let mut vm = Vm::new("main.lsb").unwrap();
+            let main_prog = Program {
+                version: 117,
+                flags: 0,
+                instructions: vec![
+                    instruction(Command::Declare {
+                        name: "GOLD".into(),
+                        kind: 1,
+                        initial: number(2482),
+                        scope: 0,
+                    }),
+                    instruction(Command::Call {
+                        target: Target {
+                            path: "save_menu.lsb".into(),
+                            line: 0,
+                        },
+                        result: String::new(),
+                        condition: Expression(Vec::new()),
+                        params: Vec::new(),
+                    }),
+                    instruction(Command::Terminate),
+                ],
+                labels: HashMap::new(),
+                warnings: Vec::new(),
+            };
+            let save_menu = Program {
+                version: 117,
+                flags: 0,
+                instructions: vec![
+                    instruction(Command::GameSave {
+                        slot: number(2),
+                        page: "field.lsb".into(),
+                        label: 7,
+                        caption: string("3. Village"),
+                    }),
+                    instruction(text_command(vec![Word::Text("Save menu screen".into())])),
+                    instruction(Command::Exit(Expression(Vec::new()))),
+                ],
+                labels: HashMap::new(),
+                warnings: Vec::new(),
+            };
+            let field = Program {
+                version: 117,
+                flags: 0,
+                instructions: vec![
+                    instruction(text_command(vec![Word::Text("Wrong start".into())])),
+                    instruction(Command::Label("resume_here".into())),
+                    instruction(Command::Text {
+                        text: vec![Word::Text("Field gold=".into()), Word::Variable("GOLD".into())],
+                        target: Expression(Vec::new()),
+                        history: Expression(Vec::new()),
+                        wait: Expression(Vec::new()),
+                        stop_event: Expression(Vec::new()),
+                    }),
+                    instruction(Command::Terminate),
+                ],
+                labels: HashMap::from([(7, 1)]),
+                warnings: Vec::new(),
+            };
+            vm.scripts
+                .insert("main.lsb".into(), Script::Loaded(Arc::new(main_prog)));
+            vm.scripts
+                .insert("save_menu.lsb".into(), Script::Loaded(Arc::new(save_menu)));
+            vm.scripts
+                .insert("field.lsb".into(), Script::Loaded(Arc::new(field)));
+            vm
+        };
+
+        let mut vm = make_vm();
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text, "Save menu screen");
+        assert_eq!(
+            scene.save_requests,
+            [SaveRequest {
+                slot: 2,
+                caption: "3. Village".into(),
+                page: Some("field.lsb".into()),
+                label: Some(7),
+            }]
+        );
+        let snap = vm.save_snapshot(2).expect("resume-target snapshot captured").clone();
+        assert_eq!(
+            snap.resume_target,
+            Some(ResumeTarget {
+                page: "field.lsb".into(),
+                label: 7,
+            })
+        );
+        let serialized = serde_json::to_string(&snap).unwrap();
+        let decoded: VmSnapshot = serde_json::from_str(&serialized).unwrap();
+
+        let mut fresh = make_vm();
+        let resumed = fresh.restore_snapshot(decoded).unwrap();
+        assert_eq!(resumed.text, "Field gold=2482");
+        assert!(resumed.save_requests.is_empty());
+    }
+
+    #[test]
+    fn corrupt_snapshots_are_rejected_without_mutating_live_vm() {
+        let mut vm = program_vm(vec![
+            text_command(vec![Word::Text("alive".into())]),
+            Command::Terminate,
+        ]);
+        assert_eq!(vm.advance(None).unwrap().text, "alive");
+        let valid = vm.snapshot().unwrap();
+
+        let mut wrong_ver = valid.clone();
+        wrong_ver.version = SNAPSHOT_VERSION + 99;
+        assert!(vm.restore_snapshot(wrong_ver).is_err());
+        assert_eq!(vm.scene.text, "alive");
+
+        let mut bad_json: serde_json::Value = serde_json::to_value(&valid).unwrap();
+        bad_json["frame"]["pc"] = json!(9999);
+        let bad_pc: VmSnapshot = serde_json::from_value(bad_json).unwrap();
+        assert!(vm.restore_snapshot(bad_pc).is_err());
+        assert_eq!(vm.scene.text, "alive");
     }
 }
 
