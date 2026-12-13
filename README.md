@@ -31,9 +31,9 @@
 
 音乐和音效从游戏包读取。脚本可以设置循环、音量和淡出，或等待一个音效播放完成再继续。切到后台会暂停声音，回到前台后继续。
 
-到达对白或可点击的探索场景时，打开右上角游戏菜单，点「存档」并选择槽位。下次从 Tyranor Next 重新打开游戏，可以直接在标题页从游戏菜单选择「读档」恢复。每款游戏有三个槽，覆盖旧档时会再次确认。文件保存在游戏目录的 `livemaker-saves/`，模块向 Tyranor Next 声明了这个存档目录。存档绑定游戏数据并记录输入顺序，恢复时会核对场景。读档会从头播放该处的循环音乐，并跳过已经播放的短音效。
+到达对白或可点击的探索场景时，打开右上角游戏菜单，点「存档」并选择槽位。下次从 Tyranor Next 重新打开游戏，可以直接在标题页从游戏菜单选择「读档」恢复。每款游戏有三个槽，覆盖旧档时会再次确认。文件保存在游戏目录的 `livemaker-saves/`，模块向 Tyranor Next 声明了这个存档目录。存档绑定游戏数据并校验场景摘要，读档会从头播放该处的循环音乐，并跳过已经播放的短音效。
 
-模块存档采用自己的格式（v3 起记录定时帧索引并使用完整场景摘要校验），每份存档最多支持 4096 次输入（序列化后最多 128 KiB）。旧版本的数字输入存档仍可读取。封包较大时按文件大小、修改时间和 inode 缓存摘要，避免每次存档都重新哈希整个游戏。原作剧本中的 `GameSave`/`GameLoad`/`GetSaveCaption`/`ListSaveCaption` 已桥接到 `<game>/livemaker-saves/native/` 槽位（`ListSaveCaption` 支持写回槽号与标题输出数组；底层仍受输入重放上限限制，且未利用 `page`/`label` 恢复点）；Windows 原版 `save.dat` 目前支持只读变量导入，写回仍待实现。[实测记录](KARE-NO-OMOIDE.md)
+模块存档现已升级为 v4 VM 状态快照格式（记录完整变量表、调用栈、对象树、菜单、定时器/运动、音频循环与数据库状态，并结合定时帧索引与完整场景摘要校验），同时向下兼容读取旧版 v1–v3 输入重放存档，彻底解除原有 4096 步 / 128 KiB 输入历史上限。封包较大时按文件大小、修改时间和 inode 缓存摘要，避免每次存档都重新哈希整个游戏。原作剧本中的 `GameSave`/`GameLoad`/`GetSaveCaption`/`ListSaveCaption` 已桥接到 `<game>/livemaker-saves/native/` 的 v2 快照槽位（向下兼容 v1 重放槽位；`ListSaveCaption` 支持写回槽号与标题输出数组，`GameSave` 支持按编译期 `page`/`label` 恢复点捕获快照并跳转恢复）。Windows 原版 `save.dat`（`GAMESAVEDATA` v200–v202）支持通用只读导入，自动解码变量表、调用栈与恢复点，Android 端已提供常规「导入原生存档」菜单且导入后可直接通过快照继续存档；写回 Windows 原版 `save.dat` 仍为可选项。[实测记录](KARE-NO-OMOIDE.md)
 
 ## 当前兼容范围
 
@@ -46,13 +46,13 @@
 - `SaveScreen`/`CopyFile` 虚拟截图支持 `mem:`/`runimage/` 内存缓存与 `save:` PNG 持久化、单边等比缩放，以及 `back = TRUE` 时的后台缓冲图层快照。
 - 尚未实现的 Movie、粒子/火焰、Map/Wave 表面、CallHist 历史回放等指令会记录警告并跳过，不再让场景中止。未知 TpWord 修饰、内联图片和可点击文字同样降级为警告。
 - 支持剧本中的定时静止画面及连续片尾卡。支持音乐、音效和模块内存读档。运行时支持游戏初始化和结束时使用的建表、TSV 导入、表枚举和删除操作。
-- 正常翻页复用当前 VM。读入较早存档、切换游戏文件，或进程重建时，模块按保存的输入重放恢复进度。文本提交和取消与点击一样进入历史，旧版点击存档保留兼容。
+- 正常交互通过单步会话推进（无 4096 步历史上限），新存档统一写入 VM 状态快照并可即时还原；读入旧版 v1–v3 存档时仍保留输入重放兼容。
 
 ### 明确不支持
 
 - 视频/电影播放、粒子与火焰特效、Map/Wave 表面。
 - 桌面 CLI 端的 `SaveScreen` 像素抓取（Android 端已落地 `mem:`/`runimage/` 内存截图与 `save:` PNG 缩略图管线）。
-- Windows 原版 `save.dat` 写回与长流程状态快照（原作自带存档/读档已桥接到模块原生槽位，但仍依赖上限 4096 步的输入重放；`save.dat` 目前仅支持只读导入）。
+- Windows 原版 `save.dat` 写回（当前 `save.dat` 已支持 v200–v202 通用只读导入并自动定位恢复点，导入后可通过模块快照存档持久化）。
 - `CallHist` 历史回放界面与内联图片/可点击文字排版、ruby 注音。
 - LiveCinema 关键帧时间轴和复杂几何擦除（当前 `Flip` 统一使用淡入淡出）。
 
@@ -80,10 +80,10 @@ Rust 的封包、脚本和安卓桥接代码在 [src](src)，模块描述、Andr
 
 ## 验证记录
 
-### 0.9.1 后开发进展（Phase 1）
+### 0.9.1 后开发进展（Phase 1–2）
 
-- 桌面与跨平台验证：Windows `cargo test --locked` 共 118 项通过（+8 项回归测试），`cargo check --all-targets` 与 `cargo check --locked --lib --target aarch64-linux-android` 均无告警；Android 资源、`javac` 与 `d8` DEX 编译通过。
-- 新增与修复：`ListSaveCaption (0x86)` 输出数组写回、`SaveScreen` 后台缓冲快照与单边等比缩放、空存档名连续提交防调用栈溢出、GAL 调色板/帧级 `TransColor` 与 `PR_INDEX` 显式选帧修复，以及 `Slider`/`Scrollbar` 触控交互与回调闭环。实机/模拟器 APK 画面复验待后续打包验证。
+- **Phase 2（VM 状态快照与原生存档互通）**：桌面 `cargo test --locked` 共 125 项通过（+7 项回归测试），`cargo check --all-targets` 与 `cargo check --locked --lib --target aarch64-linux-android` 均零告警；Android 资源（`aapt2`）、`javac` 与 `d8` DEX 编译通过。落地 `VmSnapshot`（Checkpoint v4 / Native Slot v2，向下兼容 v1–v3 / v1 重放）与无步数上限单步会话推进（已通过 5050 步模拟快照往返测试）；`GameSave (0x26)` 支持编译期 `page`/`label` 恢复点快照；`save.dat`（`GAMESAVEDATA`）支持 v200–v202 前置类型字节表与执行帧/调用栈解码（已用真实 v202 `save.dat` 槽位验证解出 429 个变量与 3 条执行帧），基于 `live.lpb` + `VarNew` 类型表移除 `CGBASEDIR`、`INIT_CHARTS` 与 `MAP_DISPATCHER` 硬编码；Android 端将原生存档导入转正为「导入原生存档」常规入口且支持导入后再存档。
+- **Phase 1（止血修复与交互闭环）**：`ListSaveCaption (0x86)` 输出数组写回、`SaveScreen` 后台缓冲快照与单边等比缩放、空存档名连续提交防调用栈溢出、GAL 调色板/帧级 `TransColor` 与 `PR_INDEX` 显式选帧修复，以及 `Slider`/`Scrollbar` 触控交互与回调闭环。Phase 1–2 的实机/模拟器 APK 画面与交互复验待后续打包验证。
 
 ### 0.9.1 桌面与 APK
 
