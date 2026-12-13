@@ -44,10 +44,57 @@ impl<'a> Reader<'a> {
     }
 }
 
+struct TpRandom {
+    seed: u32,
+    current: u32,
+}
+
+impl TpRandom {
+    fn new(seed: u32) -> Self {
+        Self { seed, current: 0 }
+    }
+
+    fn next(&mut self) -> u32 {
+        self.current = self.current.wrapping_mul(5).wrapping_add(self.seed);
+        self.current
+    }
+}
+
+fn random_sequence(count: usize, seed: u32) -> Vec<usize> {
+    let mut rng = TpRandom::new(seed);
+    let mut order: Vec<usize> = (0..count).collect();
+    let mut seq = Vec::with_capacity(count);
+    for _ in 0..count {
+        let index = (rng.next() as usize) % order.len();
+        seq.push(order.remove(index));
+    }
+    seq
+}
+
+#[inline]
+fn read_nibble(row: &[u8], pixel: usize) -> u8 {
+    let byte = row[pixel / 2];
+    if pixel % 2 == 0 {
+        byte >> 4
+    } else {
+        byte & 0x0f
+    }
+}
+
+#[inline]
+fn write_nibble(row: &mut [u8], pixel: usize, nibble: u8) {
+    let slot = &mut row[pixel / 2];
+    if pixel % 2 == 0 {
+        *slot = (*slot & 0x0f) | (nibble << 4);
+    } else {
+        *slot = (*slot & 0xf0) | (nibble & 0x0f);
+    }
+}
+
 /// Decoded rasters of one layer, retained as tile sources for later frames.
-struct CachedLayer {
-    pixels: Vec<u8>,
-    alpha: Option<Vec<u8>>,
+pub(super) struct CachedLayer {
+    pub(super) pixels: Vec<u8>,
+    pub(super) alpha: Option<Vec<u8>>,
 }
 
 impl CachedLayer {
@@ -56,12 +103,12 @@ impl CachedLayer {
     }
 }
 
-struct CachedFrame {
-    layers: Vec<CachedLayer>,
+pub(super) struct CachedFrame {
+    pub(super) layers: Vec<CachedLayer>,
 }
 
 impl CachedFrame {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.layers.iter().map(CachedLayer::len).sum()
     }
 }
@@ -118,6 +165,8 @@ impl Plane {
         stored: &[u8],
         compressed: bool,
         tile: Option<(usize, usize)>,
+        randomized: bool,
+        key: u32,
         cache: &[CachedFrame],
         alpha: bool,
     ) -> Result<Vec<u8>, String> {
@@ -128,34 +177,64 @@ impl Plane {
             if data.len() != plane_bytes {
                 return Err("Incorrect GAL scanline data length".into());
             }
-            return Ok(data.into_owned());
+            if !randomized {
+                return Ok(data.into_owned());
+            }
+            let mut raster = vec![0u8; plane_bytes];
+            for (src_row, dst_row) in random_sequence(self.height, key).into_iter().enumerate() {
+                let src = src_row * stride;
+                let dst = dst_row * stride;
+                raster[dst..dst + stride].copy_from_slice(&data[src..src + stride]);
+            }
+            return Ok(raster);
         };
         let columns = self.width.div_ceil(tile_width);
         let rows = self.height.div_ceil(tile_height);
-        if columns > 1 && self.bits == 4 && tile_width % 2 != 0 {
-            return Err("Unsupported odd-width GAL tiles with a 4-bit palette".into());
-        }
-        let table_bytes = columns * rows * 8;
+        let count = columns * rows;
+        let table_bytes = count * 8;
         let data = unpack_bytes(stored, compressed, table_bytes + plane_bytes)?;
         let mut payload = Reader(&data);
         let mut table = Reader(payload.read(table_bytes)?);
-        let mut raster = vec![0; plane_bytes];
-        for index in 0..columns * rows {
-            // Each entry describes either literal rows, an earlier tile on this
-            // plane, or the same tile of an earlier frame.
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
             let kind = table.word()? as i32;
             let reference = table.word()? as usize;
+            entries.push((kind, reference));
+        }
+        if randomized {
+            let mut unshuffled = vec![(0i32, 0usize); count];
+            for (src_idx, dst_idx) in random_sequence(count, key).into_iter().enumerate() {
+                unshuffled[dst_idx] = entries[src_idx];
+            }
+            entries = unshuffled;
+        }
+        let nibble_mode = self.bits == 4 && tile_width % 2 != 0;
+        let mut raster = vec![0; plane_bytes];
+        for (index, (kind, reference)) in entries.into_iter().enumerate() {
+            // Each entry describes either literal rows, an earlier tile on this
+            // plane, or the same tile of an earlier frame.
             let x = (index % columns) * tile_width;
             let y = (index / columns) * tile_height;
             let run_width = tile_width.min(self.width - x);
             let run_height = tile_height.min(self.height - y);
             let run_bytes = self.row_bytes(run_width);
-            let dest = y * stride + self.row_bytes(x);
             match kind {
                 -1 => {
-                    for row in 0..run_height {
-                        let start = dest + row * stride;
-                        raster[start..start + run_bytes].copy_from_slice(payload.read(run_bytes)?);
+                    if nibble_mode {
+                        for row in 0..run_height {
+                            let literal = payload.read(run_bytes)?;
+                            let dst_row = &mut raster[(y + row) * stride..(y + row + 1) * stride];
+                            for dx in 0..run_width {
+                                write_nibble(dst_row, x + dx, read_nibble(literal, dx));
+                            }
+                        }
+                    } else {
+                        let dest = y * stride + self.row_bytes(x);
+                        for row in 0..run_height {
+                            let start = dest + row * stride;
+                            raster[start..start + run_bytes]
+                                .copy_from_slice(payload.read(run_bytes)?);
+                        }
                     }
                 }
                 -2 => {
@@ -167,10 +246,29 @@ impl Plane {
                     if source_x + run_width > self.width || source_y + run_height > self.height {
                         return Err("GAL tile reference extends past the source tile".into());
                     }
-                    let source = source_y * stride + self.row_bytes(source_x);
-                    for row in 0..run_height {
-                        let start = source + row * stride;
-                        raster.copy_within(start..start + run_bytes, dest + row * stride);
+                    if nibble_mode {
+                        for row in 0..run_height {
+                            let src_base = (source_y + row) * stride;
+                            let dst_base = (y + row) * stride;
+                            for dx in 0..run_width {
+                                let nibble = read_nibble(
+                                    &raster[src_base..src_base + stride],
+                                    source_x + dx,
+                                );
+                                write_nibble(
+                                    &mut raster[dst_base..dst_base + stride],
+                                    x + dx,
+                                    nibble,
+                                );
+                            }
+                        }
+                    } else {
+                        let dest = y * stride + self.row_bytes(x);
+                        let source = source_y * stride + self.row_bytes(source_x);
+                        for row in 0..run_height {
+                            let start = source + row * stride;
+                            raster.copy_within(start..start + run_bytes, dest + row * stride);
+                        }
                     }
                 }
                 kind if kind >= 0 => {
@@ -178,11 +276,21 @@ impl Plane {
                     if source.len() < plane_bytes {
                         return Err("GAL cross-frame tile source is too small".into());
                     }
-                    let start = y * stride + self.row_bytes(x);
-                    for row in 0..run_height {
-                        let src = start + row * stride;
-                        let dst = dest + row * stride;
-                        raster[dst..dst + run_bytes].copy_from_slice(&source[src..src + run_bytes]);
+                    if nibble_mode {
+                        for row in 0..run_height {
+                            let src_row = &source[(y + row) * stride..(y + row + 1) * stride];
+                            let dst_row = &mut raster[(y + row) * stride..(y + row + 1) * stride];
+                            for dx in 0..run_width {
+                                write_nibble(dst_row, x + dx, read_nibble(src_row, x + dx));
+                            }
+                        }
+                    } else {
+                        let start = y * stride + self.row_bytes(x);
+                        for row in 0..run_height {
+                            let src = start + row * stride;
+                            raster[src..src + run_bytes]
+                                .copy_from_slice(&source[src..src + run_bytes]);
+                        }
                     }
                 }
                 _ => return Err("Unsupported GAL tile reference".into()),
@@ -441,20 +549,38 @@ struct FrameSpec<'a> {
 struct Table<'a> {
     plane: Plane,
     tile: Option<(usize, usize)>,
+    randomized: bool,
     compression: Compression,
     frames: Vec<FrameSpec<'a>>,
 }
 
 impl Table<'_> {
-    fn layer_color(&self, layer: &Layer<'_>, cache: &[CachedFrame]) -> Result<Vec<u8>, String> {
+    fn layer_color(
+        &self,
+        layer: &Layer<'_>,
+        cache: &[CachedFrame],
+        key: u32,
+    ) -> Result<Vec<u8>, String> {
         match self.compression {
             Compression::Jpeg => jpeg_colors(layer.pixels, self.plane),
-            Compression::Raw => self
-                .plane
-                .unpack(layer.pixels, false, self.tile, cache, false),
-            Compression::Zlib => self
-                .plane
-                .unpack(layer.pixels, true, self.tile, cache, false),
+            Compression::Raw => self.plane.unpack(
+                layer.pixels,
+                false,
+                self.tile,
+                self.randomized,
+                key,
+                cache,
+                false,
+            ),
+            Compression::Zlib => self.plane.unpack(
+                layer.pixels,
+                true,
+                self.tile,
+                self.randomized,
+                key,
+                cache,
+                false,
+            ),
         }
     }
 
@@ -462,6 +588,7 @@ impl Table<'_> {
         &self,
         layer: &Layer<'_>,
         cache: &[CachedFrame],
+        key: u32,
     ) -> Result<Option<Vec<u8>>, String> {
         if layer.alpha.is_empty() {
             return Ok(None);
@@ -475,6 +602,8 @@ impl Table<'_> {
             layer.alpha,
             compressed,
             self.tile,
+            self.randomized,
+            key,
             cache,
             true,
         )?))
@@ -501,9 +630,7 @@ fn parse_binary_table(bytes: &[u8]) -> Result<Table<'_>, String> {
     let bits = header.word()? as usize;
     let frames = header.word()?;
     header.read(1)?; // Frame flags
-    if header.byte()? != 0 {
-        return Err("Randomized GAL tiles are unsupported".into());
-    }
+    let randomized = header.byte()? != 0;
     let compression = match header.byte()? {
         0 => Compression::Zlib,
         1 => Compression::Raw,
@@ -574,12 +701,13 @@ fn parse_binary_table(bytes: &[u8]) -> Result<Table<'_>, String> {
             bits,
         },
         tile,
+        randomized,
         compression,
         frames: table_frames,
     })
 }
 
-fn decode_table_frame(table: &Table<'_>, index: usize) -> Result<GalImage, String> {
+fn decode_table_frame(table: &Table<'_>, index: usize, key: u32) -> Result<GalImage, String> {
     let pixels = table.plane.width * table.plane.height;
     let mut cache: Vec<CachedFrame> = Vec::with_capacity(index);
     let mut cached_bytes = 0;
@@ -595,8 +723,8 @@ fn decode_table_frame(table: &Table<'_>, index: usize) -> Result<GalImage, Strin
                 });
                 continue;
             }
-            let colors = table.layer_color(layer, &cache)?;
-            let alpha = table.layer_alpha(layer, &cache)?;
+            let colors = table.layer_color(layer, &cache, key)?;
+            let alpha = table.layer_alpha(layer, &cache, key)?;
             layers.push(CachedLayer {
                 pixels: colors,
                 alpha,
@@ -645,14 +773,20 @@ pub fn frame_count(bytes: &[u8]) -> Result<u32, String> {
 
 /// Decode one display frame of a GAL image. Frame 0 is the poster frame.
 pub fn decode_frame(bytes: &[u8], index: u32) -> Result<GalImage, String> {
+    decode_frame_with_key(bytes, index, 0)
+}
+
+/// Decode one display frame of a GAL image using an explicit `TpRandom` shuffle
+/// key for `Randomized` blocks/scanlines.
+pub fn decode_frame_with_key(bytes: &[u8], index: u32, key: u32) -> Result<GalImage, String> {
     if let Some(data) = bytes.strip_prefix(b"GaleX200") {
-        return x200::decode_frame(Reader(data), index);
+        return x200::decode_frame(Reader(data), index, key);
     }
     let table = parse_binary_table(bytes)?;
     if index as usize >= table.frames.len() {
         return Err(format!("GAL frame {index} is out of range"));
     }
-    decode_table_frame(&table, index as usize)
+    decode_table_frame(&table, index as usize, key)
 }
 
 /// Decode the first display frame of a GAL image.

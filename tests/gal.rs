@@ -1,4 +1,6 @@
-use livemaker_android::gal::{decode, decode_frame, dimensions, frame_count, GalImage};
+use livemaker_android::gal::{
+    decode, decode_frame, decode_frame_with_key, dimensions, frame_count, GalImage,
+};
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
 fn words(out: &mut Vec<u8>, values: &[u32]) {
@@ -508,4 +510,115 @@ fn frame_trans_color_applies_to_gale106_and_x200_including_indexed_x200() {
         decode(&x200).unwrap().rgba,
         [0, 255, 0, 0, 255, 255, 255, 255]
     );
+}
+
+#[test]
+fn odd_width_4bit_tiles_support_literal_intra_plane_and_cross_frame_copies() {
+    // 4-bit palette: index 1 = red, 2 = green, 3 = blue, 4 = white.
+    let mut palette = [0u8; 64];
+    palette[4..8].copy_from_slice(&[0, 0, 255, 0]);
+    palette[8..12].copy_from_slice(&[0, 255, 0, 0]);
+    palette[12..16].copy_from_slice(&[255, 0, 0, 0]);
+    palette[16..20].copy_from_slice(&[255, 255, 255, 0]);
+
+    // 5x2 image with odd 3x1 tiles -> 2 columns x 2 rows = 4 tiles:
+    //   tile 0 (x=0,y=0,w=3): literal [1, 2, 3] -> bytes [0x12, 0x30]
+    //   tile 1 (x=3,y=0,w=2): literal [4, 1]    -> bytes [0x41]
+    //   tile 2 (x=0,y=1,w=3): -2 copy of tile 0 -> [1, 2, 3]
+    //   tile 3 (x=3,y=1,w=2): -2 copy of tile 1 (odd source_x=3) -> [4, 1]
+    let mut frame0 = Vec::new();
+    words(
+        &mut frame0,
+        &[u32::MAX, 0, u32::MAX, 0, u32::MAX - 1, 0, u32::MAX - 1, 1],
+    );
+    frame0.extend_from_slice(&[0x12, 0x30, 0x41]);
+
+    // Frame 1 copies all 4 tiles from Frame 0 layer 0.
+    let mut frame1 = Vec::new();
+    for _ in 0..4 {
+        words(&mut frame1, &[0, 0]);
+    }
+    let encoded = multi_fixture(
+        (5, 2),
+        4,
+        (3, 1),
+        true,
+        &palette,
+        &[
+            ("F0", &[Layer::new(&frame0)], (0, 0)),
+            ("F1", &[Layer::new(&frame1)], (0, 0)),
+        ],
+    );
+    let r = [255, 0, 0, 255];
+    let g = [0, 255, 0, 255];
+    let b = [0, 0, 255, 255];
+    let w = [255, 255, 255, 255];
+    let expected = [r, g, b, w, r, r, g, b, w, r].concat();
+    assert_eq!(decode_frame(&encoded, 0).unwrap().rgba, expected);
+    assert_eq!(decode_frame(&encoded, 1).unwrap().rgba, expected);
+}
+
+#[test]
+fn randomized_gal_and_galex200_unshuffle_tiles_and_scanlines() {
+    fn tp_seq(count: usize, seed: u32) -> Vec<usize> {
+        let mut cur = 0u32;
+        let mut order: Vec<usize> = (0..count).collect();
+        let mut seq = Vec::with_capacity(count);
+        for _ in 0..count {
+            cur = cur.wrapping_mul(5).wrapping_add(seed);
+            seq.push(order.remove((cur as usize) % order.len()));
+        }
+        seq
+    }
+
+    let key = 0x1234_5678u32;
+
+    // 1. Untiled randomized Gale105 (3 scanlines of 1x24bpp).
+    let logical_rows: [&[u8]; 3] = [
+        &[0, 0, 255, 0], // row 0: red
+        &[0, 255, 0, 0], // row 1: green
+        &[255, 0, 0, 0], // row 2: blue
+    ];
+    let row_seq = tp_seq(3, key);
+    let mut stored_rows = Vec::new();
+    for &dst in &row_seq {
+        stored_rows.extend_from_slice(logical_rows[dst]);
+    }
+    let mut hdr = header(1, 3, 24, (0, 0), false, 1);
+    hdr[0x15] = 1; // randomized = true
+    let mut gal = b"Gale105".to_vec();
+    field(&mut gal, &hdr);
+    field(&mut gal, b"Frame");
+    words(&mut gal, &[u32::MAX]);
+    gal.extend_from_slice(&[0; 9]);
+    words(&mut gal, &[1, 1, 3, 24]);
+    push_layers(&mut gal, false, &[Layer::new(&stored_rows)]);
+    let decoded = decode_frame_with_key(&gal, 0, key).unwrap();
+    assert_eq!(
+        decoded.rgba,
+        [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
+    );
+
+    // 2. Tiled randomized GaleX200 (2x1 pixels with 1x1 tiles, tile 1 copies tile 0).
+    let logical_table = [(u32::MAX, 0u32), (u32::MAX - 1, 0u32)];
+    let tile_seq = tp_seq(2, key);
+    let mut stored_tiles = Vec::new();
+    for &dst in &tile_seq {
+        words(&mut stored_tiles, &[logical_table[dst].0, logical_table[dst].1]);
+    }
+    // Literal pixel for tile 0 (BGR blue -> RGBA [0, 0, 255, 255]).
+    stored_tiles.extend_from_slice(&[255, 0, 0]);
+    let xml = r#"<Frames Version="200" Width="2" Height="1" Bpp="24" Count="1" CompType="1" Randomized="1" BlockWidth="1" BlockHeight="1">
+      <Frame Name="Frame0">
+        <Layers Count="1" Width="2" Height="1" Bpp="24">
+          <Layer Name="Layer1" AlphaOn="0"/>
+        </Layers>
+      </Frame>
+    </Frames>"#;
+    let mut x200 = b"GaleX200".to_vec();
+    field(&mut x200, &compress_to_vec_zlib(xml.as_bytes(), 3));
+    field(&mut x200, &stored_tiles);
+    field(&mut x200, &[]);
+    let decoded_x200 = decode_frame_with_key(&x200, 0, key).unwrap();
+    assert_eq!(decoded_x200.rgba, [0, 0, 255, 255, 0, 0, 255, 255]);
 }
