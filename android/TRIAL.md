@@ -9,7 +9,7 @@
 1. 安装 [Tyranor Next 1.72](https://github.com/Weiss-UltimateSavior/Tyranor-Next/releases/tag/beta-1.72) 和包中的 `LiveMakerRuntime-0.9.1.apk`。装过 0.5.0 等旧调试版的玩家，请先备份游戏目录中的 `livemaker-saves`，卸载旧模块后再安装。两者使用不同签名。
 2. 解压包中的 `TidalSignals.zip`，例如得到 `Games/Tidal Signals/game.dat` 和 `Games/Tidal Signals/livemaker.runtime`。
 3. 在 Tyranor Next 的「工具 → 引擎模块管理」启用 Livemaker3-Tyn，将 `Games` 添加为扫描目录并重新扫描。从游戏库打开该游戏，再按提示授予模块存储权限。
-4. 轻触画面推进对白，直接点选想走的路线。用右上角菜单或系统返回键打开「存档」「读档」「退出游戏」。三个存档槽保存在各游戏自己的目录里。
+4. 轻触画面推进对白，直接点选想走的路线。用右上角菜单或系统返回键打开「对话历史」「存档」「读档」「导入原生存档」「退出游戏」。三个存档槽保存在各游戏自己的目录里。
 
 ## 想帮忙测的话
 
