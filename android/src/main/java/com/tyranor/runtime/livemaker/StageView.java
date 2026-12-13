@@ -191,50 +191,61 @@ final class StageView extends ImageView {
 
     /** Paints one composited stage at logical coordinates (no letterbox or focus ring). */
     private void drawStage(Canvas canvas, Content stage) {
+        drawStage(canvas, stage, paint, scroll);
+    }
+
+    private static void drawStage(Canvas canvas, Content stage, Paint stagePaint, float menuScroll) {
         if (stage.base != null) {
-            paint.setColor(Color.WHITE);
-            paint.setAlpha(255);
-            canvas.drawBitmap(stage.base, null, stage.baseArea, paint);
+            stagePaint.setColor(Color.WHITE);
+            stagePaint.setAlpha(255);
+            canvas.drawBitmap(stage.base, null, stage.baseArea, stagePaint);
         }
         for (Picture picture : stage.pictures) {
-            paint.setColor(picture.color);
-            paint.setAlpha(picture.opacity);
+            stagePaint.setColor(picture.color);
+            stagePaint.setAlpha(picture.opacity);
             int saved = picture.clip == null ? -1 : canvas.save();
             if (saved != -1) canvas.clipRect(picture.clip);
             Bitmap frame = picture.frame();
             if (frame != null) {
-                canvas.drawBitmap(frame, null, picture.area, paint);
+                canvas.drawBitmap(frame, null, picture.area, stagePaint);
             } else {
-                canvas.drawRect(picture.area, paint);
+                canvas.drawRect(picture.area, stagePaint);
             }
             if (saved != -1) canvas.restoreToCount(saved);
         }
-        paint.setAlpha(255);
-        for (StageText message : stage.messages) message.draw(canvas, paint);
-        if (stage.menu != null) stage.menu.draw(canvas, paint, scroll);
+        stagePaint.setAlpha(255);
+        for (StageText message : stage.messages) message.draw(canvas, stagePaint);
+        if (stage.menu != null) stage.menu.draw(canvas, stagePaint, menuScroll);
+    }
+
+    /** Renders any decoded stage content at the requested {@code SaveScreen} dimensions. */
+    static Bitmap renderStage(Content source, int width, int height) {
+        if (source == null) return null;
+        int[] target = VirtualAssets.scaledDimensions(source.width, source.height, width, height);
+        if (target == null) return null;
+        Bitmap bitmap = Bitmap.createBitmap(target[0], target[1], Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        canvas.drawColor(Color.BLACK);
+        canvas.scale((float) target[0] / source.width, (float) target[1] / source.height);
+        drawStage(canvas, source, new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG), 0);
+        return bitmap;
     }
 
     /**
      * Renders a save screenshot for {@code SaveScreen}.
      *
-     * <p>The most recent normal gameplay frame is used when one exists: save screens re-enter
-     * their own menus (memo dialog, slot list) and capturing the immediately previous stage
-     * would duplicate that menu into the next screenshot. Only the composited game canvas is
-     * drawn (no letterbox bars, menu chrome or focus indicator); width or height of 0 keeps
-     * that dimension at the stage's original size.
+     * <p>The most recent normal gameplay frame is used when one exists (unless capturing the
+     * current/back stage): save screens re-enter their own menus (memo dialog, slot list) and
+     * capturing the immediately previous stage would duplicate that menu into the next screenshot.
+     * Only the composited game canvas is drawn (no letterbox bars, menu chrome or focus indicator);
+     * width or height of 0 preserves aspect ratio when the other is specified, or keeps original
+     * dimensions when both are 0.
      */
-    Bitmap capture(int width, int height) {
-        Content source = gameplaySnapshot != null ? gameplaySnapshot : content;
-        if (source == null || scale <= 0) return null;
-        int targetWidth = width > 0 ? width : source.width;
-        int targetHeight = height > 0 ? height : source.height;
-        if (targetWidth <= 0 || targetHeight <= 0) return null;
-        Bitmap bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(bitmap);
-        canvas.drawColor(Color.BLACK);
-        canvas.scale((float) targetWidth / source.width, (float) targetHeight / source.height);
-        drawStage(canvas, source);
-        return bitmap;
+    Bitmap capture(int width, int height, boolean back) {
+        Content source = back
+                ? (content != null ? content : gameplaySnapshot)
+                : (gameplaySnapshot != null ? gameplaySnapshot : content);
+        return renderStage(source, width, height);
     }
 
     @Override

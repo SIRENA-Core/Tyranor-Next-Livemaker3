@@ -34,6 +34,7 @@ final class VirtualAssets {
     private static final String RUNIMAGE_PREFIX = "runimage/";
     private static final long MEMORY_LIMIT = 32L * 1024 * 1024;
     private static final int ENTRY_LIMIT = 64;
+    static final int MAX_EDGE = 1920;
     /** Longest Base64 name we are willing to use as a persisted file name. */
     private static final int FILE_NAME_LIMIT = 120;
     private static final String PNG = ".png";
@@ -136,6 +137,52 @@ final class VirtualAssets {
             }
             return null;
         }
+    }
+
+    /**
+     * Resolves target capture dimensions. A zero width or height preserves the source aspect
+     * ratio when the other dimension is specified, or keeps the source dimension when both are 0.
+     * Dimensions above {@link #MAX_EDGE} are clamped proportionally.
+     */
+    static int[] scaledDimensions(int sourceWidth, int sourceHeight, int width, int height) {
+        if (sourceWidth <= 0 || sourceHeight <= 0) return null;
+        int targetWidth;
+        int targetHeight;
+        if (width > 0 && height > 0) {
+            targetWidth = width;
+            targetHeight = height;
+        } else if (width > 0) {
+            targetWidth = width;
+            targetHeight = Math.max(1, Math.round((float) width * sourceHeight / sourceWidth));
+        } else if (height > 0) {
+            targetHeight = height;
+            targetWidth = Math.max(1, Math.round((float) height * sourceWidth / sourceHeight));
+        } else {
+            targetWidth = sourceWidth;
+            targetHeight = sourceHeight;
+        }
+        int largest = Math.max(targetWidth, targetHeight);
+        if (largest > MAX_EDGE) {
+            float factor = (float) MAX_EDGE / largest;
+            targetWidth = Math.max(1, Math.round(targetWidth * factor));
+            targetHeight = Math.max(1, Math.round(targetHeight * factor));
+        }
+        return new int[] { targetWidth, targetHeight };
+    }
+
+    /** Scales {@code bitmap} according to {@code SaveScreen} width/height semantics when needed. */
+    static Bitmap scale(Bitmap bitmap, int width, int height) {
+        if (bitmap == null) return null;
+        int[] target = scaledDimensions(bitmap.getWidth(), bitmap.getHeight(), width, height);
+        if (target == null) return bitmap;
+        if (target[0] == bitmap.getWidth() && target[1] == bitmap.getHeight()) return bitmap;
+        return Bitmap.createScaledBitmap(bitmap, target[0], target[1], true);
+    }
+
+    /** Stores a capture, scaling to requested {@code SaveScreen} dimensions if needed. */
+    static void store(String name, Bitmap bitmap, int width, int height) {
+        if (bitmap == null) return;
+        store(name, scale(bitmap, width, height));
     }
 
     /** Stores a capture, persisting {@code save:} entries as PNG. */

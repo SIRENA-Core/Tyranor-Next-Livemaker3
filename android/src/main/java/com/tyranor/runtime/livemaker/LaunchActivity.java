@@ -405,6 +405,9 @@ public final class LaunchActivity extends Activity {
             String failure = sceneFailure;
             try {
                 scene = Scene.load(path, actions);
+                if (scene != null && scene.error == null) {
+                    renderBackCaptures(path, scene);
+                }
             } catch (LinkageError error) {
                 Log.w(TAG, "Unable to load native runtime", error);
                 failure = runtimeFailure;
@@ -480,6 +483,28 @@ public final class LaunchActivity extends Activity {
     }
 
     /**
+     * Renders any back-buffer {@code SaveScreen(..., TRUE)} snapshots on the worker thread
+     * before the UI thread switches stages.
+     */
+    private void renderBackCaptures(byte[] path, Scene scene) {
+        SceneAssets assets = sceneAssets;
+        for (ScreenCapture capture : scene.captures) {
+            if (capture.backFrame == null) continue;
+            try {
+                String background = capture.backFrame.isNull("background")
+                        ? null : capture.backFrame.optString("background", null);
+                StageView.Content backStage = StageView.Content.load(path, capture.backFrame,
+                        background, scene.width, scene.height, 0,
+                        assets.forRevision(scene.archiveRevision));
+                capture.renderedBack = StageView.renderStage(
+                        backStage, capture.width, capture.height);
+            } catch (Throwable error) {
+                Log.w(TAG, "Unable to render back-buffer capture for " + capture.name, error);
+            }
+        }
+    }
+
+    /**
      * Handles the {@code SaveScreen}/{@code CopyFile} requests attached to a newly evaluated
      * scene. Captures happen before the stage switches, so the saved bitmap is the screen the
      * player was looking at; copies then move captures between {@code mem:} and {@code save:}.
@@ -487,13 +512,14 @@ public final class LaunchActivity extends Activity {
     private void applyVirtualRequests(Scene scene) {
         for (ScreenCapture capture : scene.captures) {
             try {
-                Bitmap bitmap = artwork.capture(capture.width, capture.height);
+                Bitmap bitmap = capture.renderedBack != null
+                        ? capture.renderedBack
+                        : artwork.capture(capture.width, capture.height, capture.back);
                 if (bitmap == null) {
                     Log.w(TAG, "Unable to capture the stage for " + capture.name);
                     continue;
                 }
-                // The runtime only renders the primary screen; capture.back is informational.
-                VirtualAssets.store(capture.name, bitmap);
+                VirtualAssets.store(capture.name, bitmap, capture.width, capture.height);
             } catch (Throwable error) {
                 Log.w(TAG, "Unable to capture the stage for " + capture.name, error);
             }
@@ -1646,12 +1672,15 @@ public final class LaunchActivity extends Activity {
         final int width;
         final int height;
         final boolean back;
+        final JSONObject backFrame;
+        Bitmap renderedBack;
 
         ScreenCapture(JSONObject properties) throws JSONException {
             name = properties.getString("name");
             width = properties.optInt("width", 0);
             height = properties.optInt("height", 0);
             back = properties.optBoolean("back", false);
+            backFrame = properties.optJSONObject("back_frame");
         }
     }
 

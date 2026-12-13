@@ -130,6 +130,21 @@ pub struct ScreenCapture {
     pub height: i32,
     /// `TRUE` saves the back buffer instead of the primary screen.
     pub back: bool,
+    /// Snapshot of visible back-buffer layers when `back` is true and the back
+    /// buffer contains content at capture time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub back_frame: Option<CaptureFrame>,
+}
+
+/// Composed offscreen frame captured from the back buffer for `SaveScreen(..., TRUE)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CaptureFrame {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub image_layers: Vec<ImageLayer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_layers: Option<Vec<MessageLayer>>,
 }
 
 /// A `CopyFile` request between virtual files, e.g. `mem:` -> `save:`.
@@ -1175,6 +1190,13 @@ impl Vm {
         let resources = &self.text_resources;
         let database = &mut self.database;
         let images = &self.image_sizes;
+        let image_frames = &self.image_frames;
+        let canvas_width = self.scene.canvas_width;
+        let canvas_height = self.scene.canvas_height;
+        let suppressed_root = self
+            .presented_text_input
+            .as_ref()
+            .map(|input| input.root.as_str());
         let history_limits = &mut self.history_limits;
         let random_state = &mut self.random_state;
         let pending_captures = &mut self.pending_captures;
@@ -1370,7 +1392,16 @@ impl Vm {
                     // the request is attached to the next yielded scene and the host
                     // captures its currently displayed stage or copies the named file.
                     (0x89, args) => match screen_capture_request(args) {
-                        Ok(request) => {
+                        Ok(mut request) => {
+                            if request.back {
+                                request.back_frame = capture_back_frame(
+                                    objects,
+                                    image_frames,
+                                    suppressed_root,
+                                    canvas_width,
+                                    canvas_height,
+                                );
+                            }
                             pending_captures.push(request);
                             Ok(Value::Flag(true))
                         }
@@ -1413,14 +1444,22 @@ impl Vm {
                         );
                         Ok(Value::Str(String::new()))
                     }
-                    // The function writes both output arrays in the original
-                    // engine; the value-typed evaluator cannot assign variables
-                    // here, so report the number of used slots.
+                    // ListSaveCaption(NoArray, CapArray): return `[slot, caption]`
+                    // pairs for the expression evaluator to write into both output
+                    // variables and yield the number of used slots.
                     (0x86, _) => {
-                        let used = (0..LISTED_SLOTS)
-                            .filter(|slot| !read_caption(game_folder, *slot).is_empty())
-                            .count() as i32;
-                        Ok(Value::Int(used))
+                        let entries = (0..LISTED_SLOTS)
+                            .filter_map(|slot| {
+                                let caption = read_caption(game_folder, slot);
+                                (!caption.is_empty()).then(|| {
+                                    Value::Array(Arc::new(vec![
+                                        Value::Int(slot),
+                                        Value::Str(caption),
+                                    ]))
+                                })
+                            })
+                            .collect();
+                        Ok(Value::Array(Arc::new(entries)))
                     }
                     (0x94..=0x96, _) => {
                         notes.push("File dialogs (0x94-0x96) are not supported; ignored".to_string());
@@ -2546,138 +2585,30 @@ impl Vm {
     }
 
     fn update_background(&mut self) {
-        let image_frames = &self.image_frames;
-        let mut layers: Vec<(i32, usize, Vec<ImageLayer>, bool)> = self
-            .objects
-            .iter()
-            .filter_map(|(name, object)| {
-                if self.presented_text_input.as_ref().is_some_and(|input| {
-                    component_root(&self.objects, name) == Some(input.root.as_str())
-                }) || !visible_on_primary(&self.objects, name)
-                {
-                    return None;
-                }
-                let (left, top) = object_position(&self.objects, name, 0);
-                let object_layers = match object.kind {
-                    ObjectKind::Tile => tile_layers(object, left, top),
-                    ObjectKind::Slider | ObjectKind::Gauge | ObjectKind::Scrollbar => {
-                        bar_layers(object, left, top, object.kind)
-                    }
-                    _ => object
-                        .layer_content(image_frames)
-                        .map(|content| ImageLayer {
-                            left,
-                            top,
-                            opacity: object.number(0x0c, 255).clamp(0, 255) as u8,
-                            clip: None,
-                            content,
-                        })
-                        .into_iter()
-                        .collect(),
-                };
-                if object_layers.is_empty() {
-                    return None;
-                }
-                let promotable = object.parent().is_empty()
-                    && !self.objects.values().any(|child| {
-                        child.kind == ObjectKind::Message && child.parent() == name.as_str()
-                    });
-                Some((
-                    object.number(0x0d, 0),
-                    object.sequence,
-                    object_layers,
-                    promotable,
-                ))
-            })
-            .collect();
-        layers.sort_unstable_by_key(|(priority, sequence, _, _)| (*priority, *sequence));
-        self.scene.background = None;
-        self.scene.image_layers.clear();
-        for (_, _, object_layers, promotable) in layers {
-            for layer in object_layers {
-                if promotable
-                    && self.scene.image_layers.is_empty()
-                    && self.scene.background.is_none()
-                    && layer.opacity == 255
-                    && layer.left == 0
-                    && layer.top == 0
-                    && layer.clip.is_none()
-                {
-                    if let LayerContent::Image {
-                        source,
-                        frames: None,
-                        ..
-                    } = &layer.content
-                    {
-                        self.scene.background = Some(source.clone());
-                        continue;
-                    }
-                }
-                self.scene.image_layers.push(layer);
-            }
-        }
+        let suppressed_root = self
+            .presented_text_input
+            .as_ref()
+            .map(|input| input.root.as_str());
+        let (background, image_layers) =
+            compose_layers(&self.objects, &self.image_frames, suppressed_root, false);
+        self.scene.background = background;
+        self.scene.image_layers = image_layers;
     }
 
     fn update_messages(&mut self) {
-        let mut objects: Vec<_> = self
-            .objects
-            .iter()
-            .filter(|(_, object)| match object.kind {
-                ObjectKind::Message | ObjectKind::Memo | ObjectKind::CgCaption => true,
-                // The root caption is the scene title, not an on-screen label.
-                ObjectKind::Caption => !object.parent().is_empty(),
-                _ => false,
-            })
-            .collect();
-        objects.sort_unstable_by_key(|(_, object)| (object.number(0x0d, 0), object.sequence));
-        if objects.is_empty() {
-            if let Some(messages) = &mut self.scene.message_layers {
-                messages.clear();
+        let messages = compose_messages(
+            &self.objects,
+            self.scene.canvas_width,
+            self.scene.canvas_height,
+            false,
+        );
+        if messages.is_empty() {
+            if let Some(existing) = &mut self.scene.message_layers {
+                existing.clear();
             }
             return;
         }
-        let messages = self.scene.message_layers.get_or_insert_with(Vec::new);
-        messages.clear();
-        for (name, object) in objects {
-            let (x, y) = object_position(&self.objects, name, 0);
-            let text = if object.kind == ObjectKind::Message {
-                object.message_text.clone()
-            } else {
-                property_string(&object.properties, TEXT).unwrap_or_default()
-            };
-            let (width, height) = if object.kind == ObjectKind::Message {
-                let parent = self.objects.get(object.parent());
-                let parent_width = parent.map_or(self.scene.canvas_width, |parent| {
-                    parent.number(6, self.scene.canvas_width)
-                });
-                let parent_height = parent.map_or(self.scene.canvas_height, |parent| {
-                    parent.number(7, self.scene.canvas_height)
-                });
-                let width = object.number(6, parent_width.saturating_sub(object.number(4, 0)));
-                let height = object.number(7, parent_height.saturating_sub(object.number(5, 0)));
-                (width, height)
-            } else {
-                let width = object
-                    .number(6, 0)
-                    .max(0)
-                    .max(self.scene.canvas_width.saturating_sub(x));
-                let height = object
-                    .number(7, 0)
-                    .max(0)
-                    .max(self.scene.canvas_height.saturating_sub(y));
-                (width, height)
-            };
-            messages.push(MessageLayer {
-                name: name.clone(),
-                text,
-                x,
-                y,
-                width,
-                height,
-                visible: visible_on_primary(&self.objects, name),
-                style: StageTextStyle::from_object(object),
-            });
-        }
+        self.scene.message_layers = Some(messages);
     }
 
     fn wait(
@@ -3520,6 +3451,165 @@ fn screen_capture_request(args: &[Value]) -> Result<ScreenCapture, String> {
         width,
         height,
         back,
+        back_frame: None,
+    })
+}
+
+fn compose_layers(
+    objects: &HashMap<String, Object>,
+    image_frames: &HashMap<String, u32>,
+    suppressed_root: Option<&str>,
+    on_back: bool,
+) -> (Option<String>, Vec<ImageLayer>) {
+    let root_parent = if on_back { "\x01" } else { "" };
+    let mut layers: Vec<(i32, usize, Vec<ImageLayer>, bool)> = objects
+        .iter()
+        .filter_map(|(name, object)| {
+            if suppressed_root
+                .is_some_and(|root| component_root(objects, name) == Some(root))
+                || !visible_on_buffer(objects, name, on_back)
+            {
+                return None;
+            }
+            let (left, top) = object_position(objects, name, 0);
+            let object_layers = match object.kind {
+                ObjectKind::Tile => tile_layers(object, left, top),
+                ObjectKind::Slider | ObjectKind::Gauge | ObjectKind::Scrollbar => {
+                    bar_layers(object, left, top, object.kind)
+                }
+                _ => object
+                    .layer_content(image_frames)
+                    .map(|content| ImageLayer {
+                        left,
+                        top,
+                        opacity: object.number(0x0c, 255).clamp(0, 255) as u8,
+                        clip: None,
+                        content,
+                    })
+                    .into_iter()
+                    .collect(),
+            };
+            if object_layers.is_empty() {
+                return None;
+            }
+            let promotable = object.parent() == root_parent
+                && !objects.values().any(|child| {
+                    child.kind == ObjectKind::Message && child.parent() == name.as_str()
+                });
+            Some((
+                object.number(0x0d, 0),
+                object.sequence,
+                object_layers,
+                promotable,
+            ))
+        })
+        .collect();
+    layers.sort_unstable_by_key(|(priority, sequence, _, _)| (*priority, *sequence));
+    let mut background = None;
+    let mut image_layers = Vec::new();
+    for (_, _, object_layers, promotable) in layers {
+        for layer in object_layers {
+            if promotable
+                && image_layers.is_empty()
+                && background.is_none()
+                && layer.opacity == 255
+                && layer.left == 0
+                && layer.top == 0
+                && layer.clip.is_none()
+            {
+                if let LayerContent::Image {
+                    source,
+                    frames: None,
+                    ..
+                } = &layer.content
+                {
+                    background = Some(source.clone());
+                    continue;
+                }
+            }
+            image_layers.push(layer);
+        }
+    }
+    (background, image_layers)
+}
+
+fn compose_messages(
+    objects: &HashMap<String, Object>,
+    canvas_width: i32,
+    canvas_height: i32,
+    on_back: bool,
+) -> Vec<MessageLayer> {
+    let mut list: Vec<_> = objects
+        .iter()
+        .filter(|(_, object)| match object.kind {
+            ObjectKind::Message | ObjectKind::Memo | ObjectKind::CgCaption => true,
+            // The root caption is the scene title, not an on-screen label.
+            ObjectKind::Caption => !object.parent().is_empty() && object.parent() != "\x01",
+            _ => false,
+        })
+        .collect();
+    list.sort_unstable_by_key(|(_, object)| (object.number(0x0d, 0), object.sequence));
+    let mut messages = Vec::with_capacity(list.len());
+    for (name, object) in list {
+        let visible = visible_on_buffer(objects, name, on_back);
+        if on_back && !visible {
+            continue;
+        }
+        let (x, y) = object_position(objects, name, 0);
+        let text = if object.kind == ObjectKind::Message {
+            object.message_text.clone()
+        } else {
+            property_string(&object.properties, TEXT).unwrap_or_default()
+        };
+        let (width, height) = if object.kind == ObjectKind::Message {
+            let parent = objects.get(object.parent());
+            let parent_width = parent.map_or(canvas_width, |parent| parent.number(6, canvas_width));
+            let parent_height =
+                parent.map_or(canvas_height, |parent| parent.number(7, canvas_height));
+            let width = object.number(6, parent_width.saturating_sub(object.number(4, 0)));
+            let height = object.number(7, parent_height.saturating_sub(object.number(5, 0)));
+            (width, height)
+        } else {
+            let width = object
+                .number(6, 0)
+                .max(0)
+                .max(canvas_width.saturating_sub(x));
+            let height = object
+                .number(7, 0)
+                .max(0)
+                .max(canvas_height.saturating_sub(y));
+            (width, height)
+        };
+        messages.push(MessageLayer {
+            name: name.clone(),
+            text,
+            x,
+            y,
+            width,
+            height,
+            visible,
+            style: StageTextStyle::from_object(object),
+        });
+    }
+    messages
+}
+
+fn capture_back_frame(
+    objects: &HashMap<String, Object>,
+    image_frames: &HashMap<String, u32>,
+    suppressed_root: Option<&str>,
+    canvas_width: i32,
+    canvas_height: i32,
+) -> Option<CaptureFrame> {
+    let (background, image_layers) = compose_layers(objects, image_frames, suppressed_root, true);
+    let messages = compose_messages(objects, canvas_width, canvas_height, true);
+    if background.is_none() && image_layers.is_empty() && messages.is_empty() {
+        return None;
+    }
+    Some(CaptureFrame {
+        background,
+        image_layers,
+        message_layers: (!messages.is_empty()).then_some(messages),
     })
 }
 
@@ -3674,7 +3764,17 @@ fn in_cabinet<'a>(objects: &'a HashMap<String, Object>, mut name: &'a str) -> bo
     false
 }
 
-fn visible_on_primary<'a>(objects: &'a HashMap<String, Object>, mut name: &'a str) -> bool {
+fn visible_on_primary<'a>(objects: &'a HashMap<String, Object>, name: &'a str) -> bool {
+    visible_on_buffer(objects, name, false)
+}
+
+fn visible_on_buffer<'a>(
+    objects: &'a HashMap<String, Object>,
+    mut name: &'a str,
+    on_back: bool,
+) -> bool {
+    let wanted = if on_back { "\x01" } else { "" };
+    let rejected = if on_back { "" } else { "\x01" };
     for _ in 0..16 {
         let Some(object) = objects.get(name) else {
             return false;
@@ -3685,11 +3785,14 @@ fn visible_on_primary<'a>(objects: &'a HashMap<String, Object>, mut name: &'a st
         {
             return false;
         }
-        match object.parent() {
-            "" => return true,
-            "\x01" => return false,
-            parent => name = parent,
+        let parent = object.parent();
+        if parent == wanted {
+            return true;
         }
+        if parent == rejected {
+            return false;
+        }
+        name = parent;
     }
     false
 }
@@ -4942,6 +5045,7 @@ mod tests {
                 width: 200,
                 height: 150,
                 back: true,
+                back_frame: None,
             }]
         );
         assert_eq!(
@@ -5123,6 +5227,110 @@ mod tests {
             ))
             .unwrap(),
             Value::Int(2)
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn save_screen_back_flag_snapshots_visible_back_buffer_layers() {
+        let mut vm = program_vm(vec![
+            Command::Image(BTreeMap::from([
+                (1, string("bg_back")),
+                (2, string("\x01")),
+                (3, string("cg\\back.gal")),
+            ])),
+            Command::Image(BTreeMap::from([
+                (1, string("sprite_back")),
+                (2, string("\x01")),
+                (4, number(40)),
+                (5, number(20)),
+                (3, string("cg\\chara.gal")),
+            ])),
+            Command::Image(BTreeMap::from([
+                (1, string("bg_front")),
+                (3, string("cg\\front.gal")),
+            ])),
+            Command::Calc(function(
+                0x89,
+                vec![
+                    Value::Str("mem:back_thumb.gal".into()),
+                    Value::Int(160),
+                    Value::Int(0),
+                    Value::Flag(true),
+                ],
+            )),
+            Command::Terminate,
+        ]);
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.captures.len(), 1);
+        let capture = &scene.captures[0];
+        assert_eq!(capture.name, "mem:back_thumb.gal");
+        assert_eq!((capture.width, capture.height, capture.back), (160, 0, true));
+        let back_frame = capture
+            .back_frame
+            .as_ref()
+            .expect("back buffer snapshot must be attached");
+        assert_eq!(back_frame.background.as_deref(), Some("cg\\back.gal"));
+        assert_eq!(back_frame.image_layers.len(), 1);
+        assert_eq!(
+            (back_frame.image_layers[0].left, back_frame.image_layers[0].top),
+            (40, 20)
+        );
+    }
+
+    #[test]
+    fn list_save_caption_writes_output_arrays_and_reports_count() {
+        let folder = native_slot_folder("list_out");
+        for (slot, caption) in [(1, "first"), (4, "fourth")] {
+            std::fs::write(
+                folder.join(format!("livemaker-saves/native/slot-{slot}.json")),
+                format!(r#"{{"caption":"{caption}"}}"#),
+            )
+            .unwrap();
+        }
+        let mut vm = program_vm(vec![Command::Terminate]);
+        vm.set_game_folder(&folder);
+        vm.variables
+            .assign("slots".into(), Value::Array(Arc::new(vec![Value::Int(99)])))
+            .unwrap();
+        vm.variables
+            .assign(
+                "caps".into(),
+                Value::Array(Arc::new(vec![Value::Str("stale".into())])),
+            )
+            .unwrap();
+        let expr = Expression(vec![Operation {
+            opcode: 0x10,
+            destination: String::new(),
+            function: Some(0x86),
+            args: vec![
+                Operand::Variable("slots".into()),
+                Operand::Variable("caps".into()),
+            ],
+        }]);
+        assert_eq!(vm.eval(&expr).unwrap(), Value::Int(2));
+        assert_eq!(
+            vm.variables.read("slots").unwrap(),
+            Value::Array(Arc::new(vec![Value::Int(1), Value::Int(4)]))
+        );
+        assert_eq!(
+            vm.variables.read("caps").unwrap(),
+            Value::Array(Arc::new(vec![
+                Value::Str("first".into()),
+                Value::Str("fourth".into()),
+            ]))
+        );
+        // Removing all slots clears both arrays on the next call.
+        std::fs::remove_file(folder.join("livemaker-saves/native/slot-1.json")).unwrap();
+        std::fs::remove_file(folder.join("livemaker-saves/native/slot-4.json")).unwrap();
+        assert_eq!(vm.eval(&expr).unwrap(), Value::Int(0));
+        assert_eq!(
+            vm.variables.read("slots").unwrap(),
+            Value::Array(Arc::new(Vec::new()))
+        );
+        assert_eq!(
+            vm.variables.read("caps").unwrap(),
+            Value::Array(Arc::new(Vec::new()))
         );
         std::fs::remove_dir_all(&folder).unwrap();
     }

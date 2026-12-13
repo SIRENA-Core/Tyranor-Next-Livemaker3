@@ -425,6 +425,30 @@ impl Variables {
             self.assign(status.clone(), table_status.clone())?;
             return Ok(Value::Flag(true));
         }
+        if operation.function == Some(0x86) {
+            let listed = engine(0x86, &[])?;
+            if let Value::Array(items) = listed {
+                let mut numbers = Vec::with_capacity(items.len());
+                let mut captions = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    if let Value::Array(pair) = item {
+                        if let [slot, caption] = pair.as_slice() {
+                            numbers.push(slot.clone());
+                            captions.push(caption.clone());
+                        }
+                    }
+                }
+                let count = numbers.len() as i32;
+                if let Some(Operand::Variable(name)) = operation.args.first() {
+                    self.assign(name.clone(), Value::Array(Arc::new(numbers)))?;
+                }
+                if let Some(Operand::Variable(name)) = operation.args.get(1) {
+                    self.assign(name.clone(), Value::Array(Arc::new(captions)))?;
+                }
+                return Ok(Value::Int(count));
+            }
+            return Ok(listed);
+        }
         if operation.function == Some(0x42) {
             let [Operand::Variable(name), value] = operation.args.as_slice() else {
                 return Err(fail("AddArray requires a variable and value"));
