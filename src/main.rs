@@ -115,7 +115,7 @@ fn run() -> Result<(), String> {
             let mut inputs = Vec::new();
             let mut rest = args.peekable();
             if let Some(first) = rest.peek() {
-                if first == "next" || first.starts_with('{') {
+                if first == "next" || first.starts_with('{') || first.parse::<i32>().is_ok() {
                     // No explicit target: resolve automatically from the save.
                 } else {
                     explicit_target = rest.next();
