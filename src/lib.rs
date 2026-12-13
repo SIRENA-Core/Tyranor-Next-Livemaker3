@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const MAX_INPUTS: usize = 4096;
-const MAX_SCRIPTS_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SCRIPTS_BYTES: usize = 128 * 1024 * 1024;
 
 /// The runtime module's directory contract is a single file named game.dat.
 /// CLI inspection additionally accepts an explicit standalone DAT or appended EXE.

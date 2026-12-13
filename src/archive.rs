@@ -22,8 +22,14 @@ pub struct Entry {
     flag: u8,
 }
 
-pub struct Archive {
+struct ArchivePart {
     reader: BufReader<File>,
+    start: u64,
+    len: u64,
+}
+
+pub struct Archive {
+    parts: Vec<ArchivePart>,
     pub version: u32,
     entries: BTreeMap<String, Entry>,
     /// Container path the archive was opened from; its parent is the game folder.
@@ -187,6 +193,55 @@ pub(crate) fn sibling(path: &Path, extension: &str) -> Result<Option<std::path::
     Ok(found)
 }
 
+/// Discovers sequential split VF volume parts (`.001`, `.002`, ..., `.099`) next
+/// to `path`, stopping at the first missing volume number.
+pub(crate) fn split_siblings(path: &Path) -> Result<Vec<PathBuf>> {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return Ok(Vec::new());
+    };
+    let parent = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut dir_entries = Vec::new();
+    for item in std::fs::read_dir(parent).map_err(|e| e.to_string())? {
+        let item = item.map_err(|e| e.to_string())?;
+        dir_entries.push((item.file_name(), item.path()));
+    }
+    let mut parts = Vec::new();
+    for volume in 1u32..=99 {
+        let wanted = format!("{stem}.{volume:03}");
+        let mut found = None;
+        for (file_name, candidate) in &dir_entries {
+            if file_name.eq_ignore_ascii_case(&wanted)
+                && found.replace(candidate.clone()).is_some()
+            {
+                return Err(format!("Ambiguous split VF part .{volume:03}"));
+            }
+        }
+        match found {
+            Some(part) => parts.push(part),
+            None => break,
+        }
+    }
+    Ok(parts)
+}
+
+/// Decodes a VF member 64-bit offset pair `(lo, high)` using the directory XOR mask.
+///
+/// VF 101+ XORs the 64-bit offset with the sign-extended 32-bit `mask` (matching
+/// LiveMaker's `Int64 XOR Int32`), supporting archives larger than 4 GiB as well
+/// as split `.001`/`.002` volumes. VF 100 only XORs the low 32-bit word.
+fn decode_offset(version: u32, lo: u32, high: u32, mask: u32) -> u64 {
+    let raw = (u64::from(high) << 32) | u64::from(lo);
+    let mask64 = if version >= 101 {
+        i64::from(mask as i32) as u64
+    } else {
+        u64::from(mask)
+    };
+    raw ^ mask64
+}
+
 impl Archive {
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_internal(path, false)
@@ -215,7 +270,8 @@ impl Archive {
             } else {
                 sibling(index, "dat")?.ok_or("Missing DAT for external VF index")?
             };
-            Some(open_regular(&data)?)
+            let (file, size) = open_regular(&data)?;
+            Some((data, file, size))
         } else {
             None
         };
@@ -267,21 +323,16 @@ impl Archive {
                 .into_owned();
             names.push(name);
         }
-        let mut offsets = Vec::new();
+        let mut offsets = Vec::with_capacity(count as usize + 1);
         let mut offset_key = 0;
         for _ in 0..=count {
             let mask = next_key(&mut offset_key);
-            let lo = word(&mut r)? ^ mask;
+            let lo = word(&mut r)?;
             let high = word(&mut r)?;
-            let high_sign = if version >= 101 {
-                (high ^ mask) >> 31
-            } else {
-                high
-            };
-            if high_sign != 0 {
-                return Err("Large or split VF archive is unsupported".into());
-            }
-            offsets.push(base + u64::from(lo));
+            let offset = base
+                .checked_add(decode_offset(version, lo, high, mask))
+                .ok_or("VF member offset overflow")?;
+            offsets.push(offset);
         }
         let mut methods = vec![0; count as usize];
         read_exact(&mut r, &mut methods)?;
@@ -294,18 +345,61 @@ impl Archive {
         if directory_end > limit {
             return Err("Truncated VF directory".into());
         }
-        let (data_start, limit) = if let Some((data, size)) = external {
+        let (data_start, parts, total_limit) = if let Some((data_path, data, size)) = external {
             if base != 0 {
                 return Err("Unexpected EXE trailer in external VF index".into());
             }
-            r = BufReader::new(data);
-            (0, size)
+            let mut parts = vec![ArchivePart {
+                reader: BufReader::new(data),
+                start: 0,
+                len: size,
+            }];
+            let mut cursor = size;
+            for extra_path in split_siblings(&data_path)? {
+                let (extra_file, extra_len) = open_regular(&extra_path)?;
+                if extra_len == 0 {
+                    continue;
+                }
+                let next_cursor = cursor
+                    .checked_add(extra_len)
+                    .ok_or("VF split archive exceeds 64-bit size limit")?;
+                parts.push(ArchivePart {
+                    reader: BufReader::new(extra_file),
+                    start: cursor,
+                    len: extra_len,
+                });
+                cursor = next_cursor;
+            }
+            (0, parts, cursor)
         } else {
-            (directory_end, limit)
+            let mut parts = vec![ArchivePart {
+                reader: r,
+                start: 0,
+                len: limit,
+            }];
+            let mut cursor = limit;
+            if base == 0 && ext.eq_ignore_ascii_case("dat") {
+                for extra_path in split_siblings(path)? {
+                    let (extra_file, extra_len) = open_regular(&extra_path)?;
+                    if extra_len == 0 {
+                        continue;
+                    }
+                    let next_cursor = cursor
+                        .checked_add(extra_len)
+                        .ok_or("VF split archive exceeds 64-bit size limit")?;
+                    parts.push(ArchivePart {
+                        reader: BufReader::new(extra_file),
+                        start: cursor,
+                        len: extra_len,
+                    });
+                    cursor = next_cursor;
+                }
+            }
+            (directory_end, parts, cursor)
         };
-        if data_start > limit
+        if data_start > total_limit
             || offsets.first().is_none_or(|&x| x < data_start)
-            || offsets.last().is_none_or(|&x| x > limit)
+            || offsets.last().is_none_or(|&x| x > total_limit)
         {
             return Err("VF data is missing, split or outside this file".into());
         }
@@ -338,11 +432,36 @@ impl Archive {
             }
         }
         Ok(Self {
-            reader: r,
+            parts,
             version,
             entries,
             source: path.to_owned(),
         })
+    }
+
+    fn read_range(&mut self, mut offset: u64, mut dst: &mut [u8]) -> Result<()> {
+        while !dst.is_empty() {
+            let part_index = self
+                .parts
+                .partition_point(|part| part.start + part.len <= offset);
+            let part = self
+                .parts
+                .get_mut(part_index)
+                .ok_or("VF read extends past archive end")?;
+            let local = offset - part.start;
+            let available = (part.len - local) as usize;
+            if available == 0 {
+                return Err("VF read encountered an empty archive part".into());
+            }
+            let take = dst.len().min(available);
+            part.reader
+                .seek(SeekFrom::Start(local))
+                .map_err(|e| e.to_string())?;
+            read_exact(&mut part.reader, &mut dst[..take])?;
+            offset += take as u64;
+            dst = &mut dst[take..];
+        }
+        Ok(())
     }
 
     /// The container file this archive was opened from (a DAT or the game EXE).
@@ -362,11 +481,9 @@ impl Archive {
             data.truncate(limit);
             return Ok(data);
         }
-        self.reader
-            .seek(SeekFrom::Start(entry.offset))
-            .map_err(|e| e.to_string())?;
+        let offset = entry.offset;
         let mut data = vec![0; entry.size.min(limit as u64) as usize];
-        read_exact(&mut self.reader, &mut data)?;
+        self.read_range(offset, &mut data)?;
         Ok(data)
     }
 
@@ -392,12 +509,13 @@ impl Archive {
         if entry.size > MAX_ASSET {
             return Err(format!("VF member {name} exceeds the size limit"));
         }
-        self.reader
-            .seek(SeekFrom::Start(entry.offset))
-            .map_err(|e| e.to_string())?;
-        let mut raw = vec![0; entry.size as usize];
-        read_exact(&mut self.reader, &mut raw)?;
-        let data = match entry.method {
+        let offset = entry.offset;
+        let size = entry.size as usize;
+        let method = entry.method;
+        let flag = entry.flag;
+        let mut raw = vec![0; size];
+        self.read_range(offset, &mut raw)?;
+        let data = match method {
             0 => decompress_to_vec_zlib_with_limit(&raw, MAX_ASSET as usize).map_err(|e| {
                 format!("Invalid or oversized zlib member {name}: {}", e.status as i8)
             })?,
@@ -411,8 +529,7 @@ impl Archive {
             }
             _ => {
                 return Err(format!(
-                    "Unsupported encoding {} (flag {}) for {name}",
-                    entry.method, entry.flag
+                    "Unsupported encoding {method} (flag {flag}) for {name}"
                 ))
             }
         };
@@ -440,6 +557,26 @@ mod tests {
         );
         assert!(unscramble(&[0, 0, 0, 0, 0, 0, 0, 0]).is_err());
         assert_eq!(unscramble(b"short").unwrap(), b"short");
+    }
+
+    #[test]
+    fn decodes_large_64bit_vf_offsets_across_versions() {
+        for (version, offset, mask) in [
+            (100u32, 0x0000_0001_2345_6789u64, 0x8000_0001u32),
+            (101, 0x0000_0000_0000_1234, 0x8000_0001),
+            (102, 0x0000_0001_2345_6789, 0x8000_0001),
+            (102, 0x0000_0002_89ab_cdef, 0x7000_0001),
+        ] {
+            let mask64 = if version >= 101 {
+                i64::from(mask as i32) as u64
+            } else {
+                u64::from(mask)
+            };
+            let encoded = offset ^ mask64;
+            let lo = encoded as u32;
+            let high = (encoded >> 32) as u32;
+            assert_eq!(decode_offset(version, lo, high, mask), offset);
+        }
     }
 
     fn hex_bytes(hex: &str) -> Vec<u8> {

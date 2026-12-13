@@ -64,6 +64,7 @@ struct GameFiles {
     path: PathBuf,
     dat: FileStamp,
     ext: Option<FileStamp>,
+    parts: Vec<FileStamp>,
 }
 
 impl GameFiles {
@@ -73,10 +74,15 @@ impl GameFiles {
             .as_deref()
             .map(FileStamp::read)
             .transpose()?;
+        let parts = archive::split_siblings(path)?
+            .iter()
+            .map(|part| FileStamp::read(part))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             path: path.to_owned(),
             dat,
             ext,
+            parts,
         })
     }
 }
