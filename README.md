@@ -33,25 +33,26 @@
 
 到达对白或可点击的探索场景时，打开右上角游戏菜单，点「存档」并选择槽位。下次从 Tyranor Next 重新打开游戏，可以直接在标题页从游戏菜单选择「读档」恢复。每款游戏有三个槽，覆盖旧档时会再次确认。文件保存在游戏目录的 `livemaker-saves/`，模块向 Tyranor Next 声明了这个存档目录。存档绑定游戏数据并记录输入顺序，恢复时会核对场景。读档会从头播放该处的循环音乐，并跳过已经播放的短音效。
 
-模块存档采用自己的格式（v3 起记录定时帧索引并使用完整场景摘要校验），每份存档最多支持 4096 次输入（序列化后最多 128 KiB）。旧版本的数字输入存档仍可读取。封包较大时按文件大小、修改时间和 inode 缓存摘要，避免每次存档都重新哈希整个游戏。与 Windows 原版存档互通、原作自带存档界面的完整兼容仍待实现；剧本中的原始存档/读档指令会记录警告后跳过，不影响模块菜单的存档与读档。[实测记录](KARE-NO-OMOIDE.md)
+模块存档采用自己的格式（v3 起记录定时帧索引并使用完整场景摘要校验），每份存档最多支持 4096 次输入（序列化后最多 128 KiB）。旧版本的数字输入存档仍可读取。封包较大时按文件大小、修改时间和 inode 缓存摘要，避免每次存档都重新哈希整个游戏。原作剧本中的 `GameSave`/`GameLoad`/`GetSaveCaption`/`ListSaveCaption` 已桥接到 `<game>/livemaker-saves/native/` 槽位（`ListSaveCaption` 支持写回槽号与标题输出数组；底层仍受输入重放上限限制，且未利用 `page`/`label` 恢复点）；Windows 原版 `save.dat` 目前支持只读变量导入，写回仍待实现。[实测记录](KARE-NO-OMOIDE.md)
 
 ## 当前兼容范围
 
 - 可读取内嵌目录的单文件 VF，以及独立 EXT 索引配一个 DAT 数据文件的布局。命令行工具也可读取尾部附加 VF 的 EXE。已验证的编译脚本版本为 LSB 117。
 - 可读取 LiveMaker Pro 加密成员（压缩方式 2/3，含 TScramble 分块重排与 zlib）；工程元数据在 CP932 解码失败时回退到 GBK；TpWord 支持 100–105 版本（含 102 的无条件字段布局）。
 - 支持多维数组（`SetArray(var, rows, cols)` 与多下标 `DimTo`）、宽松的 VarNew 初始值转换和空菜单；Android 可从游戏目录加载自带 TTF/OTF，用于 CP932/PUA 字形。
-- GAL 支持 Gale105、Gale106 和 GaleX200 图片，包括 JPEG 颜色面与 zlib 透明通道、多帧图像与跨帧图块。剧本通过 `Index` 属性选帧；未显式控制的多帧图像按约 100 ms/帧自动播放。Android 按场景坐标叠加背景、头像和窗口素材，图像式菜单可读取二进制 LPM 和 XML v200 LPM，按原始坐标显示可点击的按钮与探索热点。
+- GAL 支持 Gale105、Gale106 和 GaleX200 图片，包括 JPEG 颜色面与 zlib 透明通道、4-bit/8-bit 调色板与帧级 `TransColor` 色键、多帧图像与跨帧图块。剧本通过 `Index`（`PR_INDEX`）属性显式选帧时会固定显示指定帧；未显式控制的多帧图像按约 100 ms/帧自动播放。Android 按场景坐标叠加背景、头像和窗口素材，图像式菜单可读取二进制 LPM 和 XML v200 LPM，按原始坐标显示可点击的按钮与探索热点。
 - 场景 `Flip` 的淡入淡出会生成渐变定时帧，不再整段黑屏后直接切到目标画面。LiveCinema 106/108 可解析多图轨与尾部非图像轨并合成初始帧；关键帧时间轴仍未公开，动态 LiveCinema 仍待实现。
-- Tile、滑条、量表、滚动条、字幕、CG 字幕和备忘录会按场景属性渲染；角色/背景等对象继续使用原始坐标与透明度。
-- 尚未实现的 Movie、粒子/火焰、Map/Wave 表面、CallHist 历史回放、原始存档 UI 等指令会记录警告并跳过，不再让场景中止。未知 TpWord 修饰、内联图片和可点击文字同样降级为警告。
+- Tile、滑条、量表、滚动条、字幕、CG 字幕和备忘录会按场景属性渲染；`Slider`/`Scrollbar` 支持触控点击与拖拽预览，松手后通过 `Input::Slider` 更新组件值并触发 `OnNotify`/`OnRelease` 回调；角色/背景等对象继续使用原始坐标与透明度。
+- `SaveScreen`/`CopyFile` 虚拟截图支持 `mem:`/`runimage/` 内存缓存与 `save:` PNG 持久化、单边等比缩放，以及 `back = TRUE` 时的后台缓冲图层快照。
+- 尚未实现的 Movie、粒子/火焰、Map/Wave 表面、CallHist 历史回放等指令会记录警告并跳过，不再让场景中止。未知 TpWord 修饰、内联图片和可点击文字同样降级为警告。
 - 支持剧本中的定时静止画面及连续片尾卡。支持音乐、音效和模块内存读档。运行时支持游戏初始化和结束时使用的建表、TSV 导入、表枚举和删除操作。
 - 正常翻页复用当前 VM。读入较早存档、切换游戏文件，或进程重建时，模块按保存的输入重放恢复进度。文本提交和取消与点击一样进入历史，旧版点击存档保留兼容。
 
 ### 明确不支持
 
 - 视频/电影播放、粒子与火焰特效、Map/Wave 表面。
-- `SaveScreen` 截屏存储（因此依赖 `mem:__workscr.gal` 等内存背景的设置/回想界面会显示黑底并记录警告）。
-- 原作自带存档/读档界面与 Windows 原版存档互通；请使用模块右上角菜单的存档。
+- 桌面 CLI 端的 `SaveScreen` 像素抓取（Android 端已落地 `mem:`/`runimage/` 内存截图与 `save:` PNG 缩略图管线）。
+- Windows 原版 `save.dat` 写回与长流程状态快照（原作自带存档/读档已桥接到模块原生槽位，但仍依赖上限 4096 步的输入重放；`save.dat` 目前仅支持只读导入）。
 - `CallHist` 历史回放界面与内联图片/可点击文字排版、ruby 注音。
 - LiveCinema 关键帧时间轴和复杂几何擦除（当前 `Flip` 统一使用淡入淡出）。
 
@@ -78,6 +79,11 @@ Android 构建读取 `ANDROID_SDK_ROOT`（也接受 `ANDROID_HOME`）和 `ANDROI
 Rust 的封包、脚本和安卓桥接代码在 [src](src)，模块描述、Android 启动入口与界面在 [android](android)。SDK、游戏制作工具和上游播放器均不包含在发布的 APK 与样例 ZIP 中。
 
 ## 验证记录
+
+### 0.9.1 后开发进展（Phase 1）
+
+- 桌面与跨平台验证：Windows `cargo test --locked` 共 118 项通过（+8 项回归测试），`cargo check --all-targets` 与 `cargo check --locked --lib --target aarch64-linux-android` 均无告警；Android 资源、`javac` 与 `d8` DEX 编译通过。
+- 新增与修复：`ListSaveCaption (0x86)` 输出数组写回、`SaveScreen` 后台缓冲快照与单边等比缩放、空存档名连续提交防调用栈溢出、GAL 调色板/帧级 `TransColor` 与 `PR_INDEX` 显式选帧修复，以及 `Slider`/`Scrollbar` 触控交互与回调闭环。实机/模拟器 APK 画面复验待后续打包验证。
 
 ### 0.9.1 桌面与 APK
 
