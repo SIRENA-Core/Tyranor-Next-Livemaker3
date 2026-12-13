@@ -48,6 +48,7 @@ pub enum Input {
     Text { text: Vec<String> },
     Cancel { cancel: bool },
     Slider { slider: String, value: i32 },
+    Link { link: usize },
 }
 
 pub struct GameSession {
@@ -311,6 +312,16 @@ impl GameSession {
                     && self.scene.sliders.iter().any(|item| item.name == *slider) =>
             {
                 self.vm.set_slider(slider, *value)
+            }
+            Input::Link { link }
+                if self.scene.text_input.is_none()
+                    && self
+                        .scene
+                        .text_links
+                        .iter()
+                        .any(|item| item.index == *link) =>
+            {
+                self.vm.activate_link(*link)
             }
             _ => return Err("Unexpected input for the current scene".into()),
         }

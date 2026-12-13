@@ -2,7 +2,7 @@
 //! legacy 4096-step input-replay limit.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -13,8 +13,9 @@ use super::{
     binary::Command,
     database::{Database, DatabaseSnapshot},
     expression::{ValueSnapshot, Variables, VariablesSnapshot},
-    fail, EventOrigin, Frame, MenuInput, Motion, Object, ObjectKind, PresentedButton,
-    PresentedTextInput, Scene, ScriptError, TextRun, Vm, CALL_LIMIT, OBJECT_LIMIT, WARNING_LIMIT,
+    fail, EventOrigin, Frame, HistoryEntry, MenuInput, MessageSpan, Motion, Object, ObjectKind,
+    PresentedButton, PresentedTextInput, Scene, ScriptError, TextLinkTarget, TextRun, Vm,
+    CALL_LIMIT, OBJECT_LIMIT, WARNING_LIMIT,
 };
 use crate::{archive::key, menu::MenuButton};
 
@@ -44,6 +45,18 @@ pub struct VmSnapshot {
     database: DatabaseSnapshot,
     #[serde(default)]
     history_limits: BTreeMap<String, i32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    history_formats: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    history: Vec<HistoryEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_history_speaker: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pending_history_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_history_spans: Vec<MessageSpan>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    read_positions: BTreeSet<(String, u32)>,
     frame: FrameSnapshot,
     #[serde(default)]
     calls: Vec<CallFrameSnapshot>,
@@ -77,6 +90,8 @@ pub struct VmSnapshot {
     warnings: Vec<String>,
     #[serde(default)]
     history_count: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    text_links: Vec<TextLinkTarget>,
     #[serde(default)]
     input_pending: bool,
     #[serde(default)]
@@ -134,6 +149,7 @@ enum EventOriginSnapshot {
     TextInput { root: String },
     Choice { name: String, callback: String },
     Slider { name: String },
+    Link { target: String, event: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -144,6 +160,18 @@ struct ObjectSnapshot {
     properties: BTreeMap<usize, ValueSnapshot>,
     #[serde(default)]
     message_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    message_spans: Vec<MessageSpan>,
+    #[serde(default)]
+    indent_level: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    div_align: Option<String>,
+    #[serde(default)]
+    div_pad_left: i32,
+    #[serde(default)]
+    div_pad_right: i32,
+    #[serde(default)]
+    div_no_height: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,8 +236,14 @@ struct PresentedButtonSnapshot {
 struct MotionSnapshot {
     target: String,
     property: usize,
+    #[serde(default)]
+    start_value: ValueSnapshot,
     value: ValueSnapshot,
+    #[serde(default)]
+    start_ms: u64,
     deadline: u64,
+    #[serde(default)]
+    move_type: i32,
 }
 
 impl From<ObjectKind> for ObjectKindSnapshot {
@@ -300,6 +334,10 @@ impl FrameSnapshot {
                 EventOrigin::Slider { name } => {
                     EventOriginSnapshot::Slider { name: name.clone() }
                 }
+                EventOrigin::Link { target, event } => EventOriginSnapshot::Link {
+                    target: target.clone(),
+                    event: event.clone(),
+                },
             }),
         }
     }
@@ -341,6 +379,7 @@ impl FrameSnapshot {
                     EventOrigin::Choice { name, callback }
                 }
                 EventOriginSnapshot::Slider { name } => EventOrigin::Slider { name },
+                EventOriginSnapshot::Link { target, event } => EventOrigin::Link { target, event },
             }),
         })
     }
@@ -367,6 +406,7 @@ impl Vm {
         scene.file_copies.clear();
         scene.save_requests.clear();
         scene.load_requests.clear();
+        scene.backlog_request = None;
         let objects = self
             .objects
             .iter()
@@ -383,6 +423,12 @@ impl Vm {
                         sequence: object.sequence,
                         properties,
                         message_text: object.message_text.clone(),
+                        message_spans: object.message_spans.clone(),
+                        indent_level: object.indent_level,
+                        div_align: object.div_align.clone(),
+                        div_pad_left: object.div_pad_left,
+                        div_pad_right: object.div_pad_right,
+                        div_no_height: object.div_no_height,
                     },
                 )
             })
@@ -415,8 +461,11 @@ impl Vm {
                     MotionSnapshot {
                         target: motion.target.clone(),
                         property: motion.property,
+                        start_value: ValueSnapshot::from_value(&motion.start_value),
                         value: ValueSnapshot::from_value(&motion.value),
+                        start_ms: motion.start_ms,
                         deadline: motion.deadline,
+                        move_type: motion.move_type,
                     },
                 )
             })
@@ -457,6 +506,12 @@ impl Vm {
                 .iter()
                 .map(|(k, v)| (k.clone(), *v))
                 .collect(),
+            history_formats: self.history_formats.clone(),
+            history: self.history.clone(),
+            pending_history_speaker: self.pending_history_speaker.clone(),
+            pending_history_text: self.pending_history_text.clone(),
+            pending_history_spans: self.pending_history_spans.clone(),
+            read_positions: self.read_positions.clone(),
             frame: FrameSnapshot::from_frame(&self.frame),
             calls,
             variables: self.variables.snapshot(),
@@ -475,6 +530,7 @@ impl Vm {
             sequence: self.sequence,
             warnings: self.warnings.clone(),
             history_count: self.history_count,
+            text_links: self.text_links.clone(),
             input_pending: self.input_pending,
             started: self.started,
             idle_poll: self.idle_poll.clone(),
@@ -549,6 +605,12 @@ impl Vm {
                     sequence: obj.sequence,
                     properties,
                     message_text: obj.message_text,
+                    message_spans: obj.message_spans,
+                    indent_level: obj.indent_level,
+                    div_align: obj.div_align,
+                    div_pad_left: obj.div_pad_left,
+                    div_pad_right: obj.div_pad_right,
+                    div_no_height: obj.div_no_height,
                 },
             );
         }
@@ -577,8 +639,11 @@ impl Vm {
                 Motion {
                     target: motion.target,
                     property: motion.property,
+                    start_value: motion.start_value.into_value()?,
                     value: motion.value.into_value()?,
+                    start_ms: motion.start_ms,
                     deadline: motion.deadline,
+                    move_type: motion.move_type,
                 },
             );
         }
@@ -602,8 +667,16 @@ impl Vm {
         scene.file_copies.clear();
         scene.save_requests.clear();
         scene.load_requests.clear();
+        scene.backlog_request = None;
         self.database = database;
         self.history_limits = snapshot.history_limits.into_iter().collect();
+        self.history_formats = snapshot.history_formats;
+        self.history = snapshot.history;
+        self.pending_history_speaker = snapshot.pending_history_speaker;
+        self.pending_history_text = snapshot.pending_history_text;
+        self.pending_history_spans = snapshot.pending_history_spans;
+        self.pending_backlog = None;
+        self.read_positions = snapshot.read_positions;
         self.frame = frame;
         self.calls = calls;
         self.variables = variables;
@@ -643,6 +716,7 @@ impl Vm {
         self.pending_loads.clear();
         self.pending_save_snapshots.clear();
         self.history_count = snapshot.history_count;
+        self.text_links = snapshot.text_links;
         self.input_pending = snapshot.input_pending;
         self.started = snapshot.started;
         self.idle_poll = snapshot.idle_poll;

@@ -132,9 +132,10 @@ pub(super) struct Operation {
 #[derive(Debug)]
 pub(super) struct Expression(pub Vec<Operation>);
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", content = "v", rename_all = "snake_case")]
 pub(super) enum ValueSnapshot {
+    #[default]
     Empty,
     Int(i32),
     Float(f64),

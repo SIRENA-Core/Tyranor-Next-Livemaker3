@@ -217,6 +217,14 @@ pub(super) enum Command {
     Continue(Expression),
     FormatHistory(Expression, Expression),
     ClearHistory,
+    CallHist {
+        target: Expression,
+        index: Expression,
+        count: Expression,
+        cut_break: Expression,
+        format_name: Expression,
+    },
+    ClrRead,
     Cabinet(Properties, Expression, Vec<Expression>),
     Comment,
     ClearText(Expression),
@@ -244,10 +252,75 @@ pub(super) enum Command {
     },
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct TextDecorator {
+    /// Foreground BGR color (`0xFFFFFFFF` = inherit default).
+    pub color: Option<u32>,
+    /// Shadow/edge BGR color (`0xFFFFFFFF` = inherit default).
+    pub shadow_color: Option<u32>,
+    /// Font pixel height (`0` = inherit default).
+    pub font_size: Option<i32>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikeout: bool,
+    /// Outline/background BGR color (`0xFFFFFFFF` = inherit default).
+    pub outline_color: Option<u32>,
+    pub font_family: Option<String>,
+    pub ruby: Option<String>,
+}
+
+impl TextDecorator {
+    pub(super) fn is_default(&self) -> bool {
+        self.color.is_none()
+            && self.shadow_color.is_none()
+            && self.font_size.is_none()
+            && !self.bold
+            && !self.italic
+            && !self.underline
+            && !self.strikeout
+            && self.outline_color.is_none()
+            && self.font_family.is_none()
+            && self.ruby.is_none()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TextLink {
+    pub event: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct InlineImage {
+    pub source: String,
+    pub align: u8,
+    pub hover_source: Option<String>,
+    pub down_source: Option<String>,
+    pub margin_left: i32,
+    pub margin_right: i32,
+    pub margin_top: i32,
+    pub margin_bottom: i32,
+    pub speed: u32,
+    pub link: Option<TextLink>,
+}
+
 #[derive(Debug)]
 pub(super) enum Word {
     Text(String),
+    StyledText {
+        text: String,
+        style: Option<Box<TextDecorator>>,
+        speed: u32,
+        link: Option<TextLink>,
+    },
     Variable(String),
+    StyledVariable {
+        name: String,
+        style: Option<Box<TextDecorator>>,
+        link: Option<TextLink>,
+    },
+    Image(InlineImage),
     Line,
     Page,
     Pause,
@@ -256,8 +329,7 @@ pub(super) enum Word {
     Event(String),
     /// History-only text (TpWord glyph 0x0A); never shown in the main message box.
     History(String),
-    /// Row attributes (TpWord glyph 0x02). Retained for future layout work.
-    #[allow(dead_code)]
+    /// Row attributes (TpWord glyph 0x02).
     Div {
         align: u8,
         padleft: i32,
@@ -539,10 +611,13 @@ impl<'a> Reader<'a> {
                 Command::Comment
             }
             28 => Command::ClearText(self.expression()?),
-            29 => self.unsupported_expressions(
-                5,
-                "CallHist (0x1D) history backlog is not supported; ignored",
-            )?,
+            29 => Command::CallHist {
+                target: self.expression()?,
+                index: self.expression()?,
+                count: self.expression()?,
+                cut_break: self.expression()?,
+                format_name: self.expression()?,
+            },
             30 => Command::Button(self.properties(opcode, table, rows, width)?),
             31 | 33 | 34 | 35 => {
                 let expression = self.expression()?;
@@ -578,7 +653,7 @@ impl<'a> Reader<'a> {
             // DoEvent pumps the Windows message loop to avoid deadlocks; the
             // runtime has no message queue, so it is a safe no-op.
             46 => Command::Directive,
-            47 => Command::Ignored("ClrRead (0x2F) read-state clearing is not supported; ignored"),
+            47 => Command::ClrRead,
             48 => {
                 self.properties(opcode, table, rows, width)?;
                 Command::Ignored("MapImgNew (0x30) map surfaces are not supported; ignored")
@@ -627,17 +702,6 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn unsupported_expressions(
-        &mut self,
-        count: usize,
-        reason: &'static str,
-    ) -> Result<Command, ScriptError> {
-        for _ in 0..count {
-            self.expression()?;
-        }
-        Ok(Command::Ignored(reason))
-    }
-
     fn words(&mut self) -> Result<Vec<Word>, ScriptError> {
         if self.take(6)? != b"TpWord" {
             return Err(self.error("invalid TpWord signature"));
@@ -655,12 +719,34 @@ impl<'a> Reader<'a> {
         let has_conditions = version >= 104;
         let new_links = version >= 105;
         let has_link_name = version < 105;
-        // Decorators are not rendered yet, but their payload must be consumed exactly.
-        for _ in 0..self.count(38, MAX_WORDS)? {
-            self.take(22)?;
-            self.discard_string()?;
-            self.discard_string()?;
-            self.take(8)?;
+        let mut decorators = Vec::new();
+        let decorator_count = self.count(38, MAX_WORDS)?;
+        decorators.reserve(decorator_count);
+        for _ in 0..decorator_count {
+            let _count = self.u32()?;
+            let raw_color = self.u32()?;
+            let raw_shadow = self.u32()?;
+            let raw_size = self.u32()? as i32;
+            let style_bits = self.byte()?;
+            let _edge_style = self.byte()?;
+            let raw_outline = self.u32()?;
+            let font_family = self.string()?;
+            let ruby = self.string()?;
+            let _unk10 = self.u32()?;
+            let _unk11 = self.u32()?;
+            let ruby = ruby.trim().to_owned();
+            decorators.push(TextDecorator {
+                color: (raw_color <= 0xff_ffff).then_some(raw_color),
+                shadow_color: (raw_shadow <= 0xff_ffff).then_some(raw_shadow),
+                font_size: (raw_size > 0).then_some(raw_size),
+                bold: style_bits & 0x01 != 0,
+                italic: style_bits & 0x02 != 0,
+                underline: style_bits & 0x04 != 0,
+                strikeout: style_bits & 0x08 != 0,
+                outline_color: (raw_outline <= 0xff_ffff).then_some(raw_outline),
+                font_family: (!font_family.is_empty()).then_some(font_family),
+                ruby: (!ruby.is_empty()).then_some(ruby),
+            });
         }
         let mut conditions: Vec<Arc<str>> = Vec::new();
         if has_conditions {
@@ -671,17 +757,49 @@ impl<'a> Reader<'a> {
                 conditions.push(Arc::<str>::from(self.string()?));
             }
         }
-        let mut links = Vec::new();
+        let mut links: Vec<Option<TextLink>> = Vec::new();
         if new_links {
-            for _ in 0..self.count(12, MAX_WORDS)? {
+            let link_count = self.count(12, MAX_WORDS)?;
+            links.reserve(link_count);
+            for _ in 0..link_count {
                 self.u32()?;
-                links.push(!self.string()?.is_empty());
-                self.discard_string()?;
+                let event = self.string()?;
+                let label = self.string()?;
+                links.push((!event.is_empty() || !label.is_empty()).then_some(TextLink {
+                    event,
+                    label,
+                }));
             }
         }
         let count = self.count(5, MAX_WORDS)?;
         let mut words = Vec::new();
         let mut run = String::new();
+        let mut run_style: Option<TextDecorator> = None;
+        let mut run_speed: u32 = 0;
+        let mut run_link: Option<TextLink> = None;
+        let flush_run = |words: &mut Vec<Word>,
+                         run: &mut String,
+                         run_style: &mut Option<TextDecorator>,
+                         run_speed: &mut u32,
+                         run_link: &mut Option<TextLink>| {
+            if run.is_empty() {
+                return;
+            }
+            let text = std::mem::take(run);
+            let style = run_style.take();
+            let speed = std::mem::take(run_speed);
+            let link = run_link.take();
+            if style.is_none() && speed == 0 && link.is_none() {
+                words.push(Word::Text(text));
+            } else {
+                words.push(Word::StyledText {
+                    text,
+                    style: style.map(Box::new),
+                    speed,
+                    link,
+                });
+            }
+        };
         for _ in 0..count {
             let kind = self.byte()?;
             // LiveMaker silently ignores an unknown glyph: the type byte is the
@@ -694,26 +812,64 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let condition = if has_conditions { self.u32()? as i32 } else { 0 };
+            let cond_target = conditions
+                .get(condition as usize)
+                .filter(|target| !target.is_empty())
+                .cloned();
             let word = match kind {
                 1 => {
-                    let linked = if new_links {
-                        links.get(self.u32()? as usize).copied().unwrap_or(false)
+                    let link = if new_links {
+                        links
+                            .get(self.u32()? as usize)
+                            .and_then(|entry| entry.clone())
                     } else if has_link_name {
-                        !self.string()?.is_empty()
+                        let name = self.string()?;
+                        (!name.is_empty()).then(|| TextLink {
+                            event: name.clone(),
+                            label: name,
+                        })
                     } else {
-                        false
+                        None
                     };
-                    self.u32()?; // text speed
+                    let speed = self.u32()?;
                     let ch = u16::from_le_bytes(self.take(2)?.try_into().unwrap()).to_be_bytes();
                     let width = if ch[0] == 0 { 1 } else { 0 };
                     let piece = self.decode(&ch[width..])?;
-                    self.u32()?; // decorator index
-                    if linked {
-                        // Links need hit-testing that this player does not implement yet;
-                        // keep the text instead of losing the line.
-                        self.warn("TpWord text links are displayed without click behavior");
+                    let decorator_index = self.u32()? as usize;
+                    let style = decorators
+                        .get(decorator_index)
+                        .filter(|dec| !dec.is_default())
+                        .cloned();
+                    if cond_target.is_none() {
+                        if !run.is_empty()
+                            && (run_style != style || run_speed != speed || run_link != link)
+                        {
+                            flush_run(
+                                &mut words,
+                                &mut run,
+                                &mut run_style,
+                                &mut run_speed,
+                                &mut run_link,
+                            );
+                        }
+                        if run.is_empty() {
+                            run_style = style;
+                            run_speed = speed;
+                            run_link = link;
+                        }
+                        run.push_str(&piece);
+                        continue;
                     }
-                    Word::Text(piece)
+                    if style.is_none() && speed == 0 && link.is_none() {
+                        Word::Text(piece)
+                    } else {
+                        Word::StyledText {
+                            text: piece,
+                            style: style.map(Box::new),
+                            speed,
+                            link,
+                        }
+                    }
                 }
                 2 => {
                     let align = self.byte()?;
@@ -740,63 +896,112 @@ impl<'a> Reader<'a> {
                 5 => Word::Undent,
                 6 => Word::Event(self.string()?),
                 7 | 10 => {
-                    self.u32()?; // decorator
+                    let decorator_index = self.u32()? as usize;
                     if version > 100 {
                         self.u32()?; // unknown field
                     }
-                    if new_links {
-                        self.u32()?;
+                    let link = if new_links {
+                        links
+                            .get(self.u32()? as usize)
+                            .and_then(|entry| entry.clone())
                     } else if has_link_name {
-                        self.discard_string()?;
-                    }
+                        let name = self.string()?;
+                        (!name.is_empty()).then(|| TextLink {
+                            event: name.clone(),
+                            label: name,
+                        })
+                    } else {
+                        None
+                    };
                     let variable = self.string()?;
                     if kind == 10 {
                         Word::History(variable)
                     } else {
-                        Word::Variable(variable)
+                        let style = decorators
+                            .get(decorator_index)
+                            .filter(|dec| !dec.is_default())
+                            .cloned();
+                        if style.is_none() && link.is_none() {
+                            Word::Variable(variable)
+                        } else {
+                            Word::StyledVariable {
+                                name: variable,
+                                style: style.map(Box::new),
+                                link,
+                            }
+                        }
                     }
                 }
                 9 => {
-                    if new_links {
-                        self.u32()?;
+                    let link = if new_links {
+                        links
+                            .get(self.u32()? as usize)
+                            .and_then(|entry| entry.clone())
                     } else if has_link_name {
-                        self.discard_string()?;
-                    }
-                    self.u32()?; // text speed
-                    self.discard_string()?; // source
-                    self.byte()?; // align
-                    if version >= 103 {
-                        self.discard_string()?; // hover source
-                    }
-                    if version >= 105 {
-                        self.take(16)?; // margins
-                        self.discard_string()?; // down source
-                    }
-                    Word::Unsupported("inline image")
+                        let name = self.string()?;
+                        (!name.is_empty()).then(|| TextLink {
+                            event: name.clone(),
+                            label: name,
+                        })
+                    } else {
+                        None
+                    };
+                    let speed = self.u32()?;
+                    let source = self.string()?;
+                    let align = self.byte()?;
+                    let hover_source = if version >= 103 {
+                        let s = self.string()?;
+                        (!s.is_empty()).then_some(s)
+                    } else {
+                        None
+                    };
+                    let (margin_left, margin_right, margin_top, margin_bottom, down_source) =
+                        if version >= 105 {
+                            let ml = self.u32()? as i32;
+                            let mr = self.u32()? as i32;
+                            let mt = self.u32()? as i32;
+                            let mb = self.u32()? as i32;
+                            let ds = self.string()?;
+                            (ml, mr, mt, mb, (!ds.is_empty()).then_some(ds))
+                        } else {
+                            (0, 0, 0, 0, None)
+                        };
+                    Word::Image(InlineImage {
+                        source,
+                        align,
+                        hover_source,
+                        down_source,
+                        margin_left,
+                        margin_right,
+                        margin_top,
+                        margin_bottom,
+                        speed,
+                        link,
+                    })
                 }
                 // The guard above rejects anything else.
                 _ => unreachable!(),
             };
-            if let Some(target) = conditions
-                .get(condition as usize)
-                .filter(|target| !target.is_empty())
-            {
-                if !run.is_empty() {
-                    words.push(Word::Text(std::mem::take(&mut run)));
-                }
-                words.push(Word::Conditional(Arc::clone(target), Box::new(word)));
-            } else if let Word::Text(piece) = word {
-                run.push_str(&piece);
+            flush_run(
+                &mut words,
+                &mut run,
+                &mut run_style,
+                &mut run_speed,
+                &mut run_link,
+            );
+            if let Some(target) = cond_target {
+                words.push(Word::Conditional(target, Box::new(word)));
             } else {
-                if !run.is_empty() {
-                    words.push(Word::Text(std::mem::take(&mut run)));
-                }
                 words.push(word);
             }
         }
-        if !run.is_empty() {
-            words.push(Word::Text(run));
-        }
+        flush_run(
+            &mut words,
+            &mut run,
+            &mut run_style,
+            &mut run_speed,
+            &mut run_link,
+        );
         self.end()?;
         Ok(words)
     }
@@ -931,7 +1136,15 @@ mod tests {
             .iter()
             .filter(|item| matches!(item.command, Command::Ignored(_)))
             .count();
-        assert_eq!(ignored, 7, "Movie, CallHist, ClrRead and the effects");
+        assert_eq!(ignored, 5, "Movie and the four effect/surface opcodes");
+        assert!(parsed
+            .instructions
+            .iter()
+            .any(|item| matches!(&item.command, Command::CallHist { .. })));
+        assert!(parsed
+            .instructions
+            .iter()
+            .any(|item| matches!(&item.command, Command::ClrRead)));
         assert!(parsed.instructions.iter().any(|item| matches!(
             &item.command,
             Command::GameSave { page, label: 46, .. } if page == "save.lsb"
@@ -1050,5 +1263,123 @@ mod tests {
         let warnings: Vec<_> = parsed.warnings().collect();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("property 175"), "{warnings:?}");
+    }
+
+    #[test]
+    fn tpword_parses_decorators_links_inline_images_and_speed() {
+        let mut blob = Vec::new();
+        blob.extend(b"TpWord105");
+        // 2 decorators: index 0 default, index 1 styled.
+        blob.extend(2u32.to_le_bytes());
+        // Decorator 0 (all defaults)
+        blob.extend(0u32.to_le_bytes()); // count
+        blob.extend(u32::MAX.to_le_bytes()); // color
+        blob.extend(u32::MAX.to_le_bytes()); // shadow color
+        blob.extend(0u32.to_le_bytes()); // font size
+        blob.push(0); // style bits
+        blob.push(0); // edge style
+        blob.extend(u32::MAX.to_le_bytes()); // outline color
+        push_string(&mut blob, ""); // font family
+        push_string(&mut blob, ""); // ruby
+        blob.extend(u32::MAX.to_le_bytes());
+        blob.extend(u32::MAX.to_le_bytes());
+        // Decorator 1 (BGR red 0x0000FF, shadow green 0x00FF00, size 32, bold+italic+underline+strikeout, outline blue 0xFF0000)
+        blob.extend(2u32.to_le_bytes());
+        blob.extend(0x0000_00ffu32.to_le_bytes());
+        blob.extend(0x0000_ff00u32.to_le_bytes());
+        blob.extend(32u32.to_le_bytes());
+        blob.push(0x0f);
+        blob.push(1);
+        blob.extend(0x00ff_0000u32.to_le_bytes());
+        push_string(&mut blob, "Serif");
+        push_string(&mut blob, "ruby");
+        blob.extend(u32::MAX.to_le_bytes());
+        blob.extend(u32::MAX.to_le_bytes());
+        // Conditions: 0
+        blob.extend(0u32.to_le_bytes());
+        // Links: 2 (index 0 empty, index 1 active)
+        blob.extend(2u32.to_le_bytes());
+        blob.extend(0u32.to_le_bytes());
+        push_string(&mut blob, "");
+        push_string(&mut blob, "");
+        blob.extend(1u32.to_le_bytes());
+        push_string(&mut blob, "glossary\r\nterm1");
+        push_string(&mut blob, "Term");
+        // 4 glyphs: two styled linked chars ("Hi"), one styled var, one inline image
+        blob.extend(4u32.to_le_bytes());
+        for ch in [b'H', b'i'] {
+            blob.push(0x01); // Char
+            blob.extend(0i32.to_le_bytes()); // condition
+            blob.extend(1u32.to_le_bytes()); // link index 1
+            blob.extend(50u32.to_le_bytes()); // speed 50ms
+            blob.extend(u16::from(ch).to_le_bytes());
+            blob.extend(1u32.to_le_bytes()); // decorator 1
+        }
+        // Styled variable (kind 7)
+        blob.push(0x07);
+        blob.extend(0i32.to_le_bytes()); // condition
+        blob.extend(1u32.to_le_bytes()); // decorator 1
+        blob.extend(0u32.to_le_bytes()); // unk3
+        blob.extend(1u32.to_le_bytes()); // link 1
+        push_string(&mut blob, "Hero");
+        // Inline image (kind 9)
+        blob.push(0x09);
+        blob.extend(0i32.to_le_bytes()); // condition
+        blob.extend(1u32.to_le_bytes()); // link 1
+        blob.extend(25u32.to_le_bytes()); // speed
+        push_string(&mut blob, "ui\\icon.gal");
+        blob.push(3); // center align
+        push_string(&mut blob, "ui\\icon_hover.gal");
+        blob.extend(2i32.to_le_bytes()); // margin left
+        blob.extend(4i32.to_le_bytes()); // margin right
+        blob.extend(1i32.to_le_bytes()); // margin top
+        blob.extend(3i32.to_le_bytes()); // margin bottom
+        push_string(&mut blob, "ui\\icon_down.gal");
+
+        let mut reader = Reader::new(&blob);
+        let words = reader.words().unwrap();
+        assert!(reader.warnings.is_empty(), "{:?}", reader.warnings);
+        assert_eq!(words.len(), 3, "{words:?}");
+        match &words[0] {
+            Word::StyledText {
+                text,
+                style,
+                speed,
+                link,
+            } => {
+                assert_eq!(text, "Hi");
+                assert_eq!(*speed, 50);
+                let dec = style.as_deref().expect("decorator preserved");
+                assert_eq!(dec.color, Some(0x0000_00ff));
+                assert_eq!(dec.shadow_color, Some(0x0000_ff00));
+                assert_eq!(dec.outline_color, Some(0x00ff_0000));
+                assert_eq!(dec.font_size, Some(32));
+                assert!(dec.bold && dec.italic && dec.underline && dec.strikeout);
+                assert_eq!(dec.font_family.as_deref(), Some("Serif"));
+                assert_eq!(dec.ruby.as_deref(), Some("ruby"));
+                let link = link.as_ref().expect("link preserved");
+                assert_eq!(link.event, "glossary\r\nterm1");
+                assert_eq!(link.label, "Term");
+            }
+            other => panic!("expected StyledText, got {other:?}"),
+        }
+        assert!(matches!(
+            &words[1],
+            Word::StyledVariable { name, style: Some(_), link: Some(_) } if name == "Hero"
+        ));
+        match &words[2] {
+            Word::Image(img) => {
+                assert_eq!(img.source, "ui\\icon.gal");
+                assert_eq!(img.hover_source.as_deref(), Some("ui\\icon_hover.gal"));
+                assert_eq!(img.down_source.as_deref(), Some("ui\\icon_down.gal"));
+                assert_eq!(
+                    (img.margin_left, img.margin_right, img.margin_top, img.margin_bottom),
+                    (2, 4, 1, 3)
+                );
+                assert_eq!(img.speed, 25);
+                assert!(img.link.is_some());
+            }
+            other => panic!("expected InlineImage, got {other:?}"),
+        }
     }
 }

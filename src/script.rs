@@ -7,7 +7,7 @@ mod expression;
 mod snapshot;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -20,7 +20,9 @@ use crate::menu::MenuButton;
 use crate::project::ProjectValue;
 use crate::save::{read_caption, LISTED_SLOTS, MAX_SLOT};
 use audio::{volume_percent, Audio, AUTOSCRAP, PAUSED, PLAYING, REPEAT, VOLUME};
-use binary::{Command, Instruction, Properties, Target, Word};
+use binary::{
+    Command, InlineImage, Instruction, Properties, Target, TextDecorator, TextLink, Word,
+};
 use database::Database;
 use expression::{append, Expression, NameExpression, Value, Variables};
 
@@ -33,6 +35,9 @@ const CALL_LIMIT: usize = 64;
 const CHOICE_LIMIT: usize = 64;
 const OBJECT_LIMIT: usize = 256;
 const TIMED_FRAME_LIMIT: usize = 512;
+const HISTORY_LIMIT: usize = 512;
+const HISTORY_SCENE_LIMIT: usize = 200;
+const READ_POSITION_LIMIT: usize = 65_536;
 /// Identical silent waits repeated by a polling loop yield the scene so the host
 /// can deliver input instead of spinning to the instruction limit.
 const IDLE_POLL_YIELD: u32 = 20;
@@ -103,6 +108,19 @@ pub struct Scene {
     /// Interactive visible Slider and Scrollbar controls on the primary screen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sliders: Vec<SliderControl>,
+    /// Clickable TpWord hyperlinks active in visible message layers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_links: Vec<TextLinkTarget>,
+    /// Committed dialogue history entries (backlog), oldest to newest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<HistoryEntry>,
+    /// One-shot host backlog modal request triggered by `CallHist (0x1D)` when no
+    /// in-game history message box is targeted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog_request: Option<BacklogRequest>,
+    /// True when the current dialogue page was already visited earlier.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_read: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timed_frames: Vec<TimedFrame>,
     /// Looping tracks to restore when loading this point in input history.
@@ -254,9 +272,38 @@ fn faded(opacity: u8, weight: u32) -> u8 {
     ((u32::from(opacity) * weight + 127) / 255).min(255) as u8
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransitionEffect {
+    /// LiveMaker wipe effect code (`1` = crossfade, `2+` = geometric wipe / blinds / mask).
+    pub wipe: i32,
+    /// Normalized transition progress in `0..=1000`.
+    pub progress_milli: u16,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reverse: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_source: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_params")]
+    pub params: [i32; 2],
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub difference_only: bool,
+    /// Layer index separating outgoing (`0..split_index`) and incoming (`split_index..`) layers.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub split_index: usize,
+}
+
+#[derive(Clone, Debug)]
+struct FlipSpec {
+    wipe: i32,
+    reverse: bool,
+    params: [i32; 2],
+    mask_source: Option<String>,
+    difference_only: bool,
+}
+
 struct TransitionFrame {
     duration_ms: u32,
     image_layers: Vec<ImageLayer>,
+    transition: Option<TransitionEffect>,
 }
 
 /// Crossfade frames from the old composited scene to the new one.
@@ -303,24 +350,91 @@ fn transition_frames(
         frames.push(TransitionFrame {
             duration_ms,
             image_layers,
+            transition: None,
         });
     }
     frames
 }
 
-/// One entry of a Flip crossfade in the public timed-frame list.
+/// Wipe/mask transition frames for `effect > 1` (or when a rule mask `source` is
+/// supplied). Outgoing layers stay opaque in `0..split_index` and incoming layers
+/// stay opaque in `split_index..`, while `TransitionEffect` drives the wipe/mask
+/// reveal at `progress_milli` in `0..=1000`.
+fn wipe_transition_frames(
+    old_background: Option<&str>,
+    old_layers: &[ImageLayer],
+    new_background: Option<&str>,
+    new_layers: &[ImageLayer],
+    duration_ms: u32,
+    spec: &FlipSpec,
+) -> Vec<TransitionFrame> {
+    if spec.wipe <= 1 && spec.mask_source.is_none() {
+        return transition_frames(
+            old_background,
+            old_layers,
+            new_background,
+            new_layers,
+            duration_ms,
+        );
+    }
+    let count = (duration_ms / TRANSITION_FRAME_MS).clamp(2, TRANSITION_FRAME_LIMIT);
+    let base = duration_ms / count;
+    let mut base_layers = Vec::with_capacity(
+        usize::from(old_background.is_some())
+            + old_layers.len()
+            + usize::from(new_background.is_some())
+            + new_layers.len(),
+    );
+    if let Some(source) = old_background {
+        base_layers.push(background_layer(source, 255));
+    }
+    base_layers.extend(old_layers.iter().cloned());
+    let split_index = base_layers.len();
+    if let Some(source) = new_background {
+        base_layers.push(background_layer(source, 255));
+    }
+    base_layers.extend(new_layers.iter().cloned());
+
+    let mut frames = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let progress_milli = ((1000 * index + (count - 1) / 2) / (count - 1)).min(1000) as u16;
+        let duration_ms = if index + 1 == count {
+            duration_ms - base * (count - 1)
+        } else {
+            base
+        };
+        frames.push(TransitionFrame {
+            duration_ms,
+            image_layers: base_layers.clone(),
+            transition: Some(TransitionEffect {
+                wipe: spec.wipe,
+                progress_milli,
+                reverse: spec.reverse,
+                mask_source: spec.mask_source.clone(),
+                params: spec.params,
+                difference_only: spec.difference_only,
+                split_index,
+            }),
+        });
+    }
+    frames
+}
+
+/// One entry of a Flip transition in the public timed-frame list.
 fn transition_scene_frames(
     old_background: Option<&str>,
     old_layers: &[ImageLayer],
     scene: &Scene,
     duration_ms: u32,
+    spec: &FlipSpec,
 ) -> Vec<TransitionFrame> {
-    transition_frames(
+    wipe_transition_frames(
         old_background,
         old_layers,
         scene.background.as_deref(),
         &scene.image_layers,
         duration_ms,
+        spec,
     )
 }
 
@@ -383,6 +497,9 @@ pub struct TimedFrame {
     /// One-shot playback IDs that must finish before the next frame.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wait_audio: Vec<u64>,
+    /// Geometric wipe or grayscale mask transition descriptor when produced by `Flip`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<TransitionEffect>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -394,9 +511,142 @@ pub struct ChoiceImage {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineSpanImage {
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hover_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down_source: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub margin_left: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub margin_right: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub margin_top: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub margin_bottom: i32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageSpan {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub italic: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub underline: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strikeout: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruby: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub speed_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub pad_left: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub pad_right: i32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_height: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<InlineSpanImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_index: Option<usize>,
+}
+
+impl MessageSpan {
+    fn is_plain(&self) -> bool {
+        self.color.is_none()
+            && self.shadow_color.is_none()
+            && self.outline_color.is_none()
+            && self.font_size.is_none()
+            && self.font_family.is_none()
+            && !self.bold
+            && !self.italic
+            && !self.underline
+            && !self.strikeout
+            && self.ruby.is_none()
+            && self.speed_ms == 0
+            && self.align.is_none()
+            && self.pad_left == 0
+            && self.pad_right == 0
+            && !self.no_height
+            && self.image.is_none()
+            && self.link_index.is_none()
+    }
+
+    fn same_style(&self, other: &Self) -> bool {
+        self.image.is_none()
+            && other.image.is_none()
+            && self.ruby.is_none()
+            && other.ruby.is_none()
+            && self.color == other.color
+            && self.shadow_color == other.shadow_color
+            && self.outline_color == other.outline_color
+            && self.font_size == other.font_size
+            && self.font_family == other.font_family
+            && self.bold == other.bold
+            && self.italic == other.italic
+            && self.underline == other.underline
+            && self.strikeout == other.strikeout
+            && self.speed_ms == other.speed_ms
+            && self.align == other.align
+            && self.pad_left == other.pad_left
+            && self.pad_right == other.pad_right
+            && self.no_height == other.no_height
+            && self.link_index == other.link_index
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<MessageSpan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacklogRequest {
+    pub index: i32,
+    pub count: i32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cut_break: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextLinkTarget {
+    pub index: usize,
+    pub target: String,
+    pub event: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageLayer {
     pub name: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<MessageSpan>,
     pub x: i32,
     pub y: i32,
     pub width: i32,
@@ -457,6 +707,22 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_zero_i32(value: &i32) -> bool {
+    *value == 0
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+fn is_zero_params(value: &[i32; 2]) -> bool {
+    value[0] == 0 && value[1] == 0
+}
+
 #[derive(Debug)]
 enum Script {
     Unloaded(Vec<u8>),
@@ -468,6 +734,7 @@ enum EventOrigin {
     TextInput { root: String },
     Choice { name: String, callback: String },
     Slider { name: String },
+    Link { target: String, event: String },
 }
 
 #[derive(Debug)]
@@ -566,14 +833,62 @@ struct Object {
     sequence: usize,
     properties: BTreeMap<usize, Value>,
     message_text: String,
+    message_spans: Vec<MessageSpan>,
+    indent_level: u32,
+    div_align: Option<String>,
+    div_pad_left: i32,
+    div_pad_right: i32,
+    div_no_height: bool,
 }
 
 #[derive(Debug)]
 struct Motion {
     target: String,
     property: usize,
+    start_value: Value,
     value: Value,
+    start_ms: u64,
     deadline: u64,
+    move_type: i32,
+}
+
+fn motion_start_value(object: &Object, property: usize) -> Value {
+    if let Some(existing) = object
+        .properties
+        .get(&property)
+        .filter(|value| **value != Value::Empty)
+    {
+        return existing.clone();
+    }
+    match property {
+        0x0c => Value::Int(255),
+        _ => Value::Int(0),
+    }
+}
+
+fn ease_motion(move_type: i32, t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    match move_type {
+        1 => t * t,
+        2 => 1.0 - (1.0 - t) * (1.0 - t),
+        3 => t * t * (3.0 - 2.0 * t),
+        4 => 0.5 - 0.5 * (std::f64::consts::PI * t).cos(),
+        _ => t,
+    }
+}
+
+fn interpolate_motion_value(start: &Value, end: &Value, factor: f64) -> Option<Value> {
+    let s = start.number().ok()?;
+    let e = end.number().ok()?;
+    if !s.is_finite() || !e.is_finite() {
+        return None;
+    }
+    let current = s + (e - s) * factor;
+    if matches!(end, Value::Float(_)) || matches!(start, Value::Float(_)) {
+        Some(Value::Float(current))
+    } else {
+        Some(Value::Int(current.round() as i32))
+    }
 }
 
 #[derive(Default)]
@@ -601,6 +916,12 @@ impl Object {
     fn set_property(&mut self, index: usize, value: Value) {
         if self.kind == ObjectKind::Message && index == TEXT {
             self.message_text = value.string().unwrap_or_default();
+            self.message_spans.clear();
+            self.indent_level = 0;
+            self.div_align = None;
+            self.div_pad_left = 0;
+            self.div_pad_right = 0;
+            self.div_no_height = false;
         }
         self.properties.insert(index, value);
     }
@@ -707,6 +1028,13 @@ pub struct Vm {
     text_resources: HashMap<String, String>,
     database: Database,
     history_limits: HashMap<String, i32>,
+    history_formats: BTreeMap<String, String>,
+    history: Vec<HistoryEntry>,
+    pending_history_speaker: Option<String>,
+    pending_history_text: String,
+    pending_history_spans: Vec<MessageSpan>,
+    pending_backlog: Option<BacklogRequest>,
+    read_positions: BTreeSet<(String, u32)>,
     frame: Frame,
     calls: Vec<(Frame, Value, Value)>,
     variables: Variables,
@@ -745,6 +1073,8 @@ pub struct Vm {
     game_folder: Option<PathBuf>,
     /// Number of message pages committed to the on-screen backlog.
     history_count: i32,
+    /// Active TpWord hyperlinks registered for the currently displayed message layers.
+    text_links: Vec<TextLinkTarget>,
     /// Whether the next resume starts from a host input event.
     input_pending: bool,
     /// False until the first scene has been produced.
@@ -844,6 +1174,14 @@ impl Vm {
         self.pending_save_snapshots.clear();
         self.pending_loads.clear();
         self.history_count = 0;
+        self.history.clear();
+        self.history_formats.clear();
+        self.pending_history_speaker = None;
+        self.pending_history_text.clear();
+        self.pending_history_spans.clear();
+        self.pending_backlog = None;
+        self.read_positions.clear();
+        self.text_links.clear();
         self.calls.clear();
         self.started = true;
         self.input_pending = false;
@@ -937,6 +1275,13 @@ impl Vm {
             text_resources: HashMap::new(),
             database: Database::default(),
             history_limits: HashMap::new(),
+            history_formats: BTreeMap::new(),
+            history: Vec::new(),
+            pending_history_speaker: None,
+            pending_history_text: String::new(),
+            pending_history_spans: Vec::new(),
+            pending_backlog: None,
+            read_positions: BTreeSet::new(),
             frame: Frame::new(entry),
             calls: Vec::new(),
             variables,
@@ -962,6 +1307,7 @@ impl Vm {
             pending_loads: Vec::new(),
             game_folder: None,
             history_count: 0,
+            text_links: Vec::new(),
             input_pending: false,
             started: false,
             idle_poll: None,
@@ -1204,6 +1550,58 @@ impl Vm {
         self.resume()
     }
 
+    /// Activates a clickable TpWord hyperlink (`Scene::text_links[index]`).
+    pub fn activate_link(&mut self, index: usize) -> Result<&Scene, ScriptError> {
+        if self.failed {
+            return Err(fail("script execution previously failed"));
+        }
+        if self.scene.finished {
+            return Err(fail("script execution has ended"));
+        }
+        if self.scene.text_input.is_some() {
+            return Err(fail("text input is required for the current scene"));
+        }
+        let link = self
+            .text_links
+            .iter()
+            .find(|item| item.index == index)
+            .cloned()
+            .ok_or_else(|| fail(format!("text link {index} is not available")))?;
+        let spec = self
+            .objects
+            .get(&link.target)
+            .map(|object| property_string(&object.properties, 0x22))
+            .transpose()?
+            .unwrap_or_default();
+        if self.parked_at_wait && self.frame.pc > 0 {
+            self.frame.pc -= 1;
+            self.parked_at_wait = false;
+        }
+        let origin = EventOrigin::Link {
+            target: link.target.clone(),
+            event: link.event.clone(),
+        };
+        let callback_result = if !spec.is_empty() {
+            let args = link
+                .event
+                .trim_start_matches('\x01')
+                .split_terminator("\r\n")
+                .map(|arg| Value::Str(arg.to_owned()))
+                .collect();
+            self.invoke_event(origin, &spec, &link.target, args)
+        } else if !link.event.is_empty() {
+            self.invoke_event(origin, &link.event, &link.target, Vec::new())
+        } else {
+            Ok(())
+        };
+        if let Err(error) = callback_result {
+            self.failed = true;
+            return Err(error);
+        }
+        self.input_pending = self.started;
+        self.resume()
+    }
+
     /// Surface a host tap/advance through the system input variables that the
     /// game's event loops poll, mirroring one LiveMaker input frame.
     fn begin_input_frame(&mut self) -> Result<(), ScriptError> {
@@ -1267,6 +1665,9 @@ impl Vm {
         self.scene.file_copies = std::mem::take(&mut self.pending_copies);
         self.scene.save_requests = std::mem::take(&mut self.pending_saves);
         self.scene.load_requests = std::mem::take(&mut self.pending_loads);
+        self.scene.backlog_request = self.pending_backlog.take();
+        let history_start = self.history.len().saturating_sub(HISTORY_SCENE_LIMIT);
+        self.scene.history = self.history[history_start..].to_vec();
         self.scene.warnings = self.warnings.clone();
         Ok(&self.scene)
     }
@@ -1780,9 +2181,10 @@ impl Vm {
                 let property = property_index(&self.eval(property)?)?;
                 let value = self.eval(value)?;
                 let duration = self.eval(time)?.integer()?.max(0) as u64;
-                self.eval(move_type)?;
+                let move_type = self.eval(move_type)?.integer()?;
                 let paused = self.condition(paused, false)?;
-                if self.objects.contains_key(&target) {
+                if let Some(target_obj) = self.objects.get(&target) {
+                    let start_value = motion_start_value(target_obj, property);
                     self.insert_object(
                         name.clone(),
                         ObjectKind::Motion,
@@ -1793,8 +2195,11 @@ impl Vm {
                         Motion {
                             target,
                             property,
+                            start_value,
                             value,
+                            start_ms: self.clock_ms,
                             deadline: self.clock_ms + duration,
+                            move_type,
                         },
                     );
                 }
@@ -1842,25 +2247,32 @@ impl Vm {
             } => {
                 let effect = self.eval(wipe)?.integer()?;
                 let duration_ms = self.eval(time)?.integer()?.max(0) as u32;
-                self.eval(reverse)?;
+                let reverse = self.condition(reverse, false)?;
                 let action = self.condition(act, false)?;
                 let delete = self.condition(delete, false)?;
                 let targets = self.object_names(targets)?;
-                for arg in params {
-                    self.eval(arg)?;
-                }
-                self.eval(source)?;
+                let param0 = self.eval(&params[0])?.integer()?;
+                let param1 = self.eval(&params[1])?.integer()?;
+                let mask_source = self.eval_string(source)?;
+                let mask_source = (!mask_source.is_empty()).then_some(mask_source);
                 self.eval(stop_event)?;
-                self.eval(difference_only)?;
+                let difference_only = self.condition(difference_only, false)?;
                 // Snapshot the rendered scene before Flip rebuilds the layers so the
-                // transition can crossfade from it.
+                // transition can crossfade or wipe from it.
                 self.update_background();
                 let old_background = self.scene.background.clone();
                 let old_layers = self.scene.image_layers.clone();
                 self.flip(action, delete, &targets);
                 self.update_background();
                 if crossfade_requested(effect, duration_ms) {
-                    self.record_transition(&old_background, &old_layers, duration_ms)?;
+                    let spec = FlipSpec {
+                        wipe: effect,
+                        reverse,
+                        params: [param0, param1],
+                        mask_source,
+                        difference_only,
+                    };
+                    self.record_transition(&old_background, &old_layers, duration_ms, &spec)?;
                 }
             }
             Command::Calc(expression) => {
@@ -1932,6 +2344,11 @@ impl Vm {
                 self.eval(history)?;
                 let wait_at_end =
                     self.condition(wait, false)? && self.condition(stop_event, false)?;
+                let pos = (self.frame.path.clone(), instruction.line);
+                self.scene.is_read = self.read_positions.contains(&pos);
+                if self.read_positions.len() < READ_POSITION_LIMIT {
+                    self.read_positions.insert(pos);
+                }
                 if let Some(object) = self.objects.get_mut(&target) {
                     object.properties.insert(0x8b, Value::Flag(true));
                 }
@@ -1986,10 +2403,38 @@ impl Vm {
                     self.move_loop(instruction.indent, true, true)?;
                 }
             }
-            Command::ClearHistory => {}
+            Command::ClearHistory => {
+                self.history.clear();
+                self.pending_history_speaker = None;
+                self.pending_history_text.clear();
+                self.pending_history_spans.clear();
+                self.history_count = 0;
+                self.variables.assign("@HistoryCount".into(), Value::Int(0))?;
+            }
             Command::FormatHistory(name, target) => {
-                self.eval(name)?;
-                self.eval(target)?;
+                let name = self.eval_string(name)?;
+                let target = self.eval_string(target)?;
+                if !name.is_empty() {
+                    self.history_formats.insert(name, target);
+                }
+            }
+            Command::CallHist {
+                target,
+                index,
+                count,
+                cut_break,
+                format_name,
+            } => {
+                let target_name = self.eval_string(target)?;
+                let index = self.eval(index)?.integer()?;
+                let count = self.eval(count)?.integer()?;
+                let cut_break = self.condition(cut_break, false)?;
+                let format_name = self.eval_string(format_name)?;
+                self.call_history(target_name, index, count, cut_break, format_name)?;
+            }
+            Command::ClrRead => {
+                self.read_positions.clear();
+                self.scene.is_read = false;
             }
             Command::Cabinet(props, invert, targets) => {
                 let props = self.eval_properties(props)?;
@@ -2199,6 +2644,16 @@ impl Vm {
                     Some(EventOrigin::Slider { name: existing }),
                     EventOrigin::Slider { name },
                 ) => existing == name,
+                (
+                    Some(EventOrigin::Link {
+                        target: t1,
+                        event: e1,
+                    }),
+                    EventOrigin::Link {
+                        target: t2,
+                        event: e2,
+                    },
+                ) => t1 == t2 && e1 == e2,
                 (
                     Some(EventOrigin::Choice {
                         name: n1,
@@ -2894,6 +3349,12 @@ impl Vm {
                 sequence: self.sequence,
                 properties,
                 message_text,
+                message_spans: Vec::new(),
+                indent_level: 0,
+                div_align: None,
+                div_pad_left: 0,
+                div_pad_right: 0,
+                div_no_height: false,
             },
         );
         Ok(())
@@ -2917,6 +3378,16 @@ impl Vm {
             self.scene.canvas_height,
             false,
         );
+        self.scene.text_links = self
+            .text_links
+            .iter()
+            .filter(|link| {
+                messages
+                    .iter()
+                    .any(|layer| layer.visible && layer.name == link.target)
+            })
+            .cloned()
+            .collect();
         if messages.is_empty() {
             if let Some(existing) = &mut self.scene.message_layers {
                 existing.clear();
@@ -3017,7 +3488,7 @@ impl Vm {
                     deadline.saturating_sub(self.clock_ms)
                 });
             if remaining > 0 {
-                let merged = self.record_timed_frame(remaining as u32, Vec::new())?;
+                let merged = self.advance_clock_with_motions(remaining as u32)?;
                 // A loop that keeps returning to the same Wait is polling for
                 // input; yield so the host can deliver it. Polls whose frames
                 // change (an animated dice/slot minigame) must also eventually
@@ -3094,7 +3565,7 @@ impl Vm {
         if next > self.clock_ms {
             let delay = u32::try_from(next - self.clock_ms)
                 .map_err(|_| fail("timer delay exceeds supported range"))?;
-            self.record_timed_frame(delay, Vec::new())?;
+            self.advance_clock_with_motions(delay)?;
         }
         let mut finished: Vec<_> = self
             .motions
@@ -3137,6 +3608,71 @@ impl Vm {
         Ok(true)
     }
 
+    /// Advance the VM clock by `duration_ms`, sampling intermediate frames for any
+    /// active unpaused `PropertyMotion` at `TRANSITION_FRAME_MS` granularity.
+    fn advance_clock_with_motions(&mut self, duration_ms: u32) -> Result<bool, ScriptError> {
+        if duration_ms == 0 {
+            return self.record_timed_frame(0, Vec::new());
+        }
+        let target_ms = self.clock_ms + u64::from(duration_ms);
+        let mut active: Vec<String> = self
+            .motions
+            .iter()
+            .filter(|(name, motion)| {
+                self.objects
+                    .get(*name)
+                    .is_some_and(|object| object.number(PAUSED, 0) == 0)
+                    && motion.deadline > self.clock_ms
+                    && motion.start_ms < target_ms
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        if active.is_empty() {
+            return self.record_timed_frame(duration_ms, Vec::new());
+        }
+        active.sort_unstable_by_key(|name| self.objects[name].sequence);
+        let room = TIMED_FRAME_LIMIT
+            .saturating_sub(self.scene.timed_frames.len())
+            .max(1);
+        let steps = (duration_ms / TRANSITION_FRAME_MS)
+            .clamp(1, TRANSITION_FRAME_LIMIT)
+            .min(room as u32)
+            .max(1);
+        let base = duration_ms / steps;
+        let mut all_merged = true;
+        for step in 0..steps {
+            let dt = if step + 1 == steps {
+                duration_ms - base * (steps - 1)
+            } else {
+                base
+            };
+            let sample_ms = self.clock_ms + u64::from(dt);
+            for name in &active {
+                let Some(motion) = self.motions.get(name) else {
+                    continue;
+                };
+                let span = motion.deadline.saturating_sub(motion.start_ms);
+                let progress = if span == 0 || sample_ms >= motion.deadline {
+                    1.0
+                } else {
+                    (sample_ms.saturating_sub(motion.start_ms) as f64) / (span as f64)
+                };
+                let eased = ease_motion(motion.move_type, progress);
+                if let Some(interpolated) =
+                    interpolate_motion_value(&motion.start_value, &motion.value, eased)
+                {
+                    let target_name = motion.target.clone();
+                    let prop = motion.property;
+                    if let Some(target) = self.objects.get_mut(&target_name) {
+                        target.set_property(prop, interpolated);
+                    }
+                }
+            }
+            all_merged &= self.record_timed_frame(dt, Vec::new())?;
+        }
+        Ok(all_merged)
+    }
+
     /// Returns true when the frame merged into the previous one (no visual change).
     fn record_timed_frame(
         &mut self,
@@ -3163,6 +3699,7 @@ impl Vm {
             if self.audio.events.is_empty()
                 && wait_audio.is_empty()
                 && previous.wait_audio.is_empty()
+                && previous.transition.is_none()
                 && previous.background == self.scene.background
                 && previous.image_layers == self.scene.image_layers
                 && previous.text == self.scene.text
@@ -3192,11 +3729,12 @@ impl Vm {
             audio_events: std::mem::take(&mut self.audio.events),
             audio_sequence: self.audio.sequence,
             wait_audio,
+            transition: None,
         });
         Ok(false)
     }
 
-    /// Replace the single post-Flip static frame with a crossfade sequence.
+    /// Replace the single post-Flip static frame with a crossfade or wipe sequence.
     /// Falls back to the previous static behavior when the timed frame budget or
     /// the duration limit cannot accommodate the transition.
     fn record_transition(
@@ -3204,6 +3742,7 @@ impl Vm {
         old_background: &Option<String>,
         old_layers: &[ImageLayer],
         duration_ms: u32,
+        spec: &FlipSpec,
     ) -> Result<(), ScriptError> {
         let count = (duration_ms / TRANSITION_FRAME_MS).clamp(2, TRANSITION_FRAME_LIMIT);
         if duration_ms < count {
@@ -3224,6 +3763,7 @@ impl Vm {
             old_layers,
             &self.scene,
             duration_ms,
+            spec,
         );
         if frames.len() > room {
             return self.record_timed_frame(duration_ms, Vec::new()).map(|_| ());
@@ -3249,16 +3789,129 @@ impl Vm {
                 },
                 audio_sequence,
                 wait_audio: Vec::new(),
+                transition: frame.transition,
             });
         }
         Ok(())
     }
 
-    /// Count one message page as committed (drives GetHistoryCount).
+    /// Commit one message page into the backlog buffer (drives GetHistoryCount).
     fn commit_history(&mut self) -> Result<(), ScriptError> {
+        let speaker = self.pending_history_speaker.take();
+        let text = std::mem::take(&mut self.pending_history_text);
+        let spans = std::mem::take(&mut self.pending_history_spans);
+        let spans = if spans.iter().any(|span| !span.is_plain()) {
+            spans
+        } else {
+            Vec::new()
+        };
+        if !text.is_empty() || speaker.is_some() || !spans.is_empty() {
+            let max_entries = self
+                .history_limits
+                .values()
+                .copied()
+                .filter(|&limit| limit > 0)
+                .max()
+                .map_or(HISTORY_LIMIT, |limit| (limit as usize).min(HISTORY_LIMIT));
+            self.history.push(HistoryEntry {
+                speaker,
+                text,
+                spans,
+            });
+            if self.history.len() > max_entries {
+                let drop_count = self.history.len() - max_entries;
+                self.history.drain(..drop_count);
+            }
+        }
         self.history_count = self.history_count.saturating_add(1);
         self.variables
             .assign("@HistoryCount".into(), Value::Int(self.history_count))
+    }
+
+    fn call_history(
+        &mut self,
+        target: String,
+        index: i32,
+        count: i32,
+        cut_break: bool,
+        format_name: String,
+    ) -> Result<(), ScriptError> {
+        let effective_target = if !target.is_empty() {
+            target
+        } else if let Some(mapped) = self.history_formats.get(&format_name) {
+            mapped.clone()
+        } else {
+            String::new()
+        };
+        let is_message_box = !effective_target.is_empty()
+            && self
+                .objects
+                .get(&effective_target)
+                .is_some_and(|object| object.kind == ObjectKind::Message);
+        if !is_message_box {
+            self.pending_backlog = Some(BacklogRequest {
+                index,
+                count,
+                cut_break,
+                format_name: (!format_name.is_empty()).then_some(format_name),
+            });
+            return Ok(());
+        }
+        let total = self.history.len();
+        let start = if index < 0 {
+            total.saturating_sub(index.unsigned_abs() as usize)
+        } else {
+            (index as usize).min(total)
+        };
+        let take = if count <= 0 {
+            total.saturating_sub(start)
+        } else {
+            (count as usize).min(total.saturating_sub(start))
+        };
+        let slice = self.history[start..start + take].to_vec();
+        let separator = if cut_break { "\n" } else { "\n\n" };
+        if let Some(object) = self.objects.get_mut(&effective_target) {
+            object.message_text.clear();
+            object.message_spans.clear();
+            object.indent_level = 0;
+            object.div_align = None;
+            object.div_pad_left = 0;
+            object.div_pad_right = 0;
+            object.div_no_height = false;
+            object.properties.insert(0x30, Value::Flag(true));
+            for (i, entry) in slice.iter().enumerate() {
+                if i > 0 {
+                    append(&mut object.message_text, separator)?;
+                    object.message_spans.push(MessageSpan {
+                        text: separator.to_owned(),
+                        ..MessageSpan::default()
+                    });
+                }
+                if let Some(speaker) = &entry.speaker {
+                    if !speaker.is_empty() {
+                        append(&mut object.message_text, speaker)?;
+                        append(&mut object.message_text, "\n")?;
+                        object.message_spans.push(MessageSpan {
+                            text: format!("{speaker}\n"),
+                            bold: true,
+                            ..MessageSpan::default()
+                        });
+                    }
+                }
+                if !entry.text.is_empty() {
+                    append(&mut object.message_text, &entry.text)?;
+                }
+                if !entry.spans.is_empty() {
+                    object.message_spans.extend(entry.spans.iter().cloned());
+                } else if !entry.text.is_empty() {
+                    object.message_spans.push(MessageSpan {
+                        text: entry.text.clone(),
+                        ..MessageSpan::default()
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// PCReset (0x28) / Reset (0x29). Both jump to the target page; `full` (0x29)
@@ -3287,6 +3940,16 @@ impl Vm {
             self.scene.sliders.clear();
             self.scene.timed_frames.clear();
             self.history_count = 0;
+            self.history.clear();
+            self.history_formats.clear();
+            self.pending_history_speaker = None;
+            self.pending_history_text.clear();
+            self.pending_history_spans.clear();
+            self.pending_backlog = None;
+            self.text_links.clear();
+            self.scene.text_links.clear();
+            self.scene.history.clear();
+            self.scene.backlog_request = None;
             init_variables(&mut self.variables)?;
             for (name, value) in self.project_values.clone() {
                 self.variables.assign(name, value)?;
@@ -3326,7 +3989,22 @@ impl Vm {
             };
             match word {
                 Word::Text(value) => {
-                    self.append_text(&run.target, value)?;
+                    self.append_styled_text(&run.target, value, None, 0, None)?;
+                    run.wrote = true;
+                }
+                Word::StyledText {
+                    text: value,
+                    style,
+                    speed,
+                    link,
+                } => {
+                    self.append_styled_text(
+                        &run.target,
+                        value,
+                        style.as_deref(),
+                        *speed,
+                        link.as_ref(),
+                    )?;
                     run.wrote = true;
                 }
                 Word::Variable(name) => {
@@ -3338,7 +4016,7 @@ impl Vm {
                         Ok(value) => {
                             let value = word_name_text(value, dynamic);
                             if !value.is_empty() {
-                                self.append_text(&run.target, &value)?;
+                                self.append_styled_text(&run.target, &value, None, 0, None)?;
                                 run.wrote = true;
                             }
                         }
@@ -3347,8 +4025,33 @@ impl Vm {
                         }
                     }
                 }
+                Word::StyledVariable { name, style, link } => {
+                    let dynamic = name.contains('(');
+                    match self.resolve_word_value(name).string() {
+                        Ok(value) => {
+                            let value = word_name_text(value, dynamic);
+                            if !value.is_empty() {
+                                self.append_styled_text(
+                                    &run.target,
+                                    &value,
+                                    style.as_deref(),
+                                    0,
+                                    link.as_ref(),
+                                )?;
+                                run.wrote = true;
+                            }
+                        }
+                        Err(error) => {
+                            self.warn(format!("inline variable {name:?} ignored: {error}"))
+                        }
+                    }
+                }
+                Word::Image(image) => {
+                    self.append_inline_image(&run.target, image)?;
+                    run.wrote = true;
+                }
                 Word::Line => {
-                    self.append_text(&run.target, "\n")?;
+                    self.append_styled_text(&run.target, "\n", None, 0, None)?;
                     run.wrote = true;
                 }
                 Word::Clear => {
@@ -3388,28 +4091,72 @@ impl Vm {
                     }
                 }
                 Word::Event(_) => {}
-                // History-only glyphs (0x0A) must never leak into the main box.
-                // The name is still resolved so malformed names stay diagnosable;
-                // this game's localized character names arrive as database calls.
-                // The runtime has no backlog display yet, so a resolved dynamic
-                // name is promoted to the visible text instead of staying empty.
+                // History-only glyphs (0x0A) belong to the backlog (typically character
+                // names via dynamic database calls) and must not leak into the main box.
                 Word::History(name) => {
                     let dynamic = name.contains('(');
                     let text = word_name_text(
                         self.resolve_word_value(name).string().unwrap_or_default(),
                         dynamic,
                     );
-                    if dynamic && !text.is_empty() {
-                        self.append_text(&run.target, &text)?;
-                        run.wrote = true;
+                    if !text.is_empty() {
+                        match &mut self.pending_history_speaker {
+                            Some(existing) => {
+                                let _ = append(existing, &text);
+                            }
+                            None => self.pending_history_speaker = Some(text),
+                        }
                     }
                 }
-                // Row attributes and undent have no glyph of their own; keep the run.
-                Word::Div { .. } | Word::Undent => {}
+                Word::Div {
+                    align,
+                    padleft,
+                    padright,
+                    noheight,
+                } => {
+                    if let Some(object) = self
+                        .objects
+                        .get_mut(&run.target)
+                        .filter(|object| object.kind == ObjectKind::Message)
+                    {
+                        object.div_align = match align {
+                            1 => Some("left".into()),
+                            2 => Some("right".into()),
+                            3 => Some("center".into()),
+                            _ => None,
+                        };
+                        object.div_pad_left = (*padleft).max(0);
+                        object.div_pad_right = (*padright).max(0);
+                        object.div_no_height = *noheight != 0;
+                    }
+                }
                 Word::Indent => {
-                    // Approximate indentation with a space until layout support exists.
-                    self.append_text(&run.target, " ")?;
+                    if let Some(object) = self
+                        .objects
+                        .get_mut(&run.target)
+                        .filter(|object| object.kind == ObjectKind::Message)
+                    {
+                        object.indent_level = object.indent_level.saturating_add(1);
+                    }
+                    // Keep the legacy space in flattened `scene.text` for summary/test compatibility.
+                    append(&mut self.scene.text, " ")?;
+                    if let Some(object) = self
+                        .objects
+                        .get_mut(&run.target)
+                        .filter(|object| object.kind == ObjectKind::Message)
+                    {
+                        append(&mut object.message_text, " ")?;
+                    }
                     run.wrote = true;
+                }
+                Word::Undent => {
+                    if let Some(object) = self
+                        .objects
+                        .get_mut(&run.target)
+                        .filter(|object| object.kind == ObjectKind::Message)
+                    {
+                        object.indent_level = object.indent_level.saturating_sub(1);
+                    }
                 }
                 Word::Conditional(_, _) => {}
                 Word::Unsupported(feature) => {
@@ -3471,20 +4218,164 @@ impl Vm {
 
     fn clear_text(&mut self, target: &str) {
         self.scene.text.clear();
+        self.pending_history_speaker = None;
+        self.pending_history_text.clear();
+        self.pending_history_spans.clear();
+        self.text_links.retain(|link| link.target != target);
         if let Some(object) = self.objects.get_mut(target) {
             object.message_text.clear();
+            object.message_spans.clear();
+            object.indent_level = 0;
+            object.div_align = None;
+            object.div_pad_left = 0;
+            object.div_pad_right = 0;
+            object.div_no_height = false;
         }
     }
 
-    fn append_text(&mut self, target: &str, value: &str) -> Result<(), ScriptError> {
+    fn register_text_link(&mut self, target: &str, link: Option<&TextLink>) -> Option<usize> {
+        let link = link?;
+        if link.event.is_empty() && link.label.is_empty() {
+            return None;
+        }
+        if let Some(existing) = self.text_links.iter().find(|entry| {
+            entry.target == target && entry.event == link.event && entry.label == link.label
+        }) {
+            return Some(existing.index);
+        }
+        if self.text_links.len() >= 256 {
+            return None;
+        }
+        let index = self
+            .text_links
+            .iter()
+            .map(|entry| entry.index + 1)
+            .max()
+            .unwrap_or(0);
+        self.text_links.push(TextLinkTarget {
+            index,
+            target: target.to_owned(),
+            event: link.event.clone(),
+            label: link.label.clone(),
+        });
+        Some(index)
+    }
+
+    fn append_styled_text(
+        &mut self,
+        target: &str,
+        value: &str,
+        style: Option<&TextDecorator>,
+        speed_ms: u32,
+        link: Option<&TextLink>,
+    ) -> Result<(), ScriptError> {
         // The original flattened text drives the checkpoint signature and replay pauses.
         append(&mut self.scene.text, value)?;
+        append(&mut self.pending_history_text, value)?;
+        let link_index = self.register_text_link(target, link);
         if let Some(object) = self
             .objects
             .get_mut(target)
             .filter(|object| object.kind == ObjectKind::Message)
         {
             append(&mut object.message_text, value)?;
+            let pad_left = object
+                .div_pad_left
+                .saturating_add((object.indent_level.min(32) as i32) * 16);
+            let mut span = MessageSpan {
+                text: value.to_owned(),
+                speed_ms,
+                align: object.div_align.clone(),
+                pad_left,
+                pad_right: object.div_pad_right,
+                no_height: object.div_no_height,
+                link_index,
+                ..MessageSpan::default()
+            };
+            if let Some(dec) = style {
+                span.color = dec
+                    .color
+                    .and_then(color_rgb)
+                    .map(|rgb| format!("#{rgb:06X}"));
+                span.shadow_color = dec
+                    .shadow_color
+                    .and_then(color_rgb)
+                    .map(|rgb| format!("#{rgb:06X}"));
+                span.outline_color = dec
+                    .outline_color
+                    .and_then(color_rgb)
+                    .map(|rgb| format!("#{rgb:06X}"));
+                span.font_size = dec.font_size;
+                span.font_family = dec.font_family.clone();
+                span.bold = dec.bold;
+                span.italic = dec.italic;
+                span.underline = dec.underline;
+                span.strikeout = dec.strikeout;
+                span.ruby = dec.ruby.clone();
+            }
+            if let Some(last) = self
+                .pending_history_spans
+                .last_mut()
+                .filter(|last| last.same_style(&span))
+            {
+                append(&mut last.text, value)?;
+            } else {
+                self.pending_history_spans.push(span.clone());
+            }
+            if let Some(last) = object
+                .message_spans
+                .last_mut()
+                .filter(|last| last.same_style(&span))
+            {
+                append(&mut last.text, value)?;
+            } else {
+                object.message_spans.push(span);
+            }
+        }
+        Ok(())
+    }
+
+    fn append_inline_image(
+        &mut self,
+        target: &str,
+        image: &InlineImage,
+    ) -> Result<(), ScriptError> {
+        if image.source.is_empty() {
+            return Ok(());
+        }
+        let link_index = self.register_text_link(target, image.link.as_ref());
+        if let Some(object) = self
+            .objects
+            .get_mut(target)
+            .filter(|object| object.kind == ObjectKind::Message)
+        {
+            let pad_left = object
+                .div_pad_left
+                .saturating_add((object.indent_level.min(32) as i32) * 16);
+            let align = match image.align {
+                3 => Some("center".into()),
+                4 => Some("top".into()),
+                5 => Some("bottom".into()),
+                _ => None,
+            };
+            object.message_spans.push(MessageSpan {
+                speed_ms: image.speed,
+                align: object.div_align.clone(),
+                pad_left,
+                pad_right: object.div_pad_right,
+                image: Some(InlineSpanImage {
+                    source: image.source.clone(),
+                    align,
+                    hover_source: image.hover_source.clone(),
+                    down_source: image.down_source.clone(),
+                    margin_left: image.margin_left,
+                    margin_right: image.margin_right,
+                    margin_top: image.margin_top,
+                    margin_bottom: image.margin_bottom,
+                }),
+                link_index,
+                ..MessageSpan::default()
+            });
         }
         Ok(())
     }
@@ -3951,9 +4842,17 @@ fn compose_messages(
                 .max(canvas_height.saturating_sub(y));
             (width, height)
         };
+        let spans = if object.kind == ObjectKind::Message
+            && object.message_spans.iter().any(|span| !span.is_plain())
+        {
+            object.message_spans.clone()
+        } else {
+            Vec::new()
+        };
         messages.push(MessageLayer {
             name: name.clone(),
             text,
+            spans,
             x,
             y,
             width,
@@ -5074,8 +5973,8 @@ mod tests {
         let scene = vm.advance(None).unwrap();
         assert_eq!(scene.text, "海");
         assert!(scene.warnings.is_empty(), "{:?}", scene.warnings);
-        // The history-only variant resolves the same name into the visible text
-        // until a backlog renderer consumes it.
+        // The history-only variant keeps the speaker out of the main message box
+        // and records it into the backlog buffer instead.
         let mut history_vm = program_vm(vec![
             Command::Calc(function(
                 0x57,
@@ -5090,7 +5989,10 @@ mod tests {
         assert!(!errors);
         history_vm.insert_text_resource("名前.tsv", &encoded).unwrap();
         let scene = history_vm.advance(None).unwrap();
-        assert_eq!(scene.text, "海B");
+        assert_eq!(scene.text, "B");
+        assert_eq!(scene.history.len(), 1);
+        assert_eq!(scene.history[0].speaker.as_deref(), Some("海"));
+        assert_eq!(scene.history[0].text, "B");
         assert!(scene.warnings.is_empty(), "{:?}", scene.warnings);
     }
 
@@ -5240,6 +6142,12 @@ mod tests {
             sequence: 1,
             properties,
             message_text: String::new(),
+            message_spans: Vec::new(),
+            indent_level: 0,
+            div_align: None,
+            div_pad_left: 0,
+            div_pad_right: 0,
+            div_no_height: false,
         }
     }
 
@@ -6472,6 +7380,420 @@ mod tests {
         let bad_pc: VmSnapshot = serde_json::from_value(bad_json).unwrap();
         assert!(vm.restore_snapshot(bad_pc).is_err());
         assert_eq!(vm.scene.text, "alive");
+    }
+
+    #[test]
+    fn tpword_rich_text_spans_inline_image_div_and_link_activation() {
+        let mut vm = program_vm(vec![
+            Command::MessageBox(BTreeMap::from([
+                (1, string("box")),
+                (4, number(10)),
+                (5, number(20)),
+                (6, number(400)),
+                (7, number(120)),
+                (0x22, string("link_cb.lsb")),
+            ])),
+            Command::Text {
+                text: vec![
+                    Word::Div {
+                        align: 3, // center
+                        padleft: 12,
+                        padright: 8,
+                        noheight: 0,
+                    },
+                    Word::Indent,
+                    Word::StyledText {
+                        text: "Click".into(),
+                        style: Some(Box::new(TextDecorator {
+                            color: Some(0x0000_00ff), // BGR red -> #FF0000
+                            shadow_color: Some(0x0000_ff00),
+                            font_size: Some(30),
+                            bold: true,
+                            italic: true,
+                            underline: false,
+                            strikeout: true,
+                            outline_color: None,
+                            font_family: Some("Mincho".into()),
+                            ruby: Some("furi".into()),
+                        })),
+                        speed: 50,
+                        link: Some(TextLink {
+                            event: "glossary\r\nword1".into(),
+                            label: "Term".into(),
+                        }),
+                    },
+                    Word::Image(InlineImage {
+                        source: "ui\\voice.gal".into(),
+                        align: 3,
+                        hover_source: Some("ui\\voice_h.gal".into()),
+                        down_source: Some("ui\\voice_d.gal".into()),
+                        margin_left: 2,
+                        margin_right: 4,
+                        margin_top: 0,
+                        margin_bottom: 0,
+                        speed: 0,
+                        link: Some(TextLink {
+                            event: "voice\r\n01".into(),
+                            label: String::new(),
+                        }),
+                    }),
+                    Word::Undent,
+                ],
+                target: string("box"),
+                history: number(1),
+                wait: number(1),
+                stop_event: number(1),
+            },
+            Command::Terminate,
+        ]);
+        vm.scripts.insert(
+            "link_cb.lsb".into(),
+            Script::Loaded(Arc::new(Program {
+                version: 117,
+                flags: 0,
+                instructions: vec![Instruction {
+                    opcode: 0,
+                    line: 0,
+                    indent: 0,
+                    muted: false,
+                    not_update: false,
+                    command: Command::Calc(Expression(vec![Operation {
+                        opcode: 1,
+                        destination: "clicked".into(),
+                        function: None,
+                        args: vec![Operand::Variable("@ParamStr".into())],
+                    }])),
+                }],
+                labels: HashMap::new(),
+                warnings: Vec::new(),
+            })),
+        );
+
+        let scene = vm.advance(None).unwrap().clone();
+        assert_eq!(scene.text, " Click");
+        assert_eq!(scene.text_links.len(), 2);
+        let layers = scene.message_layers.as_ref().unwrap();
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].spans.len(), 2);
+        let styled = &layers[0].spans[0];
+        assert_eq!(styled.text, "Click");
+        assert_eq!(styled.color.as_deref(), Some("#FF0000"));
+        assert_eq!(styled.shadow_color.as_deref(), Some("#00FF00"));
+        assert_eq!(styled.font_size, Some(30));
+        assert!(styled.bold && styled.italic && styled.strikeout);
+        assert_eq!(styled.ruby.as_deref(), Some("furi"));
+        assert_eq!(styled.speed_ms, 50);
+        assert_eq!(styled.align.as_deref(), Some("center"));
+        assert_eq!((styled.pad_left, styled.pad_right), (28, 8));
+        assert_eq!(styled.link_index, Some(0));
+        let img_span = &layers[0].spans[1];
+        assert_eq!(
+            img_span.image.as_ref().map(|img| img.source.as_str()),
+            Some("ui\\voice.gal")
+        );
+        assert_eq!(img_span.link_index, Some(1));
+
+        // Snapshot round-trip preserves spans and links.
+        let snap = vm.snapshot().unwrap();
+        let encoded = serde_json::to_vec(&snap).unwrap();
+        let decoded: VmSnapshot = serde_json::from_slice(&encoded).unwrap();
+        let mut restored = program_vm(vec![Command::Terminate]);
+        restored.scripts = std::mem::take(&mut vm.scripts);
+        let restored_scene = restored.restore_snapshot(decoded).unwrap().clone();
+        assert_eq!(restored_scene.text_links, scene.text_links);
+        assert_eq!(restored_scene.message_layers, scene.message_layers);
+
+        // Activating link 0 invokes the message box OnNotify callback with event args.
+        restored.activate_link(0).unwrap();
+        assert_eq!(
+            restored.variables.read("clicked").unwrap(),
+            Value::Array(Arc::new(vec![
+                Value::Str("glossary".into()),
+                Value::Str("word1".into()),
+            ]))
+        );
+    }
+
+    #[test]
+    fn backlog_records_history_supports_callhist_format_clear_and_read_state() {
+        let mut vm = program_vm(vec![
+            Command::Declare {
+                name: "speaker".into(),
+                kind: 4,
+                initial: string("Alice"),
+                scope: 0,
+            },
+            Command::MessageBox(BTreeMap::from([
+                (1, string("box")),
+                (6, number(400)),
+                (7, number(100)),
+            ])),
+            Command::MessageBox(BTreeMap::from([
+                (1, string("histbox")),
+                (6, number(400)),
+                (7, number(300)),
+                (0x30, number(0)),
+            ])),
+            Command::Label("start".into()),
+            Command::Text {
+                text: vec![
+                    Word::History("speaker".into()),
+                    Word::Text("First line".into()),
+                    Word::Page,
+                    Word::Text("Second line".into()),
+                ],
+                target: string("box"),
+                history: number(1),
+                wait: number(1),
+                stop_event: number(1),
+            },
+            Command::FormatHistory(string("logfmt"), string("histbox")),
+            Command::CallHist {
+                target: string(""),
+                index: number(0),
+                count: number(2),
+                cut_break: number(0),
+                format_name: string("logfmt"),
+            },
+            wait_for(number(1), 0),
+            Command::CallHist {
+                target: string("missing_box"),
+                index: number(0),
+                count: number(0),
+                cut_break: number(1),
+                format_name: string(""),
+            },
+            wait_for(number(1), 0),
+            Command::ClearHistory,
+            Command::Jump(
+                Target {
+                    path: String::new(),
+                    line: 3,
+                },
+                Expression(vec![Operation {
+                    opcode: 0x0c,
+                    destination: String::new(),
+                    function: None,
+                    args: vec![
+                        Operand::Variable("looped".into()),
+                        Operand::Literal(Value::Int(0)),
+                    ],
+                }]),
+            ),
+            Command::ClrRead,
+            Command::Jump(
+                Target {
+                    path: String::new(),
+                    line: 3,
+                },
+                Expression(vec![Operation {
+                    opcode: 0x0c,
+                    destination: String::new(),
+                    function: None,
+                    args: vec![
+                        Operand::Variable("looped".into()),
+                        Operand::Literal(Value::Int(1)),
+                    ],
+                }]),
+            ),
+            Command::Terminate,
+        ]);
+        vm.variables.assign("looped".into(), Value::Int(0)).unwrap();
+
+        // Page 1: unread, speaker captured into backlog without leaking into scene.text.
+        let s1 = vm.advance(None).unwrap().clone();
+        assert!(!s1.is_read);
+        assert_eq!(s1.text, "First line");
+        assert_eq!(s1.history.len(), 1);
+        assert_eq!(s1.history[0].speaker.as_deref(), Some("Alice"));
+        assert_eq!(s1.history[0].text, "First line");
+
+        // Page 2: second history entry committed.
+        let s2 = vm.advance(None).unwrap().clone();
+        assert_eq!(s2.text, "Second line");
+        assert_eq!(s2.history.len(), 2);
+
+        // CallHist into FormatHistory-mapped `histbox`.
+        let s3 = vm.advance(None).unwrap().clone();
+        assert!(s3.backlog_request.is_none());
+        let hist_layer = s3
+            .message_layers
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|layer| layer.name == "histbox")
+            .expect("histbox populated by CallHist");
+        assert!(hist_layer.visible);
+        assert_eq!(hist_layer.text, "Alice\nFirst line\n\nSecond line");
+
+        // CallHist targeting a non-existent box emits a one-shot host backlog_request.
+        let s4 = vm.advance(None).unwrap().clone();
+        let req = s4
+            .backlog_request
+            .as_ref()
+            .expect("host backlog modal requested");
+        assert!(req.cut_break);
+
+        // Next advance runs ClearHistory and jumps back to `start` (looped == 0):
+        // history is empty, and line 4 is now marked `is_read == true`!
+        let s5 = vm.advance(None).unwrap().clone();
+        assert!(s5.backlog_request.is_none());
+        assert!(s5.is_read, "revisiting line 4 must report is_read == true");
+        assert_eq!(s5.history.len(), 1, "ClearHistory cleared previous entries");
+
+        // Advance through and run ClrRead on loop 1.
+        vm.variables.assign("looped".into(), Value::Int(1)).unwrap();
+        let _ = vm.advance(None).unwrap(); // page 2
+        let _ = vm.advance(None).unwrap(); // wait 1
+        let _ = vm.advance(None).unwrap(); // wait 2
+        let s_after_clr = vm.advance(None).unwrap().clone();
+        assert!(
+            !s_after_clr.is_read,
+            "ClrRead must clear read_positions before revisiting line 4"
+        );
+    }
+
+    #[test]
+    fn property_motion_interpolates_intermediate_frames_with_easing() {
+        let mut vm = program_vm(vec![
+            Command::Box(BTreeMap::from([
+                (1, string("lin")),
+                (4, number(0)),
+                (5, number(0)),
+                (6, number(20)),
+                (7, number(20)),
+                (9, number(0x0000ff)),
+            ])),
+            Command::Box(BTreeMap::from([
+                (1, string("ease_in")),
+                (4, number(0)),
+                (5, number(30)),
+                (6, number(20)),
+                (7, number(20)),
+                (9, number(0x00ff00)),
+            ])),
+            Command::Box(BTreeMap::from([
+                (1, string("ease_out")),
+                (4, number(0)),
+                (5, number(60)),
+                (6, number(20)),
+                (7, number(20)),
+                (9, number(0xff0000)),
+            ])),
+            Command::PropertyMotion {
+                name: string("m_lin"),
+                target: string("lin"),
+                property: number(3), // PR_LEFT (0-based 3 -> index 4)
+                value: number(100),
+                time: number(300),
+                move_type: number(0), // linear
+                paused: number(0),
+            },
+            Command::PropertyMotion {
+                name: string("m_in"),
+                target: string("ease_in"),
+                property: number(3),
+                value: number(100),
+                time: number(300),
+                move_type: number(1), // ease-in quadratic
+                paused: number(0),
+            },
+            Command::PropertyMotion {
+                name: string("m_out"),
+                target: string("ease_out"),
+                property: number(3),
+                value: number(100),
+                time: number(300),
+                move_type: number(2), // ease-out quadratic
+                paused: number(0),
+            },
+            wait_for(function(0x13, vec![Value::Str("m_lin".into())]), 0),
+            Command::Terminate,
+        ]);
+
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(
+            scene
+                .timed_frames
+                .iter()
+                .map(|frame| frame.duration_ms)
+                .sum::<u32>(),
+            300
+        );
+        assert!(
+            scene.timed_frames.len() >= 4,
+            "expected continuous intermediate frames, got {}",
+            scene.timed_frames.len()
+        );
+        let mid = &scene.timed_frames[scene.timed_frames.len() / 2];
+        let left_lin = mid.image_layers[0].left;
+        let left_in = mid.image_layers[1].left;
+        let left_out = mid.image_layers[2].left;
+        assert!(left_lin > 0 && left_lin < 100, "midpoint left={left_lin}");
+        assert!(
+            left_in < left_lin && left_lin < left_out,
+            "easing curve order failed: in={left_in}, lin={left_lin}, out={left_out}"
+        );
+        // Final scene reaches exact target value.
+        assert_eq!(scene.image_layers[0].left, 100);
+        assert_eq!(scene.image_layers[1].left, 100);
+        assert_eq!(scene.image_layers[2].left, 100);
+    }
+
+    #[test]
+    fn flip_wipe_and_mask_transitions_emit_transition_descriptors() {
+        let mut vm = program_vm(vec![
+            Command::Image(BTreeMap::from([
+                (1, string("old_bg")),
+                (3, string("old.gal")),
+            ])),
+            Command::Image(BTreeMap::from([
+                (1, string("new_bg")),
+                (2, string("\x01")),
+                (3, string("new.gal")),
+            ])),
+            Command::Flip {
+                wipe: number(4), // horizontal blinds
+                time: number(400),
+                reverse: number(1),
+                act: number(0),
+                targets: Vec::new(),
+                delete: number(1),
+                params: [number(10), number(0)],
+                source: string("rules\\blinds.gal"),
+                stop_event: number(1),
+                difference_only: number(1),
+            },
+            Command::Terminate,
+        ]);
+
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.timed_frames.len(), 8);
+        assert_eq!(
+            scene
+                .timed_frames
+                .iter()
+                .map(|frame| frame.duration_ms)
+                .sum::<u32>(),
+            400
+        );
+        let first_tx = scene.timed_frames[0]
+            .transition
+            .as_ref()
+            .expect("wipe transition descriptor attached");
+        let last_tx = scene.timed_frames[7]
+            .transition
+            .as_ref()
+            .expect("wipe transition descriptor attached");
+        assert_eq!(first_tx.wipe, 4);
+        assert!(first_tx.reverse);
+        assert_eq!(first_tx.params, [10, 0]);
+        assert_eq!(first_tx.mask_source.as_deref(), Some("rules\\blinds.gal"));
+        assert!(first_tx.difference_only);
+        assert_eq!(first_tx.split_index, 1);
+        assert_eq!(first_tx.progress_milli, 0);
+        assert_eq!(last_tx.progress_milli, 1000);
+        assert!(scene.timed_frames[0].image_layers.len() > first_tx.split_index);
     }
 }
 
