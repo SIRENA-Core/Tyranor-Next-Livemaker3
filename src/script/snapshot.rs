@@ -77,6 +77,8 @@ pub struct VmSnapshot {
     #[serde(default)]
     parked_at_wait: bool,
     #[serde(default)]
+    idle_event_loop: bool,
+    #[serde(default)]
     timers: BTreeMap<String, u64>,
     #[serde(default)]
     motions: BTreeMap<String, MotionSnapshot>,
@@ -187,6 +189,11 @@ enum ObjectKindSnapshot {
     Tile,
     Menu,
     Cinema,
+    Movie,
+    Particle,
+    Fire,
+    MapImg,
+    Wave,
     Sound,
     Timer,
     Motion,
@@ -259,6 +266,11 @@ impl From<ObjectKind> for ObjectKindSnapshot {
             ObjectKind::Tile => Self::Tile,
             ObjectKind::Menu => Self::Menu,
             ObjectKind::Cinema => Self::Cinema,
+            ObjectKind::Movie => Self::Movie,
+            ObjectKind::Particle => Self::Particle,
+            ObjectKind::Fire => Self::Fire,
+            ObjectKind::MapImg => Self::MapImg,
+            ObjectKind::Wave => Self::Wave,
             ObjectKind::Sound => Self::Sound,
             ObjectKind::Timer => Self::Timer,
             ObjectKind::Motion => Self::Motion,
@@ -284,6 +296,11 @@ impl From<ObjectKindSnapshot> for ObjectKind {
             ObjectKindSnapshot::Tile => Self::Tile,
             ObjectKindSnapshot::Menu => Self::Menu,
             ObjectKindSnapshot::Cinema => Self::Cinema,
+            ObjectKindSnapshot::Movie => Self::Movie,
+            ObjectKindSnapshot::Particle => Self::Particle,
+            ObjectKindSnapshot::Fire => Self::Fire,
+            ObjectKindSnapshot::MapImg => Self::MapImg,
+            ObjectKindSnapshot::Wave => Self::Wave,
             ObjectKindSnapshot::Sound => Self::Sound,
             ObjectKindSnapshot::Timer => Self::Timer,
             ObjectKindSnapshot::Motion => Self::Motion,
@@ -523,6 +540,7 @@ impl Vm {
             presented_text_input,
             presented_buttons,
             parked_at_wait: self.parked_at_wait,
+            idle_event_loop: self.idle_event_loop,
             timers: self.timers.iter().map(|(k, v)| (k.clone(), *v)).collect(),
             motions,
             clock_ms: self.clock_ms,
@@ -704,6 +722,7 @@ impl Vm {
                 .collect()
         });
         self.parked_at_wait = snapshot.parked_at_wait;
+        self.idle_event_loop = snapshot.idle_event_loop;
         self.timers = snapshot.timers.into_iter().collect();
         self.motions = motions;
         self.clock_ms = snapshot.clock_ms;
@@ -729,6 +748,7 @@ impl Vm {
             self.presented_text_input = None;
             self.presented_buttons = None;
             self.parked_at_wait = false;
+            self.idle_event_loop = false;
             self.idle_poll = None;
             self.input_pending = false;
             self.scene.choices.clear();

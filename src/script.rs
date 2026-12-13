@@ -48,9 +48,27 @@ const TRANSITION_FRAME_MS: u32 = 50;
 const TRANSITION_FRAME_LIMIT: u32 = 16;
 /// Object property holding the displayed frame of a multi-frame image.
 const PR_INDEX: usize = 0x2d;
+const PR_ANGLE: usize = 0x20;
+const PR_ONPLAYEND: usize = 0x2c;
+const PR_COUNT: usize = 0x2e;
+const PR_POWER: usize = 0x5a;
+const PR_PARTMOTION: usize = 0x5f;
+const PR_PARAM: usize = 0x60;
+const PR_PARAM2: usize = 0x61;
+const PR_PARAM3: usize = 0x67;
+const PR_MAPSOURCE: usize = 0x6b;
+const PR_AMP: usize = 0x6c;
+const PR_WAVELEN: usize = 0x6d;
+const PR_SCROLLX: usize = 0x6e;
+const PR_SCROLLY: usize = 0x6f;
+const PR_MAPTEXT: usize = 0x82;
 const TIMER_QUANTUM_MS: u64 = 15;
 const TIMER_DELAY: usize = 0x1b;
 const TIMER_CALLBACK: usize = 0x22;
+const ON_LBTN_DOWN: usize = 0x25;
+const ON_LBTN_UP: usize = 0x26;
+const IGNORE_MOUSE: usize = 0x51;
+const ON_MOUSE_IN: usize = 0x68;
 const TEXT: usize = 0x33;
 const FONT_NAME: usize = 0x10;
 const FONT_HEIGHT: usize = 0x11;
@@ -123,6 +141,9 @@ pub struct Scene {
     pub is_read: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timed_frames: Vec<TimedFrame>,
+    /// Active visible `Movie (0x0C)` overlays on the primary screen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub movies: Vec<MovieLayer>,
     /// Looping tracks to restore when loading this point in input history.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio: Vec<AudioTrack>,
@@ -201,6 +222,23 @@ pub struct SaveRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadRequest {
     pub slot: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MovieLayer {
+    pub name: String,
+    pub source: String,
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub volume: u16,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub looping: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused: bool,
+    #[serde(default = "default_opacity", skip_serializing_if = "opaque")]
+    pub opacity: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,6 +499,33 @@ where
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum LayerContent {
+    Effect {
+        effect: String,
+        width: i32,
+        height: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color_rgb: Option<u32>,
+        #[serde(default, skip_serializing_if = "is_zero_i32")]
+        count: i32,
+        #[serde(default, skip_serializing_if = "is_zero_i32")]
+        power: i32,
+        #[serde(default, skip_serializing_if = "is_zero_i32")]
+        angle: i32,
+        #[serde(default, skip_serializing_if = "is_zero_i32")]
+        amp: i32,
+        #[serde(default, skip_serializing_if = "is_zero_i32")]
+        wavelen: i32,
+        #[serde(default, skip_serializing_if = "is_zero_i32")]
+        scroll_x: i32,
+        #[serde(default, skip_serializing_if = "is_zero_i32")]
+        scroll_y: i32,
+        #[serde(default, skip_serializing_if = "is_zero_i32")]
+        motion: i32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        paused: bool,
+    },
     Image {
         source: String,
         /// Selected display frame, only present for animated (multi-frame) GALs.
@@ -488,6 +553,8 @@ pub struct TimedFrame {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_layers: Option<Vec<MessageLayer>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub movies: Vec<MovieLayer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio: Vec<AudioTrack>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -817,6 +884,11 @@ enum ObjectKind {
     Tile,
     Menu,
     Cinema,
+    Movie,
+    Particle,
+    Fire,
+    MapImg,
+    Wave,
     Sound,
     Timer,
     Motion,
@@ -933,6 +1005,13 @@ impl Object {
         }
     }
 
+    fn map_source(&self) -> Option<&str> {
+        match self.properties.get(&PR_MAPSOURCE) {
+            Some(Value::Str(path)) if !path.is_empty() => Some(path),
+            _ => None,
+        }
+    }
+
     fn thumb_source(&self) -> Option<&str> {
         match self.properties.get(&THUMB_SOURCE) {
             Some(Value::Str(path)) if !path.is_empty() => Some(path),
@@ -947,23 +1026,96 @@ impl Object {
         }
     }
 
-    fn layer_content(&self, image_frames: &HashMap<String, u32>) -> Option<LayerContent> {
+    fn layer_content(
+        &self,
+        image_frames: &HashMap<String, u32>,
+        canvas_width: i32,
+        canvas_height: i32,
+    ) -> Option<LayerContent> {
         match self.kind {
-            ObjectKind::Image | ObjectKind::Cinema => self.source().map(|source| {
-                let frames = key(source)
-                    .ok()
-                    .and_then(|path| image_frames.get(&path).copied())
-                    .unwrap_or(1);
-                let selected = self.optional_number(PR_INDEX);
-                LayerContent::Image {
-                    source: source.to_owned(),
-                    frame: (frames > 1)
-                        .then_some(selected)
-                        .flatten()
-                        .map(|index| (index.max(0) as u32).min(frames - 1)),
-                    frames: (frames > 1).then_some(frames),
-                }
-            }),
+            ObjectKind::Image | ObjectKind::Cinema | ObjectKind::MapImg => {
+                let source = if self.kind == ObjectKind::MapImg {
+                    self.source().or_else(|| self.map_source())
+                } else {
+                    self.source()
+                };
+                source.map(|source| {
+                    let frames = key(source)
+                        .ok()
+                        .and_then(|path| image_frames.get(&path).copied())
+                        .unwrap_or(1);
+                    let selected = self.optional_number(PR_INDEX);
+                    LayerContent::Image {
+                        source: source.to_owned(),
+                        frame: (frames > 1)
+                            .then_some(selected)
+                            .flatten()
+                            .map(|index| (index.max(0) as u32).min(frames - 1)),
+                        frames: (frames > 1).then_some(frames),
+                    }
+                })
+            }
+            ObjectKind::Particle => {
+                let width = self.number(6, canvas_width.max(1)).max(1);
+                let height = self.number(7, canvas_height.max(1)).max(1);
+                Some(LayerContent::Effect {
+                    effect: "particle".into(),
+                    width,
+                    height,
+                    source: self.source().map(str::to_owned),
+                    color_rgb: color_rgb(self.number(9, -1) as u32),
+                    count: self.number(PR_COUNT, 24).clamp(1, 256),
+                    power: self.number(PR_POWER, 50),
+                    angle: self.number(PR_ANGLE, 90),
+                    amp: 0,
+                    wavelen: 0,
+                    scroll_x: 0,
+                    scroll_y: 0,
+                    motion: self.number(PR_PARTMOTION, 0),
+                    paused: self.number(PAUSED, 0) != 0,
+                })
+            }
+            ObjectKind::Fire => {
+                let width = self.number(6, 128).max(1);
+                let height = self.number(7, 160).max(1);
+                Some(LayerContent::Effect {
+                    effect: "fire".into(),
+                    width,
+                    height,
+                    source: self.source().map(str::to_owned),
+                    color_rgb: color_rgb(self.number(9, -1) as u32),
+                    count: self.number(PR_COUNT, 20).clamp(1, 256),
+                    power: self.number(PR_POWER, 60),
+                    angle: self.number(PR_ANGLE, 270),
+                    amp: 0,
+                    wavelen: 0,
+                    scroll_x: 0,
+                    scroll_y: 0,
+                    motion: self.number(PR_PARTMOTION, 0),
+                    paused: self.number(PAUSED, 0) != 0,
+                })
+            }
+            ObjectKind::Wave => {
+                let source = self.source()?;
+                let width = self.number(6, canvas_width.max(1)).max(1);
+                let height = self.number(7, canvas_height.max(1)).max(1);
+                Some(LayerContent::Effect {
+                    effect: "wave".into(),
+                    width,
+                    height,
+                    source: Some(source.to_owned()),
+                    color_rgb: None,
+                    count: 0,
+                    power: 0,
+                    angle: 0,
+                    amp: self.number(PR_AMP, 6).clamp(0, 128),
+                    wavelen: self.number(PR_WAVELEN, 32).clamp(1, 512),
+                    scroll_x: self.number(PR_SCROLLX, 0),
+                    scroll_y: self.number(PR_SCROLLY, 0),
+                    motion: 0,
+                    paused: self.number(PAUSED, 0) != 0,
+                })
+            }
             ObjectKind::Box => {
                 let color = self.number(9, -1) as u32;
                 let width = self.number(6, 0);
@@ -1049,6 +1201,9 @@ pub struct Vm {
     /// (no menu or text input was active), so a slider drag can re-evaluate
     /// that `Wait` instead of advancing past it.
     parked_at_wait: bool,
+    /// True when the top-level script exited while interactive objects remain
+    /// on stage, parking the VM in the LiveMaker event loop until an event fires.
+    idle_event_loop: bool,
     timers: HashMap<String, u64>,
     motions: HashMap<String, Motion>,
     clock_ms: u64,
@@ -1164,6 +1319,8 @@ impl Vm {
         self.presented_menu = None;
         self.presented_text_input = None;
         self.presented_buttons = None;
+        self.parked_at_wait = false;
+        self.idle_event_loop = false;
         self.timers.clear();
         self.motions.clear();
         self.audio = Audio::default();
@@ -1293,6 +1450,7 @@ impl Vm {
             presented_text_input: None,
             presented_buttons: None,
             parked_at_wait: false,
+            idle_event_loop: false,
             timers: HashMap::new(),
             motions: HashMap::new(),
             clock_ms: 0,
@@ -1632,12 +1790,23 @@ impl Vm {
     }
 
     fn resume(&mut self) -> Result<&Scene, ScriptError> {
+        let was_parked = self.parked_at_wait;
+        let had_movies = !self.scene.movies.is_empty();
         self.scene.timed_frames.clear();
         self.pending_save_snapshots.clear();
         self.presented_buttons = None;
         self.parked_at_wait = false;
         let input = self.input_pending;
         self.input_pending = false;
+        if input
+            && had_movies
+            && (was_parked
+                || (self.frame.writing.is_none()
+                    && self.presented_menu.is_none()
+                    && self.presented_text_input.is_none()))
+        {
+            self.complete_non_looping_movies();
+        }
         if input {
             self.begin_input_frame()?;
         }
@@ -1653,8 +1822,10 @@ impl Vm {
         self.update_background();
         self.update_messages();
         self.update_sliders();
+        self.update_movies();
         if self.scene.finished {
             self.audio.stop_all();
+            self.scene.movies.clear();
         }
         self.scene.audio = self.audio.loops();
         self.scene.audio_events = std::mem::take(&mut self.audio.events);
@@ -1722,7 +1893,7 @@ impl Vm {
             }
             let Some(instruction) = program.instructions.get(self.frame.pc) else {
                 self.return_from_script()?;
-                if self.scene.finished {
+                if self.scene.finished || self.idle_event_loop {
                     return Ok(());
                 }
                 continue;
@@ -1748,7 +1919,7 @@ impl Vm {
             let yielded = self
                 .execute(instruction)
                 .map_err(|err| instruction_error(&path, instruction, err))?;
-            if yielded || self.scene.finished {
+            if yielded || self.scene.finished || self.idle_event_loop {
                 return Ok(());
             }
         }
@@ -1840,13 +2011,26 @@ impl Vm {
                         Ok(Value::Flag(in_cabinet(objects, &name)))
                     }
                     (0x20, filters) => {
+                        let kind_filter = filters
+                            .first()
+                            .map(Value::integer)
+                            .transpose()?
+                            .unwrap_or(0);
                         let parent = filters.get(1).map(Value::string).transpose()?;
+                        let recursive = filters
+                            .get(2)
+                            .map(Value::truth)
+                            .transpose()?
+                            .unwrap_or(false);
                         let mut listed: Vec<_> = objects
                             .iter()
-                            .filter(|(_, object)| {
-                                parent.as_deref().is_none_or(|parent| {
-                                    parent == "ALL" || parent == object.parent()
-                                })
+                            .filter(|(name, object)| {
+                                compo_matches_type(object.kind, kind_filter)
+                                    && parent.as_deref().is_none_or(|parent| {
+                                        parent == "ALL"
+                                            || object.parent() == parent
+                                            || (recursive && has_ancestor(objects, name, parent))
+                                    })
                             })
                             .collect();
                         listed.sort_unstable_by_key(|(_, object)| object.sequence);
@@ -2207,6 +2391,21 @@ impl Vm {
             Command::Cinema(props) => {
                 self.make_object(ObjectKind::Cinema, props)?;
             }
+            Command::Movie(props) => {
+                self.make_object(ObjectKind::Movie, props)?;
+            }
+            Command::Particle(props) => {
+                self.make_object(ObjectKind::Particle, props)?;
+            }
+            Command::Fire(props) => {
+                self.make_object(ObjectKind::Fire, props)?;
+            }
+            Command::MapImg(props) => {
+                self.make_object(ObjectKind::MapImg, props)?;
+            }
+            Command::Wave(props) => {
+                self.make_object(ObjectKind::Wave, props)?;
+            }
             Command::Sound(props) => {
                 self.make_object(ObjectKind::Sound, props)?;
             }
@@ -2215,7 +2414,7 @@ impl Vm {
             }
             Command::MediaPlay(target) => {
                 let name = self.eval_string(target)?;
-                self.play_sound(&name);
+                self.play_media(&name);
             }
             Command::MovieStop {
                 target,
@@ -2227,7 +2426,11 @@ impl Vm {
                 let fade_ms = self.eval(time)?.integer()?.max(0) as u32;
                 let wait = self.condition(wait, false)?;
                 self.eval(stop_event)?;
-                let stopped = self.audio.stop(&name, fade_ms);
+                let was_movie = self
+                    .objects
+                    .get(&name)
+                    .is_some_and(|object| object.kind == ObjectKind::Movie);
+                let stopped = self.audio.stop(&name, fade_ms) || was_movie;
                 self.remove_object(&name);
                 if stopped && wait && fade_ms > 0 {
                     self.record_timed_frame(fade_ms, Vec::new())?;
@@ -2316,7 +2519,12 @@ impl Vm {
                 let name = self.eval_string(name)?;
                 let property = property_index(&self.eval(property)?)?;
                 let value = self.eval(value)?;
-                if let Some(object) = self.objects.get_mut(&name) {
+                if property == 1 {
+                    let new_name = value.string()?;
+                    if !new_name.is_empty() && new_name != name {
+                        self.rename_object(&name, new_name);
+                    }
+                } else if let Some(object) = self.objects.get_mut(&name) {
                     if object.kind == ObjectKind::Sound {
                         match property {
                             VOLUME => self
@@ -2613,12 +2821,30 @@ impl Vm {
                 .or_else(|| label.parse().ok())
                 .ok_or_else(|| fail(format!("{path}: missing callback label {label:?}")))?
         };
-        if let Some(ref origin) = origin {
-            if let Some(target_depth) = self.stale_event_depth(origin) {
-                self.unwind_to_depth(target_depth)?;
+        if self.idle_event_loop {
+            self.idle_event_loop = false;
+            let (dest_path, pc) = self.destination(&Target { path, line })?;
+            self.frame = Frame {
+                path: dest_path,
+                pc,
+                result: String::new(),
+                args: Arc::new(args),
+                branches: Vec::new(),
+                writing: None,
+                pending_callback: None,
+                wait_deadline: None,
+                event_origin: origin,
+            };
+            self.variables.clear_frames();
+            self.set_arguments()?;
+        } else {
+            if let Some(ref origin) = origin {
+                if let Some(target_depth) = self.stale_event_depth(origin) {
+                    self.unwind_to_depth(target_depth)?;
+                }
             }
+            self.enter_call_with_origin(&Target { path, line }, "", args, origin)?;
         }
-        self.enter_call_with_origin(&Target { path, line }, "", args, origin)?;
         self.variables
             .assign("@Sender".into(), Value::Str(sender.to_owned()))
     }
@@ -2800,6 +3026,8 @@ impl Vm {
                 self.variables.assign(callee.result, result)?;
             }
             self.set_arguments()?;
+        } else if self.present_input() || self.present_clickables() {
+            self.idle_event_loop = true;
         } else {
             self.scene.finished = true;
         }
@@ -2948,45 +3176,68 @@ impl Vm {
         if self.presented_menu.is_some() || self.presented_text_input.is_some() {
             return false;
         }
-        let mut candidates: Vec<(usize, String)> = self
+        let mut candidates: Vec<(usize, String, String)> = self
             .objects
             .iter()
-            .filter(|(name, object)| {
-                !matches!(
-                    object.kind,
-                    ObjectKind::Menu
-                        | ObjectKind::Timer
-                        | ObjectKind::Motion
-                        | ObjectKind::Sound
-                        | ObjectKind::Message
-                        | ObjectKind::Memo
-                        | ObjectKind::CgCaption
-                        | ObjectKind::Edit
-                        | ObjectKind::Cabinet
-                        | ObjectKind::Slider
-                        | ObjectKind::Scrollbar
-                        | ObjectKind::Gauge
-                ) && visible_on_primary(&self.objects, name)
-                    && property_string(&object.properties, TIMER_CALLBACK)
-                        .is_ok_and(|callback| !callback.is_empty())
+            .filter_map(|(name, object)| {
+                if !is_clickable_kind(object.kind)
+                    || !visible_on_primary(&self.objects, name)
+                    || object.number(IGNORE_MOUSE, 0) != 0
+                {
+                    return None;
+                }
+                let callback = clickable_callback(object)?;
+                Some((object.sequence, name.clone(), callback))
             })
-            .map(|(name, object)| (object.sequence, name.clone()))
             .collect();
+        if candidates.is_empty() {
+            // Fall back to visible mouse-interactive hover nodes (e.g. scenario map
+            // pins that open a confirmation popup on OnMouseIn) when no direct click
+            // buttons are active on stage.
+            candidates = self
+                .objects
+                .iter()
+                .filter_map(|(name, object)| {
+                    if !is_clickable_kind(object.kind)
+                        || !visible_on_primary(&self.objects, name)
+                        || object.number(IGNORE_MOUSE, 0) != 0
+                    {
+                        return None;
+                    }
+                    let callback = property_string(&object.properties, ON_MOUSE_IN)
+                        .ok()
+                        .filter(|cb| !cb.is_empty())?;
+                    Some((object.sequence, name.clone(), callback))
+                })
+                .collect();
+        }
         if candidates.is_empty() {
             return false;
         }
-        candidates.sort_unstable();
+        candidates.sort_unstable_by_key(|(seq, _, _)| *seq);
         let mut choices = Vec::with_capacity(candidates.len());
+        let mut choice_images = Vec::new();
         let mut buttons = Vec::with_capacity(candidates.len());
-        for (_, name) in candidates {
+        for (_, name, callback) in candidates {
             let object = &self.objects[&name];
-            let callback = property_string(&object.properties, TIMER_CALLBACK)
-                .unwrap_or_default()
-                .to_owned();
             let label = property_string(&object.properties, TEXT)
                 .ok()
                 .filter(|label| !label.is_empty())
                 .unwrap_or_else(|| name.clone());
+            let choice_index = choices.len();
+            if object.kind == ObjectKind::Image {
+                if let Ok(source) = property_string(&object.properties, 3) {
+                    if !source.is_empty() {
+                        let (left, top) = object_position(&self.objects, &name, 0);
+                        choice_images.push(ChoiceImage {
+                            index: choice_index,
+                            source: source.to_owned(),
+                            left,
+                            top,
+                        });
+                    }
+                }
+            }
             choices.push(label.clone());
             buttons.push(PresentedButton {
                 name,
@@ -2995,7 +3246,7 @@ impl Vm {
             });
         }
         self.scene.choices = choices;
-        self.scene.choice_images.clear();
+        self.scene.choice_images = choice_images;
         self.scene.choice_menu = None;
         self.presented_buttons = Some(buttons);
         true
@@ -3157,6 +3408,39 @@ impl Vm {
         }
     }
 
+    fn rename_object(&mut self, old_name: &str, new_name: String) {
+        let Some(mut object) = self.objects.remove(old_name) else {
+            return;
+        };
+        if self.objects.contains_key(&new_name) {
+            self.remove_object(&new_name);
+        }
+        object.properties.insert(1, Value::Str(new_name.clone()));
+        self.objects.insert(new_name.clone(), object);
+        if let Some(menu) = self.menus.remove(old_name) {
+            self.menus.insert(new_name.clone(), menu);
+        }
+        if let Some(deadline) = self.timers.remove(old_name) {
+            self.timers.insert(new_name.clone(), deadline);
+        }
+        if let Some(motion) = self.motions.remove(old_name) {
+            self.motions.insert(new_name.clone(), motion);
+        }
+        for motion in self.motions.values_mut() {
+            if motion.target == old_name {
+                motion.target = new_name.clone();
+            }
+        }
+        for child in self.objects.values_mut() {
+            if child.parent() == old_name {
+                child.properties.insert(2, Value::Str(new_name.clone()));
+            }
+        }
+        if self.presented_menu.as_deref() == Some(old_name) {
+            self.presented_menu = Some(new_name);
+        }
+    }
+
     fn remove_object(&mut self, name: &str) {
         let mut pending = vec![name.to_owned()];
         while let Some(name) = pending.pop() {
@@ -3302,7 +3586,64 @@ impl Vm {
         if kind == ObjectKind::Sound && self.objects[&name].number(PAUSED, 0) == 0 {
             self.play_sound(&name);
         }
+        if kind == ObjectKind::Movie && self.objects[&name].number(PAUSED, 0) == 0 {
+            self.objects
+                .get_mut(&name)
+                .unwrap()
+                .properties
+                .insert(PLAYING, Value::Flag(true));
+        }
         Ok(name)
+    }
+
+    fn play_media(&mut self, name: &str) {
+        let Some(kind) = self.objects.get(name).map(|object| object.kind) else {
+            return;
+        };
+        match kind {
+            ObjectKind::Sound => self.play_sound(name),
+            ObjectKind::Movie => {
+                if let Some(object) = self.objects.get_mut(name) {
+                    object.properties.insert(PAUSED, Value::Flag(false));
+                    object.properties.insert(PLAYING, Value::Flag(true));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn complete_non_looping_movies(&mut self) {
+        let finishing: Vec<(String, bool, Option<String>)> = self
+            .objects
+            .iter()
+            .filter_map(|(name, object)| {
+                if object.kind != ObjectKind::Movie
+                    || object.number(PLAYING, 0) == 0
+                    || object.number(PAUSED, 0) != 0
+                    || object.number(REPEAT, 0) != 0
+                {
+                    return None;
+                }
+                let auto_scrap = object.number(AUTOSCRAP, 0) != 0;
+                let callback = property_string(&object.properties, PR_ONPLAYEND)
+                    .ok()
+                    .filter(|cb| !cb.is_empty());
+                Some((name.clone(), auto_scrap, callback))
+            })
+            .collect();
+        for (name, auto_scrap, callback) in finishing {
+            if let Some(object) = self.objects.get_mut(&name) {
+                object.properties.insert(PLAYING, Value::Flag(false));
+            }
+            if auto_scrap {
+                self.remove_object(&name);
+            }
+            if let Some(cb) = callback {
+                if self.frame.pending_callback.is_none() {
+                    self.frame.pending_callback = Some((cb, name, Vec::new()));
+                }
+            }
+        }
     }
 
     fn play_sound(&mut self, name: &str) {
@@ -3365,10 +3706,68 @@ impl Vm {
             .presented_text_input
             .as_ref()
             .map(|input| input.root.as_str());
-        let (background, image_layers) =
-            compose_layers(&self.objects, &self.image_frames, suppressed_root, false);
+        let (background, image_layers) = compose_layers(
+            &self.objects,
+            &self.image_frames,
+            suppressed_root,
+            false,
+            self.scene.canvas_width,
+            self.scene.canvas_height,
+        );
         self.scene.background = background;
         self.scene.image_layers = image_layers;
+    }
+
+    fn update_movies(&mut self) {
+        let suppressed_root = self
+            .presented_text_input
+            .as_ref()
+            .map(|input| input.root.as_str());
+        let canvas_w = self.scene.canvas_width.max(1);
+        let canvas_h = self.scene.canvas_height.max(1);
+        let mut items: Vec<(i32, usize, MovieLayer)> = self
+            .objects
+            .iter()
+            .filter_map(|(name, object)| {
+                if object.kind != ObjectKind::Movie
+                    || suppressed_root
+                        .is_some_and(|root| component_root(&self.objects, name) == Some(root))
+                    || !visible_on_primary(&self.objects, name)
+                {
+                    return None;
+                }
+                let playing = object.number(PLAYING, 0) != 0;
+                let paused = object.number(PAUSED, 0) != 0;
+                if !playing && paused {
+                    return None;
+                }
+                let source = object.source().filter(|path| key(path).is_ok())?;
+                let (left, top) = object_position(&self.objects, name, 0);
+                let width = object.number(6, canvas_w);
+                let height = object.number(7, canvas_h);
+                let width = if width > 0 { width } else { canvas_w };
+                let height = if height > 0 { height } else { canvas_h };
+                let opacity = object.number(0x0c, 255).clamp(0, 255) as u8;
+                Some((
+                    object.number(0x0d, 0),
+                    object.sequence,
+                    MovieLayer {
+                        name: name.clone(),
+                        source: source.to_owned(),
+                        left,
+                        top,
+                        width,
+                        height,
+                        volume: volume_percent(object.number(VOLUME, 1000)),
+                        looping: object.number(REPEAT, 0) != 0,
+                        paused,
+                        opacity,
+                    },
+                ))
+            })
+            .collect();
+        items.sort_unstable_by_key(|(priority, sequence, _)| (*priority, *sequence));
+        self.scene.movies = items.into_iter().map(|(_, _, movie)| movie).collect();
     }
 
     fn update_messages(&mut self) {
@@ -3526,7 +3925,11 @@ impl Vm {
             }
             return Ok(false);
         }
-        if self.present_input() {
+        if self.present_input()
+            || (!condition.0.is_empty()
+                && !is_literal_true(condition)
+                && self.present_clickables())
+        {
             // The handler can change the wait predicate before it is rechecked.
             self.frame.pc -= 1;
         } else {
@@ -3719,12 +4122,14 @@ impl Vm {
             self.warn("timed frame budget reached; later animation frames were skipped");
             return Ok(false);
         }
+        self.update_movies();
         self.scene.timed_frames.push(TimedFrame {
             duration_ms,
             background: self.scene.background.clone(),
             image_layers: self.scene.image_layers.clone(),
             text: self.scene.text.clone(),
             message_layers: self.scene.message_layers.clone(),
+            movies: self.scene.movies.clone(),
             audio: self.audio.loops(),
             audio_events: std::mem::take(&mut self.audio.events),
             audio_sequence: self.audio.sequence,
@@ -3781,6 +4186,7 @@ impl Vm {
                 image_layers: frame.image_layers,
                 text: self.scene.text.clone(),
                 message_layers: self.scene.message_layers.clone(),
+                movies: self.scene.movies.clone(),
                 audio: audio.clone(),
                 audio_events: if index == 0 {
                     audio_events.clone()
@@ -4722,6 +5128,8 @@ fn compose_layers(
     image_frames: &HashMap<String, u32>,
     suppressed_root: Option<&str>,
     on_back: bool,
+    canvas_width: i32,
+    canvas_height: i32,
 ) -> (Option<String>, Vec<ImageLayer>) {
     let root_parent = if on_back { "\x01" } else { "" };
     let mut layers: Vec<(i32, usize, Vec<ImageLayer>, bool)> = objects
@@ -4740,7 +5148,7 @@ fn compose_layers(
                     bar_layers(object, left, top, object.kind)
                 }
                 _ => object
-                    .layer_content(image_frames)
+                    .layer_content(image_frames, canvas_width, canvas_height)
                     .map(|content| ImageLayer {
                         left,
                         top,
@@ -4871,7 +5279,14 @@ fn capture_back_frame(
     canvas_width: i32,
     canvas_height: i32,
 ) -> Option<CaptureFrame> {
-    let (background, image_layers) = compose_layers(objects, image_frames, suppressed_root, true);
+    let (background, image_layers) = compose_layers(
+        objects,
+        image_frames,
+        suppressed_root,
+        true,
+        canvas_width,
+        canvas_height,
+    );
     let messages = compose_messages(objects, canvas_width, canvas_height, true);
     if background.is_none() && image_layers.is_empty() && messages.is_empty() {
         return None;
@@ -4917,8 +5332,23 @@ fn property_index(value: &Value) -> Result<usize, ScriptError> {
             "TOP" => Ok(5),
             "WIDTH" => Ok(6),
             "HEIGHT" => Ok(7),
+            "COLOR" => Ok(9),
             "ALPHA" => Ok(0x0c),
             "PRIORITY" => Ok(0x0d),
+            "ANGLE" => Ok(PR_ANGLE),
+            "ONPLAYEND" => Ok(PR_ONPLAYEND),
+            "COUNT" => Ok(PR_COUNT),
+            "POWER" => Ok(PR_POWER),
+            "PARTMOTION" => Ok(PR_PARTMOTION),
+            "PARAM" => Ok(PR_PARAM),
+            "PARAM2" => Ok(PR_PARAM2),
+            "PARAM3" => Ok(PR_PARAM3),
+            "MAPSOURCE" => Ok(PR_MAPSOURCE),
+            "AMP" => Ok(PR_AMP),
+            "WAVELEN" => Ok(PR_WAVELEN),
+            "SCROLLX" => Ok(PR_SCROLLX),
+            "SCROLLY" => Ok(PR_SCROLLY),
+            "MAPTEXT" => Ok(PR_MAPTEXT),
             "FONTNAME" => Ok(FONT_NAME),
             "FONTHEIGHT" => Ok(FONT_HEIGHT),
             "LINESPACE" => Ok(LINE_SPACE),
@@ -4941,6 +5371,10 @@ fn property_index(value: &Value) -> Result<usize, ScriptError> {
             "ORIENTATION" => Ok(ORIENTATION),
             "BARSIZE" => Ok(BAR_SIZE),
             "ONNOTIFY" => Ok(TIMER_CALLBACK),
+            "ONLBTNDOWN" => Ok(ON_LBTN_DOWN),
+            "ONLBTNUP" => Ok(ON_LBTN_UP),
+            "IGNOREMOUSE" => Ok(IGNORE_MOUSE),
+            "ONMOUSEIN" => Ok(ON_MOUSE_IN),
             "ONRELEASE" => Ok(ON_RELEASE),
             "AUTOSCRAP" => Ok(AUTOSCRAP),
             "PLAYING" => Ok(PLAYING),
@@ -4952,6 +5386,102 @@ fn property_index(value: &Value) -> Result<usize, ScriptError> {
     usize::try_from(value.integer()?)
         .map(|index| index + 1)
         .map_err(|_| fail("invalid scene property index"))
+}
+
+fn compo_matches_type(kind: ObjectKind, filter: i32) -> bool {
+    match filter {
+        0 => true,
+        1 => kind == ObjectKind::Message,
+        2 => kind == ObjectKind::Box,
+        3 => kind == ObjectKind::Timer,
+        4 => kind == ObjectKind::Movie,
+        5 => kind == ObjectKind::Particle,
+        6 => kind == ObjectKind::Fire,
+        7 => kind == ObjectKind::Tile,
+        8 => kind == ObjectKind::Image,
+        9 => kind == ObjectKind::Caption,
+        10 => kind == ObjectKind::CgCaption,
+        11 => kind == ObjectKind::Menu,
+        12 => kind == ObjectKind::Menu,
+        13 => kind == ObjectKind::Memo,
+        14 => kind == ObjectKind::Button,
+        15 => kind == ObjectKind::Edit,
+        16 => matches!(kind, ObjectKind::Movie | ObjectKind::Sound),
+        17 => kind == ObjectKind::Sound,
+        18 => kind == ObjectKind::Slider,
+        19 => kind == ObjectKind::Scrollbar,
+        20 => kind == ObjectKind::Gauge,
+        21 => kind == ObjectKind::MapImg,
+        22 => kind == ObjectKind::Wave,
+        23 => kind == ObjectKind::Motion,
+        _ => false,
+    }
+}
+
+fn has_ancestor(objects: &HashMap<String, Object>, name: &str, ancestor: &str) -> bool {
+    let mut current = name;
+    for _ in 0..16 {
+        let Some(object) = objects.get(current) else {
+            return false;
+        };
+        let parent = object.parent();
+        if parent.is_empty() {
+            return false;
+        }
+        if parent == ancestor {
+            return true;
+        }
+        current = parent;
+    }
+    false
+}
+
+fn is_literal_true(condition: &Expression) -> bool {
+    matches!(
+        condition.0.as_slice(),
+        [expression::Operation {
+            opcode: 1,
+            function: None,
+            args,
+            ..
+        }] if matches!(
+            args.as_slice(),
+            [expression::Operand::Literal(Value::Flag(true) | Value::Int(1))]
+        )
+    )
+}
+
+fn is_clickable_kind(kind: ObjectKind) -> bool {
+    !matches!(
+        kind,
+        ObjectKind::Menu
+            | ObjectKind::Timer
+            | ObjectKind::Motion
+            | ObjectKind::Sound
+            | ObjectKind::Movie
+            | ObjectKind::Particle
+            | ObjectKind::Fire
+            | ObjectKind::Wave
+            | ObjectKind::Message
+            | ObjectKind::Memo
+            | ObjectKind::CgCaption
+            | ObjectKind::Edit
+            | ObjectKind::Cabinet
+            | ObjectKind::Slider
+            | ObjectKind::Scrollbar
+            | ObjectKind::Gauge
+    )
+}
+
+fn clickable_callback(object: &Object) -> Option<String> {
+    for prop in [TIMER_CALLBACK, ON_LBTN_UP, ON_LBTN_DOWN] {
+        if let Ok(callback) = property_string(&object.properties, prop) {
+            if !callback.is_empty() {
+                return Some(callback);
+            }
+        }
+    }
+    None
 }
 
 fn timer_delay(timer: &Object) -> u64 {
@@ -4977,6 +5507,9 @@ fn object_value(
         1 => Value::Str(name.to_owned()),
         0x33 if object.kind == ObjectKind::Message => Value::Str(text.to_owned()),
         PLAYING if object.kind == ObjectKind::Sound => Value::Flag(audio.is_playing(name)),
+        PLAYING if object.kind == ObjectKind::Movie => {
+            Value::Flag(object.number(PLAYING, 0) != 0 && object.number(PAUSED, 0) == 0)
+        }
         _ => object.properties.get(&index).cloned().unwrap_or_default(),
     }
 }
@@ -7795,6 +8328,147 @@ mod tests {
         assert_eq!(last_tx.progress_milli, 1000);
         assert!(scene.timed_frames[0].image_layers.len() > first_tx.split_index);
     }
+
+    #[test]
+    fn movie_particle_fire_mapimg_and_wave_produce_structured_layers_and_survive_snapshots() {
+        let movie_props = BTreeMap::from([
+            (1, string("op_movie")),
+            (3, string("movie/op.wmv")),
+            (4, number(40)),
+            (5, number(20)),
+            (6, number(720)),
+            (7, number(405)),
+            (VOLUME, number(800)),
+            (PAUSED, number(1)),
+            (AUTOSCRAP, number(1)),
+        ]);
+        let particle_props = BTreeMap::from([
+            (1, string("snow")),
+            (4, number(0)),
+            (5, number(0)),
+            (6, number(800)),
+            (7, number(600)),
+            (9, number(0x00ff_ffff)),
+            (PR_COUNT, number(48)),
+            (PR_POWER, number(35)),
+            (PR_ANGLE, number(110)),
+        ]);
+        let fire_props = BTreeMap::from([
+            (1, string("torch")),
+            (4, number(120)),
+            (5, number(300)),
+            (6, number(96)),
+            (7, number(140)),
+            (9, number(0x0020_80ff)),
+            (PR_POWER, number(75)),
+        ]);
+        let map_props = BTreeMap::from([
+            (1, string("town_map")),
+            (3, string("ui/map.gal")),
+            (PR_MAPSOURCE, string("ui/map_hit.gal")),
+            (4, number(10)),
+            (5, number(15)),
+        ]);
+        let wave_props = BTreeMap::from([
+            (1, string("lake")),
+            (3, string("bg/water.gal")),
+            (4, number(0)),
+            (5, number(360)),
+            (PR_AMP, number(12)),
+            (PR_WAVELEN, number(48)),
+        ]);
+
+        let commands = vec![
+            Command::Declare {
+                name: "is_playing".into(),
+                kind: 3,
+                initial: number(0),
+                scope: 0,
+            },
+            Command::Movie(movie_props),
+            Command::MediaPlay(string("op_movie")),
+            Command::GetProperty {
+                name: string("op_movie"),
+                property: string("PLAYING"),
+                result: "is_playing".into(),
+            },
+            Command::Particle(particle_props),
+            Command::Fire(fire_props),
+            Command::MapImg(map_props),
+            Command::Wave(wave_props),
+            Command::Wait {
+                condition: Expression(vec![Operation {
+                    opcode: 1,
+                    destination: String::new(),
+                    function: None,
+                    args: vec![Operand::Variable("is_playing".into())],
+                }]),
+                time: number(0),
+                stop_event: number(1),
+            },
+            Command::MovieStop {
+                target: string("op_movie"),
+                time: number(0),
+                wait: number(0),
+                stop_event: number(0),
+            },
+            Command::Terminate,
+        ];
+        let mut vm = program_vm(commands);
+        vm.set_screen_size(800, 600).unwrap();
+        vm.insert_image_size("bg/water.gal", 640, 240).unwrap();
+
+        let scene = vm.advance(None).unwrap().clone();
+        assert_eq!(scene.movies.len(), 1);
+        assert_eq!(scene.movies[0].name, "op_movie");
+        assert_eq!(scene.movies[0].source, "movie/op.wmv");
+        assert_eq!((scene.movies[0].width, scene.movies[0].height), (720, 405));
+        assert_eq!(scene.movies[0].volume, 80);
+        assert!(!scene.movies[0].paused);
+
+        assert!(scene.image_layers.iter().any(|layer| matches!(
+            &layer.content,
+            LayerContent::Effect { effect, count: 48, angle: 110, .. } if effect == "particle"
+        )));
+        assert!(scene.image_layers.iter().any(|layer| matches!(
+            &layer.content,
+            LayerContent::Effect { effect, width: 96, height: 140, power: 75, .. } if effect == "fire"
+        )));
+        assert!(scene.image_layers.iter().any(|layer| matches!(
+            &layer.content,
+            LayerContent::Image { source, .. } if source == "ui/map.gal"
+        )));
+        assert!(scene.image_layers.iter().any(|layer| matches!(
+            &layer.content,
+            LayerContent::Effect { effect, source: Some(src), width: 640, height: 240, amp: 12, wavelen: 48, .. }
+            if effect == "wave" && src == "bg/water.gal"
+        )));
+        assert!(scene.warnings.is_empty());
+
+        // Snapshot round-trip must preserve Movie, Particle, Fire, MapImg, and Wave objects
+        // as well as Effect layer variants (no untagged Image mis-deserialization).
+        let snap_bytes = serde_json::to_vec(&vm.snapshot().unwrap()).unwrap();
+        let snap: VmSnapshot = serde_json::from_slice(&snap_bytes).unwrap();
+        assert!(snap.scene.image_layers.iter().any(|layer| matches!(
+            &layer.content,
+            LayerContent::Effect { effect, source: Some(src), .. }
+            if effect == "wave" && src == "bg/water.gal"
+        )));
+
+        let entry = vm.frame.path.clone();
+        let mut restored = Vm::new(&entry).unwrap();
+        restored.set_screen_size(800, 600).unwrap();
+        restored.insert_image_size("bg/water.gal", 640, 240).unwrap();
+        let original = vm.program(&entry).unwrap();
+        restored.scripts.insert(entry, Script::Loaded(original));
+        let restored_scene = restored.restore_snapshot(snap).unwrap();
+        assert_eq!(restored_scene.movies.len(), 1);
+
+        // Advancing past the parked movie wait auto-scraps the non-looping movie and finishes.
+        let done = restored.advance(None).unwrap();
+        assert!(done.finished);
+        assert!(done.movies.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -7907,5 +8581,80 @@ mod transition_tests {
         let second = vm.make_object(ObjectKind::Caption, &props).unwrap();
         assert_ne!(first, second);
         assert!(second.starts_with('\x02'));
+    }
+
+    #[test]
+    fn rename_object_list_compo_filter_and_event_loop_clickables() {
+        let mut vm = Vm::new("start.lsb").unwrap();
+        // Test rename_object updates key and child parent reference.
+        vm.insert_object(
+            "bg_old".into(),
+            ObjectKind::Image,
+            BTreeMap::from([(3, Value::Str("bg.gal".into())), (0x30, Value::Flag(true))]),
+        )
+        .unwrap();
+        vm.insert_object(
+            "child".into(),
+            ObjectKind::Box,
+            BTreeMap::from([(2, Value::Str("bg_old".into())), (0x30, Value::Flag(true))]),
+        )
+        .unwrap();
+        vm.rename_object("bg_old", "bg_new".into());
+        assert!(!vm.objects.contains_key("bg_old"));
+        assert!(vm.objects.contains_key("bg_new"));
+        assert_eq!(vm.objects["child"].parent(), "bg_new");
+
+        // Test compo_matches_type filters Sound(17) vs Image(8) vs Box(2) vs Message(1).
+        assert!(compo_matches_type(ObjectKind::Sound, 17));
+        assert!(!compo_matches_type(ObjectKind::Message, 17));
+        assert!(!compo_matches_type(ObjectKind::Box, 4));
+        assert!(compo_matches_type(ObjectKind::Movie, 4));
+        assert!(compo_matches_type(ObjectKind::Image, 8));
+        assert!(compo_matches_type(ObjectKind::Caption, 9));
+
+        // Test PR_ONMOUSEIN fallback + PR_IGNOREMOUSE gating + PR_ONLBTNUP priority.
+        vm.insert_object(
+            "hover_node".into(),
+            ObjectKind::Box,
+            BTreeMap::from([
+                (0x30, Value::Flag(true)),
+                (IGNORE_MOUSE, Value::Int(0)),
+                (ON_MOUSE_IN, Value::Str("start.lsb:on_hover".into())),
+            ]),
+        )
+        .unwrap();
+        vm.insert_object(
+            "disabled_btn".into(),
+            ObjectKind::Image,
+            BTreeMap::from([
+                (0x30, Value::Flag(true)),
+                (IGNORE_MOUSE, Value::Int(1)),
+                (ON_LBTN_UP, Value::Str("start.lsb:on_disabled".into())),
+            ]),
+        )
+        .unwrap();
+        assert!(vm.present_clickables());
+        assert_eq!(vm.scene.choices, vec!["hover_node".to_owned()]);
+
+        // Adding a direct PR_ONLBTNUP Image button supersedes the hover fallback and populates choice_images.
+        vm.insert_object(
+            "agree_btn".into(),
+            ObjectKind::Image,
+            BTreeMap::from([
+                (3, Value::Str("agree.gal".into())),
+                (4, Value::Int(100)),
+                (5, Value::Int(200)),
+                (0x30, Value::Flag(true)),
+                (IGNORE_MOUSE, Value::Int(0)),
+                (ON_LBTN_UP, Value::Str("start.lsb:on_agree".into())),
+            ]),
+        )
+        .unwrap();
+        assert!(vm.present_clickables());
+        assert_eq!(vm.scene.choices, vec!["agree_btn".to_owned()]);
+        assert_eq!(vm.scene.choice_images.len(), 1);
+        assert_eq!(vm.scene.choice_images[0].source, "agree.gal");
+        assert_eq!(vm.scene.choice_images[0].left, 100);
+        assert_eq!(vm.scene.choice_images[0].top, 200);
     }
 }

@@ -153,6 +153,11 @@ pub(super) enum Command {
         paused: Expression,
     },
     Cinema(Properties),
+    Movie(Properties),
+    Particle(Properties),
+    Fire(Properties),
+    MapImg(Properties),
+    Wave(Properties),
     Sound(Properties),
     Scrollbar(Properties),
     MediaPlay(Expression),
@@ -241,6 +246,7 @@ pub(super) enum Command {
     GameLoad(Expression),
     Terminate,
     /// A parsed instruction with no runtime behavior. The reason is shown once.
+    #[cfg_attr(not(test), allow(dead_code))]
     Ignored(&'static str),
     /// Compiler directive (IFDEF/IFNDEF/ENDIF): parsed and silently skipped.
     Directive,
@@ -602,10 +608,7 @@ impl<'a> Reader<'a> {
             24 => Command::Caption(self.properties(opcode, table, rows, width)?),
             25 => Command::Menu(self.properties(opcode, table, rows, width)?),
             26 => Command::CloseMenu(self.expression()?),
-            12 => {
-                self.properties(opcode, table, rows, width)?;
-                Command::Ignored("Movie playback (0x0C) is not supported; movie ignored")
-            }
+            12 => Command::Movie(self.properties(opcode, table, rows, width)?),
             27 => {
                 self.discard_string()?;
                 Command::Comment
@@ -654,14 +657,8 @@ impl<'a> Reader<'a> {
             // runtime has no message queue, so it is a safe no-op.
             46 => Command::Directive,
             47 => Command::ClrRead,
-            48 => {
-                self.properties(opcode, table, rows, width)?;
-                Command::Ignored("MapImgNew (0x30) map surfaces are not supported; ignored")
-            }
-            49 => {
-                self.properties(opcode, table, rows, width)?;
-                Command::Ignored("WaveNew (0x31) wave surfaces are not supported; ignored")
-            }
+            48 => Command::MapImg(self.properties(opcode, table, rows, width)?),
+            49 => Command::Wave(self.properties(opcode, table, rows, width)?),
             50 => Command::Tile(self.properties(opcode, table, rows, width)?),
             51 => Command::Slider(self.properties(opcode, table, rows, width)?),
             52 => Command::Scrollbar(self.properties(opcode, table, rows, width)?),
@@ -684,16 +681,8 @@ impl<'a> Reader<'a> {
                 self.expression()?,
                 self.expressions()?,
             ),
-            // Component instructions share the property table even where their behavior
-            // is outside this player. Keeping record boundaries allows branch-over.
-            36 | 37 => {
-                self.properties(opcode, table, rows, width)?;
-                Command::Ignored(if opcode == 36 {
-                    "ParticleNew (0x24) particle effects are not supported; ignored"
-                } else {
-                    "FireNew (0x25) flame effects are not supported; ignored"
-                })
-            }
+            36 => Command::Particle(self.properties(opcode, table, rows, width)?),
+            37 => Command::Fire(self.properties(opcode, table, rows, width)?),
             // Compiler directives are removed from the scenario by LiveMaker itself.
             61..=63 => Command::Directive,
             // An unknown record has an unknown length: failing the parse keeps the
@@ -1136,7 +1125,27 @@ mod tests {
             .iter()
             .filter(|item| matches!(item.command, Command::Ignored(_)))
             .count();
-        assert_eq!(ignored, 5, "Movie and the four effect/surface opcodes");
+        assert_eq!(ignored, 0, "Movie and the four effect/surface opcodes are now parsed");
+        assert!(parsed
+            .instructions
+            .iter()
+            .any(|item| matches!(&item.command, Command::Movie(_))));
+        assert!(parsed
+            .instructions
+            .iter()
+            .any(|item| matches!(&item.command, Command::Particle(_))));
+        assert!(parsed
+            .instructions
+            .iter()
+            .any(|item| matches!(&item.command, Command::Fire(_))));
+        assert!(parsed
+            .instructions
+            .iter()
+            .any(|item| matches!(&item.command, Command::MapImg(_))));
+        assert!(parsed
+            .instructions
+            .iter()
+            .any(|item| matches!(&item.command, Command::Wave(_))));
         assert!(parsed
             .instructions
             .iter()
