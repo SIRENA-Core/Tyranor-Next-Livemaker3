@@ -1,7 +1,7 @@
 #[cfg(target_os = "android")]
 mod android;
 pub mod archive;
-mod cinema;
+pub mod cinema;
 pub mod gal;
 pub mod menu;
 pub mod project;
@@ -444,7 +444,8 @@ fn image_dimensions(archive: &mut Archive, path: &str) -> Result<(u32, u32, u32)
         let height = raw.get(17..21).ok_or("Truncated LiveCinema header")?;
         let width = u32::from_le_bytes(width.try_into().unwrap());
         let height = u32::from_le_bytes(height.try_into().unwrap());
-        return Ok((width, height, 1));
+        let frames = cinema::frame_count(&raw).unwrap_or(1);
+        return Ok((width, height, frames));
     }
     let (width, height) = gal::dimensions(&raw)?;
     // An unsupported frame table degrades to a static image instead of hiding it.
@@ -455,7 +456,7 @@ fn image_dimensions(archive: &mut Archive, path: &str) -> Result<(u32, u32, u32)
 pub fn artwork(archive: &mut Archive, path: &str, frame: u32) -> Result<gal::GalImage> {
     let raw = archive.read(path)?;
     if raw.starts_with(b"LiveCinema") {
-        cinema::poster(archive, path, &raw)
+        cinema::render_frame(archive, path, &raw, frame)
     } else {
         gal::decode_frame(&raw, frame)
     }

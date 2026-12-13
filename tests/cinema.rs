@@ -258,3 +258,146 @@ fn missing_scene_member_is_an_error() {
     assert!(artwork(&mut archive, "scene/missing.lcm", 0).is_err());
     std::fs::remove_dir_all(directory).ok();
 }
+
+fn image_track_v113(
+    prev: i32,
+    duration: i32,
+    priority: i32,
+    start: i32,
+    track_name: &str,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    name: &str,
+) -> Vec<u8> {
+    let mut track = vec![0u8];
+    let mut common = [0u8; 27];
+    common[0..4].copy_from_slice(&prev.to_le_bytes());
+    common[4..8].copy_from_slice(&duration.to_le_bytes());
+    common[8..12].copy_from_slice(&priority.to_le_bytes());
+    common[12..16].copy_from_slice(&start.to_le_bytes());
+    track.extend_from_slice(&common);
+    field(&mut track, track_name.as_bytes());
+    let mut body = [0u8; 135];
+    body[8..12].copy_from_slice(&x0.to_le_bytes());
+    body[12..16].copy_from_slice(&y0.to_le_bytes());
+    body[16..20].copy_from_slice(&x1.to_le_bytes());
+    body[20..24].copy_from_slice(&y1.to_le_bytes());
+    track.extend_from_slice(&body);
+    field(&mut track, name.as_bytes());
+    track
+}
+
+fn box_track_v113(
+    prev: i32,
+    duration: i32,
+    priority: i32,
+    start: i32,
+    track_name: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    alpha0: i32,
+    alpha1: i32,
+    bgr0: u32,
+    bgr1: u32,
+) -> Vec<u8> {
+    let mut track = vec![2u8];
+    let mut common = [0u8; 27];
+    common[0..4].copy_from_slice(&prev.to_le_bytes());
+    common[4..8].copy_from_slice(&duration.to_le_bytes());
+    common[8..12].copy_from_slice(&priority.to_le_bytes());
+    common[12..16].copy_from_slice(&start.to_le_bytes());
+    track.extend_from_slice(&common);
+    field(&mut track, track_name.as_bytes());
+    let mut body = [0u8; 116];
+    body[0..4].copy_from_slice(&x.to_le_bytes());
+    body[4..8].copy_from_slice(&y.to_le_bytes());
+    body[8..12].copy_from_slice(&x.to_le_bytes());
+    body[12..16].copy_from_slice(&y.to_le_bytes());
+    body[18..22].copy_from_slice(&alpha0.to_le_bytes());
+    body[22..26].copy_from_slice(&alpha1.to_le_bytes());
+    body[26..30].copy_from_slice(&w.to_le_bytes());
+    body[30..34].copy_from_slice(&h.to_le_bytes());
+    body[34..38].copy_from_slice(&w.to_le_bytes());
+    body[38..42].copy_from_slice(&h.to_le_bytes());
+    body[42..46].copy_from_slice(&bgr0.to_le_bytes());
+    body[46..50].copy_from_slice(&bgr1.to_le_bytes());
+    track.extend_from_slice(&body);
+    track
+}
+
+fn text_track_v113(duration: i32, text: &str, font: &str) -> Vec<u8> {
+    let mut track = vec![1u8];
+    let mut common = [0u8; 27];
+    common[0..4].copy_from_slice(&(-1i32).to_le_bytes());
+    common[4..8].copy_from_slice(&duration.to_le_bytes());
+    common[8..12].copy_from_slice(&1i32.to_le_bytes());
+    track.extend_from_slice(&common);
+    field(&mut track, b"label");
+    track.extend_from_slice(&[0u8; 135]);
+    field(&mut track, text.as_bytes());
+    track.push(1);
+    field(&mut track, font.as_bytes());
+    track.extend_from_slice(&[0u8; 14]);
+    track
+}
+
+#[test]
+fn livecinema_113_animates_motion_chained_tracks_and_box_overlays() {
+    // Track 0: red pixel moves from (0,0) -> (2,0) over frames 0..10.
+    // Track 1: chained after track 0 (frames 10..20), green pixel at (3,0).
+    // Track 2: kind-1 text track (parsed cleanly without breaking later tracks).
+    // Track 3: kind-2 filled box at (0,1) 2x1 fading blue (BGR 0xFF0000 -> RGB 0,0,255) from alpha 0 -> 255 over 0..20.
+    let scene = cinema(
+        4,
+        2,
+        &[
+            image_track_v113(-1, 10, 1, 0, "move", 0, 0, 2, 0, "../art/red.gal"),
+            image_track_v113(0, 10, 1, 0, "next", 3, 0, 3, 0, "../art/green.gal"),
+            text_track_v113(20, "Title", "Gothic"),
+            box_track_v113(
+                -1,
+                20,
+                2,
+                0,
+                "flash",
+                0,
+                1,
+                2,
+                1,
+                0,
+                255,
+                0x00ff_0000,
+                0x00ff_0000,
+            ),
+        ],
+        b"LiveCinema113",
+    );
+    let frames = livemaker_android::cinema::frame_count(&scene).unwrap();
+    assert!(frames > 1, "animated LiveCinema must expose multiple frames");
+
+    let (mut archive, directory) = load(scene, &[]);
+    let first = artwork(&mut archive, "scene/history.lcm", 0).unwrap();
+    assert_eq!(&first.rgba[0..4], &[255, 0, 0, 255], "red at (0,0) on frame 0");
+    assert_eq!(
+        &first.rgba[16..20],
+        &[0, 0, 0, 0],
+        "box alpha is 0 on frame 0 at (0,1)"
+    );
+
+    let last = artwork(&mut archive, "scene/history.lcm", frames - 1).unwrap();
+    assert_eq!(
+        &last.rgba[12..16],
+        &[0, 255, 0, 255],
+        "chained green track active at (3,0) on final frame"
+    );
+    assert_eq!(
+        &last.rgba[16..20],
+        &[0, 0, 255, 255],
+        "kind-2 box fully opaque blue at (0,1) on final frame"
+    );
+    std::fs::remove_dir_all(directory).ok();
+}
