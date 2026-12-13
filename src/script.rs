@@ -94,6 +94,9 @@ pub struct Scene {
     pub choice_menu: Option<ChoiceMenu>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_input: Option<TextInput>,
+    /// Interactive visible Slider and Scrollbar controls on the primary screen.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sliders: Vec<SliderControl>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub timed_frames: Vec<TimedFrame>,
     /// Looping tracks to restore when loading this point in input history.
@@ -166,6 +169,20 @@ pub struct SaveRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LoadRequest {
     pub slot: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SliderControl {
+    pub name: String,
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub vertical: bool,
+    pub min: i32,
+    pub max: i32,
+    pub value: i32,
+    pub bar_size: i32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -414,6 +431,7 @@ enum Script {
 enum EventOrigin {
     TextInput { root: String },
     Choice { name: String, callback: String },
+    Slider { name: String },
 }
 
 #[derive(Debug)]
@@ -662,6 +680,10 @@ pub struct Vm {
     presented_menu: Option<String>,
     presented_text_input: Option<PresentedTextInput>,
     presented_buttons: Option<Vec<PresentedButton>>,
+    /// True when the last yield was a `Wait` that did not decrement `frame.pc`
+    /// (no menu or text input was active), so a slider drag can re-evaluate
+    /// that `Wait` instead of advancing past it.
+    parked_at_wait: bool,
     timers: HashMap<String, u64>,
     motions: HashMap<String, Motion>,
     clock_ms: u64,
@@ -838,6 +860,7 @@ impl Vm {
             presented_menu: None,
             presented_text_input: None,
             presented_buttons: None,
+            parked_at_wait: false,
             timers: HashMap::new(),
             motions: HashMap::new(),
             clock_ms: 0,
@@ -1031,6 +1054,68 @@ impl Vm {
         self.resume()
     }
 
+    /// Updates a visible `Slider` or `Scrollbar` value and triggers its
+    /// `OnNotify` (0x22) / `OnRelease` (0x89) callback if configured.
+    pub fn set_slider(&mut self, name: &str, value: i32) -> Result<&Scene, ScriptError> {
+        if self.failed {
+            return Err(fail("script execution previously failed"));
+        }
+        if self.scene.finished {
+            return Err(fail("script execution has ended"));
+        }
+        if self.scene.text_input.is_some() {
+            return Err(fail("text input is required for the current scene"));
+        }
+        let (clamped, notify, release) = {
+            let object = self
+                .objects
+                .get(name)
+                .filter(|object| {
+                    matches!(object.kind, ObjectKind::Slider | ObjectKind::Scrollbar)
+                        && visible_on_primary(&self.objects, name)
+                })
+                .ok_or_else(|| fail(format!("slider {name:?} is not available")))?;
+            let min = object.number(MIN_VALUE, 0);
+            let max = object.number(MAX_VALUE, 100);
+            let clamped = if max >= min {
+                value.clamp(min, max)
+            } else {
+                min
+            };
+            let notify = property_string(&object.properties, TIMER_CALLBACK).unwrap_or_default();
+            let release = property_string(&object.properties, ON_RELEASE).unwrap_or_default();
+            (clamped, notify, release)
+        };
+        self.objects
+            .get_mut(name)
+            .unwrap()
+            .set_property(CURRENT_VALUE, Value::Int(clamped));
+        if self.parked_at_wait && self.frame.pc > 0 {
+            self.frame.pc -= 1;
+            self.parked_at_wait = false;
+        }
+        let origin = EventOrigin::Slider {
+            name: name.to_owned(),
+        };
+        let args = vec![Value::Int(clamped)];
+        let callback_result = if !notify.is_empty() && !release.is_empty() {
+            self.frame.pending_callback = Some((release, name.to_owned(), args.clone()));
+            self.invoke_event(origin, &notify, name, args)
+        } else if !notify.is_empty() {
+            self.invoke_event(origin, &notify, name, args)
+        } else if !release.is_empty() {
+            self.invoke_event(origin, &release, name, args)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = callback_result {
+            self.failed = true;
+            return Err(error);
+        }
+        self.input_pending = self.started;
+        self.resume()
+    }
+
     /// Surface a host tap/advance through the system input variables that the
     /// game's event loops poll, mirroring one LiveMaker input frame.
     fn begin_input_frame(&mut self) -> Result<(), ScriptError> {
@@ -1063,6 +1148,7 @@ impl Vm {
     fn resume(&mut self) -> Result<&Scene, ScriptError> {
         self.scene.timed_frames.clear();
         self.presented_buttons = None;
+        self.parked_at_wait = false;
         let input = self.input_pending;
         self.input_pending = false;
         if input {
@@ -1079,6 +1165,7 @@ impl Vm {
         self.started = true;
         self.update_background();
         self.update_messages();
+        self.update_sliders();
         if self.scene.finished {
             self.audio.stop_all();
         }
@@ -2007,6 +2094,10 @@ impl Vm {
                     EventOrigin::TextInput { root },
                 ) => existing == root,
                 (
+                    Some(EventOrigin::Slider { name: existing }),
+                    EventOrigin::Slider { name },
+                ) => existing == name,
+                (
                     Some(EventOrigin::Choice {
                         name: n1,
                         callback: c1,
@@ -2316,6 +2407,7 @@ impl Vm {
                         | ObjectKind::Edit
                         | ObjectKind::Cabinet
                         | ObjectKind::Slider
+                        | ObjectKind::Scrollbar
                         | ObjectKind::Gauge
                 ) && visible_on_primary(&self.objects, name)
                     && property_string(&object.properties, TIMER_CALLBACK)
@@ -2732,6 +2824,58 @@ impl Vm {
         self.scene.message_layers = Some(messages);
     }
 
+    fn update_sliders(&mut self) {
+        let suppressed_root = self
+            .presented_text_input
+            .as_ref()
+            .map(|input| input.root.as_str());
+        let mut items: Vec<(i32, usize, SliderControl)> = self
+            .objects
+            .iter()
+            .filter_map(|(name, object)| {
+                if !matches!(object.kind, ObjectKind::Slider | ObjectKind::Scrollbar)
+                    || suppressed_root
+                        .is_some_and(|root| component_root(&self.objects, name) == Some(root))
+                    || !visible_on_primary(&self.objects, name)
+                    || object.number(READ_ONLY, 0) != 0
+                {
+                    return None;
+                }
+                let vertical = object.number(ORIENTATION, 0) == 1;
+                let bar_size = object.number(BAR_SIZE, 16).max(1);
+                let default_width = if vertical { bar_size } else { 100 };
+                let default_height = if vertical { 100 } else { bar_size };
+                let width = object.number(6, default_width).max(0);
+                let height = object.number(7, default_height).max(0);
+                let min = object.number(MIN_VALUE, 0);
+                let max = object.number(MAX_VALUE, 100);
+                if width <= 0 || height <= 0 || max <= min {
+                    return None;
+                }
+                let (left, top) = object_position(&self.objects, name, 0);
+                let value = object.number(CURRENT_VALUE, min).clamp(min, max);
+                Some((
+                    object.number(0x0d, 0),
+                    object.sequence,
+                    SliderControl {
+                        name: name.clone(),
+                        left,
+                        top,
+                        width,
+                        height,
+                        vertical,
+                        min,
+                        max,
+                        value,
+                        bar_size,
+                    },
+                ))
+            })
+            .collect();
+        items.sort_unstable_by_key(|(priority, sequence, _)| (*priority, *sequence));
+        self.scene.sliders = items.into_iter().map(|(_, _, control)| control).collect();
+    }
+
     fn wait(
         &mut self,
         condition: &Expression,
@@ -2812,6 +2956,8 @@ impl Vm {
         if self.present_input() {
             // The handler can change the wait predicate before it is rechecked.
             self.frame.pc -= 1;
+        } else {
+            self.parked_at_wait = true;
         }
         Ok(true)
     }
@@ -3036,6 +3182,7 @@ impl Vm {
             self.scene.choices.clear();
             self.scene.choice_images.clear();
             self.scene.choice_menu = None;
+            self.scene.sliders.clear();
             self.scene.timed_frames.clear();
             self.history_count = 0;
             init_variables(&mut self.variables)?;
@@ -3328,6 +3475,7 @@ const MIN_VALUE: usize = 0x7c;
 const MAX_VALUE: usize = 0x7d;
 const CURRENT_VALUE: usize = 0x7e;
 const ORIENTATION: usize = 0x7f;
+const ON_RELEASE: usize = 0x89;
 const BAR_SIZE: usize = 0x9e;
 const TRACK_COLOR: u32 = 0x505050;
 const THUMB_COLOR: u32 = 0xe0e0e0;
@@ -3786,6 +3934,13 @@ fn property_index(value: &Value) -> Result<usize, ScriptError> {
             "REPEAT" => Ok(REPEAT),
             "VISIBLE" => Ok(0x30),
             "TEXT" => Ok(0x33),
+            "MIN" => Ok(MIN_VALUE),
+            "MAX" => Ok(MAX_VALUE),
+            "VALUE" => Ok(CURRENT_VALUE),
+            "ORIENTATION" => Ok(ORIENTATION),
+            "BARSIZE" => Ok(BAR_SIZE),
+            "ONNOTIFY" => Ok(TIMER_CALLBACK),
+            "ONRELEASE" => Ok(ON_RELEASE),
             "AUTOSCRAP" => Ok(AUTOSCRAP),
             "PLAYING" => Ok(PLAYING),
             _ => Err(fail(format!("unsupported scene property {name:?}"))),
@@ -5669,6 +5824,119 @@ mod tests {
         let done = vm.submit_text(Some(&[])).unwrap();
         assert!(done.finished);
         assert_eq!(vm.variables.read("confirmed").unwrap(), Value::Int(1));
+    }
+
+    #[test]
+    fn slider_and_scrollbar_expose_controls_and_invoke_callbacks() {
+        let mut vm = program_vm(vec![
+            Command::Declare {
+                name: "speed".into(),
+                kind: 1,
+                initial: number(20),
+                scope: 0,
+            },
+            Command::Declare {
+                name: "last_sender".into(),
+                kind: 4,
+                initial: string(""),
+                scope: 0,
+            },
+            Command::Slider(BTreeMap::from([
+                (1, string("speed_slider")),
+                (4, number(100)),
+                (5, number(200)),
+                (6, number(200)),
+                (7, number(20)),
+                (MIN_VALUE, number(0)),
+                (MAX_VALUE, number(100)),
+                (CURRENT_VALUE, number(20)),
+                (BAR_SIZE, number(16)),
+                (TIMER_CALLBACK, string("start.lsb:on_speed")),
+            ])),
+            Command::Scrollbar(BTreeMap::from([
+                (1, string("log_scroll")),
+                (4, number(580)),
+                (5, number(40)),
+                (6, number(16)),
+                (7, number(300)),
+                (MIN_VALUE, number(0)),
+                (MAX_VALUE, number(50)),
+                (CURRENT_VALUE, number(0)),
+                (ORIENTATION, number(1)),
+                (BAR_SIZE, number(24)),
+                (ON_RELEASE, string("start.lsb:on_scroll")),
+            ])),
+            wait_for(literal(Value::Flag(true)), 0),
+            Command::Terminate,
+            Command::Label("on_speed".into()),
+            Command::GetProperty {
+                name: string("speed_slider"),
+                property: string("VALUE"),
+                result: "speed".into(),
+            },
+            Command::Calc(Expression(vec![Operation {
+                opcode: 1,
+                destination: "last_sender".into(),
+                function: None,
+                args: vec![Operand::Variable("@Sender".into())],
+            }])),
+            Command::Exit(literal(Value::Flag(true))),
+            Command::Label("on_scroll".into()),
+            Command::Calc(Expression(vec![Operation {
+                opcode: 1,
+                destination: "last_sender".into(),
+                function: None,
+                args: vec![Operand::Variable("@Sender".into())],
+            }])),
+            Command::Exit(literal(Value::Flag(true))),
+        ]);
+        let initial = vm.advance(None).unwrap();
+        assert_eq!(initial.sliders.len(), 2);
+        assert_eq!(
+            initial.sliders[0],
+            SliderControl {
+                name: "speed_slider".into(),
+                left: 100,
+                top: 200,
+                width: 200,
+                height: 20,
+                vertical: false,
+                min: 0,
+                max: 100,
+                value: 20,
+                bar_size: 16,
+            }
+        );
+        assert!(initial.sliders[1].vertical);
+        // Dragging updates the property, clamps out-of-range values, and runs OnNotify.
+        let updated = vm.set_slider("speed_slider", 130).unwrap();
+        assert_eq!(updated.sliders[0].value, 100);
+        assert_eq!(vm.variables.read("speed").unwrap(), Value::Int(100));
+        assert_eq!(
+            vm.variables.read("last_sender").unwrap(),
+            Value::Str("speed_slider".into())
+        );
+        // Scrollbar triggers OnRelease and updates its value.
+        let scrolled = vm.set_slider("log_scroll", 25).unwrap();
+        assert_eq!(scrolled.sliders[1].value, 25);
+        assert_eq!(
+            vm.variables.read("last_sender").unwrap(),
+            Value::Str("log_scroll".into())
+        );
+        // JSON serialization of Input::Slider round-trips cleanly.
+        let encoded = serde_json::to_string(&crate::Input::Slider {
+            slider: "speed_slider".into(),
+            value: 45,
+        })
+        .unwrap();
+        let decoded: crate::Input = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded,
+            crate::Input::Slider {
+                slider: "speed_slider".into(),
+                value: 45,
+            }
+        );
     }
 
     #[test]

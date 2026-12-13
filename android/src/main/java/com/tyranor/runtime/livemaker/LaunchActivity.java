@@ -803,6 +803,15 @@ public final class LaunchActivity extends Activity {
         }
     }
 
+    private void slide(String name, int value) {
+        if (loading || checkpointBusy || currentScene == null || currentScene.textInput != null) return;
+        try {
+            acceptInput(history.slider(name, value));
+        } catch (JSONException tooLong) {
+            showHistoryLimit();
+        }
+    }
+
     private void acceptInput(InputHistory updated) {
         clearTextInput();
         history = updated;
@@ -996,7 +1005,7 @@ public final class LaunchActivity extends Activity {
     private void createView() {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
-        artwork = new StageView(this, this::advance);
+        artwork = new StageView(this, this::advance, this::slide);
         root.addView(artwork, new FrameLayout.LayoutParams(-1, -1));
 
         // Permissions, errors and script input are transient overlays.

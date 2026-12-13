@@ -65,6 +65,13 @@ final class InputHistory {
         return append("{\"cancel\":true}");
     }
 
+    InputHistory slider(String name, int value) throws JSONException {
+        if (name == null || name.isEmpty() || fieldBytes(name) < 0) {
+            throw new JSONException("Invalid slider name");
+        }
+        return append(new JSONObject().put("slider", name).put("value", value).toString());
+    }
+
     private InputHistory append(String action) throws JSONException {
         int length = action.getBytes(StandardCharsets.UTF_8).length;
         int revised = payload + (size == 0 ? 0 : 1) + length;
@@ -132,10 +139,9 @@ final class InputHistory {
                     throw new JSONException("Invalid action");
                 }
                 JSONObject object = (JSONObject) action;
-                if (object.length() != 1) throw new JSONException("Invalid action members");
-                if (Boolean.TRUE.equals(object.opt("cancel"))) {
+                if (object.length() == 1 && Boolean.TRUE.equals(object.opt("cancel"))) {
                     encoded = "{\"cancel\":true}";
-                } else {
+                } else if (object.length() == 1 && object.has("text")) {
                     JSONArray fields = object.optJSONArray("text");
                     if (fields == null || fields.length() > MAX_FIELDS) {
                         throw new JSONException("Invalid text submission");
@@ -147,6 +153,17 @@ final class InputHistory {
                         }
                     }
                     encoded = object.toString();
+                } else if (object.length() == 2 && object.has("slider") && object.has("value")) {
+                    Object sliderName = object.opt("slider");
+                    Object sliderValue = object.opt("value");
+                    if (!(sliderName instanceof String) || ((String) sliderName).isEmpty()
+                            || fieldBytes((String) sliderName) < 0
+                            || !(sliderValue instanceof Integer)) {
+                        throw new JSONException("Invalid slider action");
+                    }
+                    encoded = object.toString();
+                } else {
+                    throw new JSONException("Invalid action members");
                 }
             }
             payload += (history.size == 0 ? 0 : 1)

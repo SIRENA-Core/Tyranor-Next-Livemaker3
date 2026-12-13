@@ -38,8 +38,15 @@ final class StageView extends ImageView {
     private static final int DIALOGUE = 1;
     private static final int FIRST_CHOICE = 2;
 
+    interface SliderListener {
+        void onSlide(String name, int value);
+    }
+
+    private static final float SLIDER_HIT_PADDING = 8f;
+
     private final GestureDetector taps;
     private final IntConsumer choose;
+    private final SliderListener slide;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final AccessibilityManager accessibilityManager;
     private final StageNodes nodes = new StageNodes();
@@ -52,6 +59,9 @@ final class StageView extends ImageView {
     private Content gameplaySnapshot;
     private boolean canAdvance;
     private int contentVersion;
+    private Slider activeSlider;
+    private int activeSliderVersion;
+    private int activeSliderValue;
     private int keyVersion = -1;
     private int keyNode = NO_NODE;
     private int keyboardFocus = NO_NODE;
@@ -62,9 +72,10 @@ final class StageView extends ImageView {
     private float originX;
     private float originY;
 
-    StageView(Context context, IntConsumer choose) {
+    StageView(Context context, IntConsumer choose, SliderListener slide) {
         super(context);
         this.choose = choose;
+        this.slide = slide;
         accessibilityManager = context.getSystemService(AccessibilityManager.class);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         setBackgroundColor(Color.BLACK);
@@ -117,6 +128,7 @@ final class StageView extends ImageView {
         this.content = content;
         this.canAdvance = content != null && canAdvance && content.choices.length == 0;
         contentVersion++;
+        activeSlider = null;
         scroll = 0;
         setVisibility(content == null ? GONE : VISIBLE);
         setEnabled(content != null);
@@ -174,6 +186,17 @@ final class StageView extends ImageView {
         canvas.scale(scale, scale);
         canvas.clipRect(0, 0, content.width, content.height);
         drawStage(canvas, content);
+        if (activeSlider != null && activeSliderVersion == contentVersion) {
+            RectF preview = activeSlider.thumbRect(activeSliderValue);
+            paint.setColor(0x99ffffff);
+            paint.setStyle(Paint.Style.FILL);
+            canvas.drawRect(preview, paint);
+            paint.setColor(Color.WHITE);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(1.5f);
+            canvas.drawRect(preview, paint);
+            paint.setStyle(Paint.Style.FILL);
+        }
         if (content.animated) postInvalidateOnAnimation();
         canvas.restoreToCount(save);
         if (hasFocus() && !isInTouchMode() && actionable(keyboardFocus)) {
@@ -250,7 +273,67 @@ final class StageView extends ImageView {
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-        return isEnabled() && taps.onTouchEvent(event);
+        if (!isEnabled()) return false;
+        if (handleSliderTouch(event)) return true;
+        return taps.onTouchEvent(event);
+    }
+
+    private boolean handleSliderTouch(MotionEvent event) {
+        if (content == null || scale <= 0 || content.sliders.length == 0) {
+            activeSlider = null;
+            return false;
+        }
+        float logicalX = (event.getX() - originX) / scale;
+        float logicalY = (event.getY() - originY) / scale;
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN: {
+                Slider hit = sliderAt(logicalX, logicalY);
+                if (hit == null) return false;
+                activeSlider = hit;
+                activeSliderVersion = contentVersion;
+                activeSliderValue = hit.valueAt(logicalX, logicalY);
+                invalidate();
+                return true;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                if (activeSlider == null || activeSliderVersion != contentVersion) return false;
+                int next = activeSlider.valueAt(logicalX, logicalY);
+                if (next != activeSliderValue) {
+                    activeSliderValue = next;
+                    invalidate();
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_UP: {
+                if (activeSlider == null || activeSliderVersion != contentVersion) {
+                    activeSlider = null;
+                    return false;
+                }
+                Slider slider = activeSlider;
+                int finalValue = slider.valueAt(logicalX, logicalY);
+                activeSlider = null;
+                invalidate();
+                if (slide != null) slide.onSlide(slider.name, finalValue);
+                return true;
+            }
+            case MotionEvent.ACTION_CANCEL: {
+                if (activeSlider == null) return false;
+                activeSlider = null;
+                invalidate();
+                return true;
+            }
+            default:
+                return activeSlider != null && activeSliderVersion == contentVersion;
+        }
+    }
+
+    private Slider sliderAt(float logicalX, float logicalY) {
+        for (int index = content.sliders.length - 1; index >= 0; index--) {
+            if (content.sliders[index].contains(logicalX, logicalY, SLIDER_HIT_PADDING)) {
+                return content.sliders[index];
+            }
+        }
+        return null;
     }
 
     private int nodeAt(float x, float y) {
@@ -618,6 +701,7 @@ final class StageView extends ImageView {
         final String[] choices;
         final RectF[] imageBounds;
         final StageText.Menu menu;
+        final Slider[] sliders;
 
         Content(Artwork background, List<Picture> pictures, int width, int height,
                 boolean missingBackground, JSONObject scene, String[] choices, RectF[] imageBounds) {
@@ -645,6 +729,7 @@ final class StageView extends ImageView {
             dialogue = text.toString();
             menu = StageText.Menu.load(scene.optJSONObject("choice_menu"), choices, imageBounds, dialogueBounds,
                     width, height);
+            sliders = Slider.loadAll(scene.optJSONArray("sliders"));
         }
 
         RectF choiceBounds(int index, float scroll, boolean visibleOnly) {
@@ -741,6 +826,84 @@ final class StageView extends ImageView {
                             fixedFrame ? 0 : Math.min(selected, frames - 1)));
                 }
             }
+        }
+    }
+
+    private static final class Slider {
+        final String name;
+        final RectF bounds;
+        final boolean vertical;
+        final int min;
+        final int max;
+        final int value;
+        final int barSize;
+
+        Slider(String name, float left, float top, float width, float height,
+                boolean vertical, int min, int max, int value, int barSize) {
+            this.name = name;
+            this.bounds = new RectF(left, top, left + width, top + height);
+            this.vertical = vertical;
+            this.min = min;
+            this.max = max;
+            this.value = value;
+            this.barSize = Math.max(1, barSize);
+        }
+
+        static Slider[] loadAll(JSONArray items) {
+            if (items == null || items.length() == 0) return new Slider[0];
+            List<Slider> result = new ArrayList<>(items.length());
+            for (int index = 0; index < items.length(); index++) {
+                JSONObject item = items.optJSONObject(index);
+                if (item == null) continue;
+                String name = item.optString("name");
+                int width = item.optInt("width", 0);
+                int height = item.optInt("height", 0);
+                int min = item.optInt("min", 0);
+                int max = item.optInt("max", 100);
+                if (name.isEmpty() || width <= 0 || height <= 0 || max <= min) continue;
+                result.add(new Slider(
+                        name,
+                        item.optInt("left", 0),
+                        item.optInt("top", 0),
+                        width,
+                        height,
+                        item.optBoolean("vertical", false),
+                        min,
+                        max,
+                        item.optInt("value", min),
+                        item.optInt("bar_size", 16)));
+            }
+            return result.toArray(new Slider[0]);
+        }
+
+        boolean contains(float x, float y, float padding) {
+            return x >= bounds.left - padding && x <= bounds.right + padding
+                    && y >= bounds.top - padding && y <= bounds.bottom + padding;
+        }
+
+        int valueAt(float x, float y) {
+            if (max <= min) return min;
+            float span = vertical
+                    ? Math.max(1f, bounds.height() - barSize)
+                    : Math.max(1f, bounds.width() - barSize);
+            float offset = vertical
+                    ? (y - bounds.top - barSize / 2f)
+                    : (x - bounds.left - barSize / 2f);
+            float fraction = Math.max(0f, Math.min(1f, offset / span));
+            return min + Math.round(fraction * (max - min));
+        }
+
+        RectF thumbRect(int current) {
+            float fraction = max <= min ? 0f
+                    : Math.max(0f, Math.min(1f, (float) (current - min) / (max - min)));
+            if (vertical) {
+                float thumbHeight = Math.min(barSize, bounds.height());
+                float top = bounds.top + Math.max(0f, bounds.height() - thumbHeight) * fraction;
+                return new RectF(bounds.left, top, bounds.right, top + thumbHeight);
+            }
+            float thumbWidth = Math.min(barSize, bounds.width());
+            float left = bounds.left + Math.max(0f, bounds.width() - thumbWidth) * fraction;
+            return new RectF(left, bounds.top, left + thumbWidth, bounds.bottom);
         }
     }
 

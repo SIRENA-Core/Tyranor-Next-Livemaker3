@@ -46,6 +46,7 @@ pub enum Input {
     Button(i32),
     Text { text: Vec<String> },
     Cancel { cancel: bool },
+    Slider { slider: String, value: i32 },
 }
 
 pub struct GameSession {
@@ -197,6 +198,12 @@ impl GameSession {
             }
             Input::Cancel { cancel: true } if self.scene.text_input.is_some() => {
                 self.vm.submit_text(None)
+            }
+            Input::Slider { slider, value }
+                if self.scene.text_input.is_none()
+                    && self.scene.sliders.iter().any(|item| item.name == *slider) =>
+            {
+                self.vm.set_slider(slider, *value)
             }
             _ => return Err("Unexpected input for the current scene".into()),
         }
