@@ -556,10 +556,13 @@ impl Object {
                     .ok()
                     .and_then(|path| image_frames.get(&path).copied())
                     .unwrap_or(1);
-                let selected = self.number(PR_INDEX, 0);
+                let selected = self.optional_number(PR_INDEX);
                 LayerContent::Image {
                     source: source.to_owned(),
-                    frame: (frames > 1 && selected > 0).then(|| (selected as u32).min(frames - 1)),
+                    frame: (frames > 1)
+                        .then_some(selected)
+                        .flatten()
+                        .map(|index| (index.max(0) as u32).min(frames - 1)),
                     frames: (frames > 1).then_some(frames),
                 }
             }),

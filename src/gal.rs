@@ -331,23 +331,40 @@ fn paint_layer(
         plane.stride()
     };
     let alpha_stride = Plane { bits: 8, ..plane }.stride();
+    // If an editor wrote a solid-opaque (all 255) alpha plane alongside an
+    // explicit color key, honor the color key so chroma-keyed sprites/cursors
+    // (such as #00FF00 green cutouts) do not render as solid rectangles.
+    let alpha_row_active = alpha.filter(|plane_bytes| {
+        if layer.key == u32::MAX {
+            return true;
+        }
+        (0..rows).any(|row| {
+            let start = (src_y + row) * alpha_stride + src_x;
+            plane_bytes[start..start + columns]
+                .iter()
+                .any(|&value| value != 255)
+        })
+    });
     for row in 0..rows {
         let color_row = &colors[(src_y + row) * stride..][..stride];
-        let alpha_row = alpha.map(|plane| &plane[(src_y + row) * alpha_stride..]);
+        let alpha_row = alpha_row_active.map(|plane| &plane[(src_y + row) * alpha_stride..]);
         let start = ((dst_y + row) * width + dst_x) * 4;
         let dest = &mut rgba[start..start + columns * 4];
         for (column, dst) in (src_x..src_x + columns).zip(dest.as_chunks_mut::<4>().0.iter_mut()) {
-            let bgr = match bits {
-                24 => &color_row[column * 3..][..3],
-                8 => &palette[usize::from(color_row[column]) * 4..][..3],
+            let (bgr, palette_index) = match bits {
+                24 => (&color_row[column * 3..][..3], None),
+                8 => {
+                    let index = usize::from(color_row[column]);
+                    (&palette[index * 4..][..3], Some(index))
+                }
                 4 => {
                     let pair = color_row[column / 2];
-                    let index = if column % 2 == 0 {
+                    let index = usize::from(if column % 2 == 0 {
                         pair >> 4
                     } else {
                         pair & 15
-                    };
-                    &palette[usize::from(index) * 4..][..3]
+                    });
+                    (&palette[index * 4..][..3], Some(index))
                 }
                 _ => return,
             };
@@ -357,7 +374,17 @@ fn paint_layer(
                 bgr.try_into().unwrap()
             };
             let coverage = alpha_row.map_or_else(
-                || u8::from(layer.key != u32::from_le_bytes([b, g, r, 0])) * 255,
+                || {
+                    let transparent = if layer.key == u32::MAX {
+                        false
+                    } else if let Some(index) = palette_index.filter(|_| layer.key < (1u32 << bits))
+                    {
+                        index == layer.key as usize
+                    } else {
+                        layer.key == u32::from_le_bytes([b, g, r, 0])
+                    };
+                    u8::from(!transparent) * 255
+                },
                 |row| row[column],
             );
             let opacity = (u16::from(coverage) * u16::from(layer.opacity) + 127) / 255;
@@ -503,7 +530,8 @@ fn parse_binary_table(bytes: &[u8]) -> Result<Table<'_>, String> {
     let mut table_frames = Vec::with_capacity(frames as usize);
     for _ in 0..frames {
         input.field()?; // Frame name
-        input.read(13)?; // Frame metadata
+        let frame_meta = input.read(13)?; // TransColor (4), Delay (4), Disposal (1), ...
+        let frame_key = u32::from_le_bytes(frame_meta[..4].try_into().unwrap());
         let layer_count = input.word()?;
         if layer_count == 0 || layer_count > 64 {
             return Err("Invalid or oversized GAL layer count".into());
@@ -518,7 +546,11 @@ fn parse_binary_table(bytes: &[u8]) -> Result<Table<'_>, String> {
         };
         let mut layers = Vec::with_capacity(layer_count as usize);
         for _ in 0..layer_count {
-            layers.push(Layer::read(&mut input)?);
+            let mut layer = Layer::read(&mut input)?;
+            if layer.key == u32::MAX && frame_key != u32::MAX {
+                layer.key = frame_key;
+            }
+            layers.push(layer);
         }
         if frames > 1 {
             let block = input.read(8)?;

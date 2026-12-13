@@ -84,7 +84,8 @@ fn fixture(
     };
     field(&mut data, &header(width, height, bits, tile, compressed, 1));
     field(&mut data, b"Frame");
-    data.extend_from_slice(&[0; 13]);
+    words(&mut data, &[u32::MAX]);
+    data.extend_from_slice(&[0; 9]);
     words(&mut data, &[layers.len() as u32, width, height, bits]);
     data.extend_from_slice(palette);
     push_layers(&mut data, compressed, layers);
@@ -114,7 +115,8 @@ fn multi_fixture(
     );
     for (name, layers, block) in frames {
         field(&mut data, name.as_bytes());
-        data.extend_from_slice(&[0; 13]);
+        words(&mut data, &[u32::MAX]);
+        data.extend_from_slice(&[0; 9]);
         words(&mut data, &[layers.len() as u32, width, height, bits]);
         data.extend_from_slice(palette);
         push_layers(&mut data, compressed, layers);
@@ -437,4 +439,73 @@ fn x200_frames_are_decoded_individually() {
     );
     assert!(decode_frame(&encoded, 2).is_err());
     assert!(decode_frame(&encoded[..encoded.len() - 1], 1).is_err());
+}
+
+#[test]
+fn indexed_gal_keys_out_green_palette_index_and_solid_alpha_fallback() {
+    // 8-bit cursor sprite whose palette index 0 is #00FF00 green and index 1 is white.
+    let mut palette = vec![0u8; 1024];
+    palette[0..4].copy_from_slice(&[0, 255, 0, 0]); // index 0: BGR green
+    palette[4..8].copy_from_slice(&[255, 255, 255, 0]); // index 1: white
+    let layer = Layer {
+        key: 0, // palette index 0 is transparent
+        ..Layer::new(&[0, 1, 0, 0])
+    };
+    let encoded = fixture((2, 1), 8, (0, 0), false, &palette, &[layer]);
+    assert_eq!(
+        decode(&encoded).unwrap().rgba,
+        [0, 255, 0, 0, 255, 255, 255, 255]
+    );
+
+    // 24-bit sprite with a blank all-255 alpha plane plus #00FF00 TransColor key.
+    let pixels = [0, 255, 0, 255, 128, 64, 0, 0];
+    let solid_alpha = Layer {
+        alpha: &[255, 255, 0, 0],
+        alpha_enabled: true,
+        key: 0x0000_ff00,
+        ..Layer::new(&pixels)
+    };
+    let encoded = fixture((2, 1), 24, (0, 0), false, &[], &[solid_alpha]);
+    assert_eq!(
+        decode(&encoded).unwrap().rgba,
+        [0, 255, 0, 0, 64, 128, 255, 255]
+    );
+}
+
+#[test]
+fn frame_trans_color_applies_to_gale106_and_x200_including_indexed_x200() {
+    // Gale105 with frame-level green key (0x0000FF00) and layer key = -1.
+    let mut encoded = b"Gale105".to_vec();
+    field(&mut encoded, &header(2, 1, 24, (0, 0), false, 1));
+    field(&mut encoded, b"Frame");
+    words(&mut encoded, &[0x0000_ff00]);
+    encoded.extend_from_slice(&[0; 9]);
+    words(&mut encoded, &[1, 2, 1, 24]);
+    push_layers(
+        &mut encoded,
+        false,
+        &[Layer::new(&[0, 255, 0, 10, 20, 30, 0, 0])],
+    );
+    assert_eq!(
+        decode(&encoded).unwrap().rgba,
+        [0, 255, 0, 0, 30, 20, 10, 255]
+    );
+
+    // GaleX200 8-bit indexed cursor with <Frame TransColor="0"> and <RGB> palette.
+    let xml = r#"<Frames Version="200" Width="2" Height="1" Bpp="8" Count="1" CompType="1">
+      <Frame Name="Frame0" TransColor="0">
+        <Layers Count="1" Width="2" Height="1" Bpp="8">
+          <RGB>00FF00FFFFFF</RGB>
+          <Layer Name="Layer1" TransColor="-1" AlphaOn="0"/>
+        </Layers>
+      </Frame>
+    </Frames>"#;
+    let mut x200 = b"GaleX200".to_vec();
+    field(&mut x200, &compress_to_vec_zlib(xml.as_bytes(), 3));
+    field(&mut x200, &[0, 1, 0, 0]);
+    field(&mut x200, &[]);
+    assert_eq!(
+        decode(&x200).unwrap().rgba,
+        [0, 255, 0, 0, 255, 255, 255, 255]
+    );
 }

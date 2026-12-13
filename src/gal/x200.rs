@@ -49,7 +49,7 @@ fn numbers<const N: usize>(
     attributes: [(&[u8], i32); N],
 ) -> Result<[i32; N], String> {
     let mut values = attributes.map(|(_, default)| default);
-    for attr in tag.attributes() {
+    for attr in tag.attributes().with_checks(false) {
         let attr = attr.map_err(|error| error.to_string())?;
         if let Some(index) = attributes
             .iter()
@@ -105,7 +105,7 @@ fn header(root: &BytesStart<'_>) -> Result<Header, String> {
     if randomized != 0 {
         return Err("Randomized GaleX200 tiles are unsupported".into());
     }
-    if bits != 24 {
+    if !matches!(bits, 4 | 8 | 24) {
         return Err(format!("Unsupported GaleX200 pixel depth {bits}"));
     }
     let compression = match compression {
@@ -157,7 +157,8 @@ pub(super) fn decode_frame(mut input: Reader<'_>, index: u32) -> Result<GalImage
     };
     // The LiveMaker writer can emit two Count attributes on Frame.
     for frame_index in 0..header.frames {
-        start(&mut xml, "Frame")?;
+        let frame_tag = start(&mut xml, "Frame")?;
+        let [frame_key] = numbers(&frame_tag, [(b"TransColor", -1)])?;
         let layers = start(&mut xml, "Layers")?;
         let [layer_count, frame_width, frame_height, frame_bits] = numbers(
             &layers,
@@ -174,14 +175,31 @@ pub(super) fn decode_frame(mut input: Reader<'_>, index: u32) -> Result<GalImage
         if (frame_width, frame_height, frame_bits) != (width as i32, height as i32, bits as i32) {
             return Err("GaleX200 frame dimensions or pixel depth differ from the canvas".into());
         }
+        let mut palette = Vec::new();
+        let mut pending_layer = None;
+        if bits <= 8 {
+            match next_tag(&mut xml)? {
+                Event::Start(tag) if tag.name().as_ref() == b"RGB" => {
+                    palette = read_palette(&mut xml, 1 << bits)?;
+                }
+                Event::Empty(tag) if tag.name().as_ref() == b"Layer" => {
+                    palette.resize(4 << bits, 0);
+                    pending_layer = Some(tag);
+                }
+                _ => return Err("Expected RGB palette or Layer in GaleX200 metadata".into()),
+            }
+        }
         let target = frame_index == index;
         let mut rgba = target
             .then(|| pixel_count(width, height).map(|pixels| vec![0; pixels * 4]))
             .transpose()?;
         for _ in 0..layer_count {
-            let tag = match next_tag(&mut xml)? {
-                Event::Empty(tag) if tag.name().as_ref() == b"Layer" => tag,
-                _ => return Err("Expected Layer in GaleX200 metadata".into()),
+            let tag = match pending_layer.take() {
+                Some(tag) => tag,
+                None => match next_tag(&mut xml)? {
+                    Event::Empty(tag) if tag.name().as_ref() == b"Layer" => tag,
+                    _ => return Err("Expected Layer in GaleX200 metadata".into()),
+                },
             };
             let [left, top, visible, key, opacity, alpha_enabled] = numbers(
                 &tag,
@@ -194,6 +212,7 @@ pub(super) fn decode_frame(mut input: Reader<'_>, index: u32) -> Result<GalImage
                     (b"AlphaOn", 0),
                 ],
             )?;
+            let effective_key = if key == -1 { frame_key } else { key };
             let pixels = input.field()?;
             let alpha = input.field()?;
             if let (true, Some(rgba), true) = (target, rgba.as_mut(), visible != 0) {
@@ -201,7 +220,7 @@ pub(super) fn decode_frame(mut input: Reader<'_>, index: u32) -> Result<GalImage
                     left,
                     top,
                     visible: true,
-                    key: key as u32,
+                    key: effective_key as u32,
                     opacity: u8::try_from(opacity).map_err(|_| "Invalid GaleX200 layer opacity")?,
                     pixels,
                     alpha: if alpha_enabled != 0 { alpha } else { &[] },
@@ -230,7 +249,7 @@ pub(super) fn decode_frame(mut input: Reader<'_>, index: u32) -> Result<GalImage
                 paint_layer(
                     plane,
                     header.compression,
-                    &[],
+                    &palette,
                     &layer,
                     &colors,
                     alpha_raster.as_deref(),
@@ -256,4 +275,33 @@ pub(super) fn decode_frame(mut input: Reader<'_>, index: u32) -> Result<GalImage
         }
     }
     Err("GaleX200 frame table is empty".into())
+}
+
+fn read_palette(xml: &mut XmlReader<&[u8]>, entries: usize) -> Result<Vec<u8>, String> {
+    let mut hex = String::new();
+    loop {
+        match xml.read_event().map_err(|error| error.to_string())? {
+            Event::Text(text) => {
+                let value = std::str::from_utf8(text.as_ref())
+                    .map_err(|_| "Invalid GaleX200 RGB palette text")?;
+                hex.push_str(value.trim());
+            }
+            Event::End(tag) if tag.name().as_ref() == b"RGB" => break,
+            _ => return Err("Unexpected content in GaleX200 RGB palette".into()),
+        }
+    }
+    let mut palette = vec![0u8; entries * 4];
+    let bytes = hex.as_bytes();
+    let count = (bytes.len() / 6).min(entries);
+    for index in 0..count {
+        let slice = &hex[index * 6..index * 6 + 6];
+        let r = u8::from_str_radix(&slice[0..2], 16)
+            .map_err(|_| "Invalid GaleX200 RGB palette entry")?;
+        let g = u8::from_str_radix(&slice[2..4], 16)
+            .map_err(|_| "Invalid GaleX200 RGB palette entry")?;
+        let b = u8::from_str_radix(&slice[4..6], 16)
+            .map_err(|_| "Invalid GaleX200 RGB palette entry")?;
+        palette[index * 4..index * 4 + 4].copy_from_slice(&[b, g, r, 0]);
+    }
+    Ok(palette)
 }

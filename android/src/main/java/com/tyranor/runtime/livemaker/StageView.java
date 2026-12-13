@@ -702,9 +702,11 @@ final class StageView extends ImageView {
                     }
                 } else if (!item.isNull("source")) {
                     String member = item.optString("source");
-                    int frames = Math.max(1, Math.min(FRAME_LIMIT, item.optInt("frames", 1)));
+                    boolean fixedFrame = item.has("frame");
+                    int frames = fixedFrame ? 1
+                            : Math.max(1, Math.min(FRAME_LIMIT, item.optInt("frames", 1)));
                     int selected = Math.max(0, item.optInt("frame", 0));
-                    Artwork first = loadArtwork(folder, member, 0, cache);
+                    Artwork first = loadArtwork(folder, member, fixedFrame ? selected : 0, cache);
                     if (first == null || opacity <= 0) continue;
                     Bitmap[] bitmaps = new Bitmap[frames];
                     bitmaps[0] = first.bitmap;
@@ -725,7 +727,7 @@ final class StageView extends ImageView {
                     int index = item.optInt("index", -1);
                     images.add(new Picture(bitmaps, left, top, first.width, first.height,
                             index >= 0 && index < options ? index : -1, Color.WHITE, opacity, clip,
-                            Math.min(selected, frames - 1)));
+                            fixedFrame ? 0 : Math.min(selected, frames - 1)));
                 }
             }
         }
