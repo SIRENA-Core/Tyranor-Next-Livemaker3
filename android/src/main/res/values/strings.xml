@@ -30,7 +30,7 @@
     <string name="native_save_unavailable">No gameplay position to store for the original save slot.</string>
     <string name="native_save_failed">Could not write the original save slot.</string>
     <string name="native_load_unavailable">Could not load this original save slot.</string>
-    <string name="native_import">原生存档导入（调试）</string>
+    <string name="native_import">Import save.dat</string>
     <string name="native_import_missing">No native save.dat found in the game folder.</string>
     <string name="native_import_choose">Choose save.dat</string>
     <string name="native_import_slot">Slot %1$d · %2$s</string>

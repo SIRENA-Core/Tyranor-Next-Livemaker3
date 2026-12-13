@@ -41,8 +41,9 @@ import org.json.JSONTokener;
  */
 final class CheckpointStore {
     static final int SLOTS = 3;
-    static final int FORMAT = 3;
-    private static final int MAX_FILE_BYTES = InputHistory.MAX_BYTES + 1024;
+    static final int FORMAT = 4;
+    private static final int LEGACY_MAX_FILE_BYTES = InputHistory.MAX_BYTES + 1024;
+    private static final int MAX_FILE_BYTES = 8 * 1024 * 1024;
     private static final int MAX_TIMED_INDEX = 1_000_000;
     private final File game;
     private final Path directory;
@@ -56,12 +57,14 @@ final class CheckpointStore {
 
     static final class Checkpoint {
         final InputHistory inputs;
+        final byte[] snapshot;
         final String sceneHash;
         final int version;
         final int timedIndex;
 
-        Checkpoint(InputHistory inputs, String sceneHash, int version, int timedIndex) {
+        Checkpoint(InputHistory inputs, byte[] snapshot, String sceneHash, int version, int timedIndex) {
             this.inputs = inputs;
+            this.snapshot = snapshot;
             this.sceneHash = sceneHash;
             this.version = version;
             this.timedIndex = timedIndex;
@@ -69,6 +72,10 @@ final class CheckpointStore {
 
         boolean legacy() {
             return version == 1;
+        }
+
+        boolean isSnapshot() {
+            return snapshot != null;
         }
     }
 
@@ -103,6 +110,35 @@ final class CheckpointStore {
         return dates;
     }
 
+    void saveSnapshot(int slot, byte[] snapshotJson, String sceneHash, int timedIndex)
+            throws IOException, JSONException {
+        if (timedIndex < 0 || timedIndex > MAX_TIMED_INDEX) {
+            throw new IOException("Invalid timed frame index");
+        }
+        if (sceneHash == null || !sceneHash.matches("[0-9a-f]{64}")) {
+            throw new IOException("Invalid scene hash");
+        }
+        if (snapshotJson == null || snapshotJson.length < 2
+                || snapshotJson[0] != '{' || snapshotJson[snapshotJson.length - 1] != '}') {
+            throw new IOException("Invalid VM snapshot");
+        }
+        JSONObject header = new JSONObject();
+        header.put("version", FORMAT);
+        header.put("archive", archiveHash());
+        header.put("scene", sceneHash);
+        header.put("timed_index", timedIndex);
+        String prefix = header.toString();
+        byte[] head = (prefix.substring(0, prefix.length() - 1) + ",\"snapshot\":")
+                .getBytes(StandardCharsets.UTF_8);
+        int totalLength = head.length + snapshotJson.length + 1;
+        if (totalLength > MAX_FILE_BYTES) throw new IOException("Oversized checkpoint");
+        ByteArrayOutputStream out = new ByteArrayOutputStream(totalLength);
+        out.write(head);
+        out.write(snapshotJson);
+        out.write('}');
+        writeAtomic(slot, out.toByteArray());
+    }
+
     void save(int slot, InputHistory inputs, String sceneHash, int timedIndex)
             throws IOException, JSONException {
         if (timedIndex < 0 || timedIndex > MAX_TIMED_INDEX) {
@@ -112,15 +148,19 @@ final class CheckpointStore {
             throw new IOException("Invalid scene hash");
         }
         JSONObject json = new JSONObject();
-        json.put("version", FORMAT);
+        json.put("version", 3);
         json.put("archive", archiveHash());
         json.put("scene", sceneHash);
         json.put("inputs", inputs.toJson());
         json.put("timed_index", timedIndex);
         byte[] data = json.toString().getBytes(StandardCharsets.UTF_8);
-        // Reads already cap at MAX_FILE_BYTES; reject an oversized write before touching disk
+        // Reads already cap at LEGACY_MAX_FILE_BYTES; reject an oversized write before touching disk
         // so a checkpoint can never become unreadable by its own writer.
-        if (data.length > MAX_FILE_BYTES) throw new IOException("Oversized checkpoint");
+        if (data.length > LEGACY_MAX_FILE_BYTES) throw new IOException("Oversized checkpoint");
+        writeAtomic(slot, data);
+    }
+
+    private void writeAtomic(int slot, byte[] data) throws IOException {
         if (!directoryExists()) {
             try {
                 Files.createDirectory(directory);
@@ -148,7 +188,7 @@ final class CheckpointStore {
         if (!directoryExists()) throw new IOException("Missing checkpoint directory");
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (InputStream in = Files.newInputStream(path(slot), LinkOption.NOFOLLOW_LINKS)) {
-            byte[] block = new byte[1024];
+            byte[] block = new byte[8192];
             for (int n; (n = in.read(block)) != -1;) {
                 if (n > MAX_FILE_BYTES - bytes.size()) throw new IOException("Oversized checkpoint");
                 bytes.write(block, 0, n);
@@ -167,6 +207,8 @@ final class CheckpointStore {
             version = 1;
         } else if (Integer.valueOf(2).equals(versionValue)) {
             version = 2;
+        } else if (Integer.valueOf(3).equals(versionValue)) {
+            version = 3;
         } else if (Integer.valueOf(FORMAT).equals(versionValue)) {
             version = FORMAT;
         } else {
@@ -174,9 +216,8 @@ final class CheckpointStore {
         }
         Object archive = json.opt("archive");
         Object scene = json.opt("scene");
-        JSONArray actions = json.optJSONArray("inputs");
         int timedIndex = 0;
-        if (version >= FORMAT) {
+        if (version >= 3) {
             if (json.length() != 5) throw new IOException("Invalid checkpoint members");
             Object timed = json.opt("timed_index");
             if (!(timed instanceof Integer) || (Integer) timed < 0
@@ -188,13 +229,23 @@ final class CheckpointStore {
             throw new IOException("Invalid checkpoint members");
         }
         if (!(archive instanceof String) || !(scene instanceof String)
-                || !((String) scene).matches("[0-9a-f]{64}") || actions == null) {
+                || !((String) scene).matches("[0-9a-f]{64}")) {
             throw new IOException("Invalid checkpoint members");
         }
-        // Version 1 stored bare integer actions; versions 2 and 3 may also carry text input.
+        if (version == FORMAT) {
+            JSONObject snapshot = json.optJSONObject("snapshot");
+            if (snapshot == null) throw new IOException("Invalid checkpoint snapshot");
+            if (!archiveHash().equals(archive)) throw new IOException("Archive has changed");
+            return new Checkpoint(null, snapshot.toString().getBytes(StandardCharsets.UTF_8),
+                    (String) scene, version, timedIndex);
+        }
+        if (bytes.size() > LEGACY_MAX_FILE_BYTES) throw new IOException("Oversized checkpoint");
+        JSONArray actions = json.optJSONArray("inputs");
+        if (actions == null) throw new IOException("Invalid checkpoint members");
+        // Version 1 stored bare integer actions; versions 2 and 3 may also carry text/slider input.
         InputHistory history = InputHistory.decode(actions, version == 1);
         if (!archiveHash().equals(archive)) throw new IOException("Archive has changed");
-        return new Checkpoint(history, (String) scene, version, timedIndex);
+        return new Checkpoint(history, null, (String) scene, version, timedIndex);
     }
 
     /**

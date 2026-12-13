@@ -10,6 +10,14 @@ final class NativeScene {
     // Folder and member names use standard UTF-8, including non-BMP characters.
     // UTF-8 JSON array of dialogue advances, choices, and text form actions.
     static native byte[] evaluate(byte[] folder, byte[] history);
+    // Returns the active cached scene when unchanged, or opens a fresh session.
+    static native byte[] currentScene(byte[] folder);
+    // Advances the active session by a single JSON-encoded Input action (no 4096-step cap).
+    static native byte[] step(byte[] folder, byte[] input);
+    // Serializes the active VM runtime state (or a GameSave resume-target snapshot when saveSlot >= 0).
+    static native byte[] snapshot(int saveSlot);
+    // Restores a serialized VmSnapshot as the active session and returns its Scene JSON.
+    static native byte[] restoreSnapshot(byte[] folder, byte[] snapshot);
     static native void clearSession();
     static native byte[] asset(byte[] folder, byte[] member);
     // Packed ARGB pixels after the width and height.

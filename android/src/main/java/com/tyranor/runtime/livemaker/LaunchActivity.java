@@ -67,6 +67,8 @@ public final class LaunchActivity extends Activity {
     private static final String EXTRA = "com.tyranor.runtime.extra.";
     private static final String LEGACY_HISTORY = "history";
     private static final String HISTORY = "input_history";
+    private static final String SESSION_ACTIVE = "session_active";
+    private static final String STEP_COUNT = "step_count";
     private static final String DRAFT = "input_draft";
     private static final String TIMED_INDEX = "timed_index";
     private static final String TIMED_REMAINING = "timed_remaining";
@@ -79,8 +81,6 @@ public final class LaunchActivity extends Activity {
     private static final String PREFERRED_FONT = "msgothicm_0.ttf";
     /** A game font is a few MB; anything far larger is unrelated data, not a text typeface. */
     private static final long FONT_SIZE_LIMIT = 64L * 1024 * 1024;
-    /** Default chart target for the debug native-save import menu (ノズ村 map). */
-    private static final String DEFAULT_NATIVE_TARGET = "00000FDC.lsb:7";
     /**
      * Process-wide single-entry cache so relaunching the same game does not re-parse its font.
      * Only touched from the UI thread (the scene content is decoded on the worker afterwards).
@@ -99,13 +99,16 @@ public final class LaunchActivity extends Activity {
     private CheckpointStore checkpoints;
     private NativeSaveStore nativeSaves;
     private String launchTitle;
-    private InputHistory history = InputHistory.EMPTY;
+    private boolean restoreActiveSession;
+    private InputHistory legacyRestoreHistory;
+    private int stepCount;
     /**
-     * Position of the last normal gameplay scene shown to the player. The
+     * Snapshot of the last normal gameplay scene shown to the player. The
      * original save UI runs as its own scene, so a {@code GameSave} request
-     * attached to that scene must store this earlier position instead.
+     * without an explicit {@code page}/{@code label} stores this earlier
+     * position instead.
      */
-    private InputHistory baselineHistory;
+    private byte[] baselineSnapshot;
     private String baselineSceneHash;
     private SceneAssets sceneAssets;
     private Scene playing;
@@ -126,8 +129,6 @@ public final class LaunchActivity extends Activity {
     private ScrollView scroll;
     private LinearLayout panel;
     private boolean loading;
-    /** True after a native save import; enables the choice tap-target debug log. */
-    private boolean nativeImportActive;
 
     @Override
     public void onCreate(Bundle state) {
@@ -146,7 +147,8 @@ public final class LaunchActivity extends Activity {
 
     @Override
     protected void onSaveInstanceState(Bundle state) {
-        state.putByteArray(HISTORY, history.bytes());
+        state.putBoolean(SESSION_ACTIVE, currentScene != null || stepCount > 0);
+        state.putInt(STEP_COUNT, stepCount);
         Bundle draft = inputEditors == null ? restoredDraft : saveTextDraft();
         if (draft != null) state.putBundle(DRAFT, draft);
         state.putInt(TIMED_INDEX, timedIndex);
@@ -217,13 +219,17 @@ public final class LaunchActivity extends Activity {
         nativeSaves = null;
         clearBaseline();
         sceneAssets = new SceneAssets();
-        history = InputHistory.EMPTY;
+        restoreActiveSession = false;
+        legacyRestoreHistory = null;
+        stepCount = 0;
         if (state != null) {
+            restoreActiveSession = state.getBoolean(SESSION_ACTIVE, false);
+            stepCount = Math.max(0, state.getInt(STEP_COUNT, 0));
             try {
                 byte[] restored = state.getByteArray(HISTORY);
                 int[] legacy = state.getIntArray(LEGACY_HISTORY);
-                if (restored != null) history = InputHistory.restore(restored);
-                else if (legacy != null) history = InputHistory.fromLegacy(legacy);
+                if (restored != null) legacyRestoreHistory = InputHistory.restore(restored);
+                else if (legacy != null) legacyRestoreHistory = InputHistory.fromLegacy(legacy);
                 restoredDraft = state.getBundle(DRAFT);
             } catch (JSONException error) {
                 Log.w(TAG, "Unable to restore previous activity state", error);
@@ -287,7 +293,16 @@ public final class LaunchActivity extends Activity {
         // The game font must be in place before loadScene() decodes scene text.
         StageText.setCustomTypeface(externalTypeface(folder));
         showMessage(getString(R.string.loading));
-        loadScene();
+        if (restoreActiveSession) {
+            restoreActiveSession = false;
+            loadCurrentScene();
+        } else if (legacyRestoreHistory != null) {
+            InputHistory replay = legacyRestoreHistory;
+            legacyRestoreHistory = null;
+            loadHistory(replay);
+        } else {
+            loadFreshScene();
+        }
     }
 
     private boolean hasStorageAccess() {
@@ -390,10 +405,27 @@ public final class LaunchActivity extends Activity {
         }
     }
 
-    private void loadScene() {
+    private void loadFreshScene() {
+        runSceneTask(() -> Scene.fromPayload(NativeScene.evaluate(scenePath(), InputHistory.EMPTY.bytes())));
+    }
+
+    private void loadCurrentScene() {
+        runSceneTask(() -> Scene.fromPayload(NativeScene.currentScene(scenePath())));
+    }
+
+    private void loadHistory(InputHistory actions) {
+        runSceneTask(() -> Scene.load(scenePath(), actions));
+    }
+
+    private void stepScene(String singleInputJson) {
+        byte[] input = singleInputJson.getBytes(StandardCharsets.UTF_8);
+        stepCount++;
+        runSceneTask(() -> Scene.fromPayload(NativeScene.step(scenePath(), input)));
+    }
+
+    private void runSceneTask(Callable<Scene> producer) {
         long request = ++generation;
         byte[] path = folder.getPath().getBytes(StandardCharsets.UTF_8);
-        InputHistory actions = history;
         // Resolve fallback text on the UI thread; a failure path may otherwise have to build
         // a message after the allocation that failed.
         String runtimeFailure = getString(R.string.runtime_unavailable);
@@ -404,8 +436,9 @@ public final class LaunchActivity extends Activity {
             Scene scene = null;
             String failure = sceneFailure;
             try {
-                scene = Scene.load(path, actions);
+                scene = producer.call();
                 if (scene != null && scene.error == null) {
+                    captureSnapshotsOnWorker(scene);
                     renderBackCaptures(path, scene);
                 }
             } catch (LinkageError error) {
@@ -424,6 +457,38 @@ public final class LaunchActivity extends Activity {
                 main.post(() -> failLoad(request, message));
             }
         });
+    }
+
+    /**
+     * Captures VM snapshots on the single worker thread immediately after a
+     * scene is produced, before any later input can mutate the live VM.
+     */
+    private static void captureSnapshotsOnWorker(Scene scene) {
+        if (scene == null || scene.error != null) return;
+        try {
+            if (gameplayScene(scene)) {
+                scene.baselineSnapshot = validSnapshot(NativeScene.snapshot(-1));
+            }
+            for (SaveRequest request : scene.saveRequests) {
+                if (request.hasResumeTarget) {
+                    request.snapshot = validSnapshot(NativeScene.snapshot(request.slot));
+                } else if (scene.currentSnapshot == null) {
+                    scene.currentSnapshot = validSnapshot(NativeScene.snapshot(-1));
+                }
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "Unable to capture VM snapshot", error);
+        }
+    }
+
+    /** Returns {@code raw} when it is a valid serialized VmSnapshot JSON object, else null. */
+    private static byte[] validSnapshot(byte[] raw) {
+        if (raw == null || raw.length < 2 || raw[0] != '{' || raw[raw.length - 1] != '}') {
+            return null;
+        }
+        String head = new String(raw, 0, Math.min(raw.length, 32), StandardCharsets.UTF_8);
+        if (head.startsWith("{\"error\":")) return null;
+        return raw;
     }
 
     private void applyScene(long request, byte[] path, Scene result, String failure) {
@@ -546,9 +611,22 @@ public final class LaunchActivity extends Activity {
                 VirtualAssets.copy("mem:__savescr.gal", thumbnail);
             }
             NativeSaveStore store = nativeSaveStore();
-            InputHistory actions = baselineHistory;
-            String identity = baselineSceneHash;
-            if (store == null || actions == null || identity == null) {
+            final byte[] snapshot;
+            final String identity;
+            if (request.hasResumeTarget && request.snapshot != null) {
+                snapshot = request.snapshot;
+                identity = "";
+            } else if (baselineSnapshot != null && baselineSceneHash != null) {
+                snapshot = baselineSnapshot;
+                identity = baselineSceneHash;
+            } else if (scene.currentSnapshot != null) {
+                snapshot = scene.currentSnapshot;
+                identity = scene.checkpointIdentity(0);
+            } else {
+                snapshot = null;
+                identity = null;
+            }
+            if (store == null || snapshot == null || identity == null) {
                 Log.w(TAG, "Original save slot " + request.slot
                         + " has no gameplay position to store");
                 Toast.makeText(this, R.string.native_save_unavailable, Toast.LENGTH_SHORT).show();
@@ -557,7 +635,7 @@ public final class LaunchActivity extends Activity {
             try {
                 worker.execute(() -> {
                     try {
-                        store.save(request.slot, request.caption, actions, identity, 0);
+                        store.saveSnapshot(request.slot, request.caption, snapshot, identity, 0);
                         Log.i(TAG, "Original save slot " + request.slot + " written");
                     } catch (Throwable error) {
                         Log.w(TAG, "Unable to write original save slot " + request.slot, error);
@@ -576,7 +654,7 @@ public final class LaunchActivity extends Activity {
     }
 
     /**
-     * Replaces the current position with an original save slot. The replay and the
+     * Replaces the current position with an original save slot. The restore and
      * destination frame are decoded on the worker before the live scene changes; on
      * any failure the evaluated scene is shown normally plus a toast, so the game is
      * never left in a half-advanced state.
@@ -597,21 +675,24 @@ public final class LaunchActivity extends Activity {
             NativeLoad loaded = null;
             try {
                 NativeSaveStore.Slot save = store.read(slot);
-                Scene replay = Scene.load(path, save.inputs);
+                Scene replay = save.isSnapshot()
+                        ? Scene.fromPayload(NativeScene.restoreSnapshot(path, save.snapshot))
+                        : Scene.load(path, save.inputs);
                 if (replay.error != null) {
-                    throw new IOException("Stored position could not be replayed");
+                    throw new IOException("Stored position could not be restored");
                 }
-                // The saved identity is the first frame of the baseline scene; the
-                // replay must reproduce exactly that position.
-                if (!replay.checkpointIdentity(0).equals(save.sceneHash)) {
-                    throw new IOException("Stored position could not be replayed");
+                if (!save.sceneHash.isEmpty()
+                        && !replay.checkpointIdentity(0).equals(save.sceneHash)) {
+                    throw new IOException("Stored position could not be verified");
                 }
+                captureSnapshotsOnWorker(replay);
+                renderBackCaptures(path, replay);
                 StageView.Content stage = replay.timedFrames.length > 0 ? null
                         : StageView.Content.load(path, replay.finalFrame.properties,
                                 replay.finalFrame.backgroundPath, replay.width, replay.height,
                                 replay.stageOptions(),
                                 assets.forRevision(replay.archiveRevision));
-                loaded = new NativeLoad(replay, stage, save.inputs);
+                loaded = new NativeLoad(replay, stage);
             } catch (Throwable error) {
                 Log.w(TAG, "Unable to load original save slot " + slot, error);
             }
@@ -642,7 +723,6 @@ public final class LaunchActivity extends Activity {
         clearTextInput();
         resetSceneAudio(true);
         clearBaseline();
-        history = loaded.inputs;
         setHeader(loaded.scene.title.isEmpty() ? launchTitle : loaded.scene.title);
         if (loaded.scene.timedFrames.length > 0) {
             // Replay the destination scene's timed sequence instead of skipping it.
@@ -658,28 +738,27 @@ public final class LaunchActivity extends Activity {
     private static final class NativeLoad {
         final Scene scene;
         final StageView.Content stage;
-        final InputHistory inputs;
 
-        NativeLoad(Scene scene, StageView.Content stage, InputHistory inputs) {
+        NativeLoad(Scene scene, StageView.Content stage) {
             this.scene = scene;
             this.stage = stage;
-            this.inputs = inputs;
         }
     }
 
     /**
-     * Remembers the last normal gameplay scene so a later {@code GameSave} can store
-     * the position the player was actually looking at, not the save menu's scene.
-     * The identity is the first frame of that scene: loading replays its timed
-     * sequence from the start.
+     * Remembers the last normal gameplay scene so a later {@code GameSave} without
+     * an explicit resume target can store the position the player was looking at,
+     * not the save menu's scene.
      */
     private void recordBaseline(Scene scene) {
-        baselineHistory = history;
-        baselineSceneHash = scene.checkpointIdentity(0);
+        if (scene.baselineSnapshot != null) {
+            baselineSnapshot = scene.baselineSnapshot;
+            baselineSceneHash = scene.checkpointIdentity(0);
+        }
     }
 
     private void clearBaseline() {
-        baselineHistory = null;
+        baselineSnapshot = null;
         baselineSceneHash = null;
     }
 
@@ -796,40 +875,38 @@ public final class LaunchActivity extends Activity {
 
     private void advance(int action) {
         if (loading || checkpointBusy || currentScene == null || currentScene.textInput != null) return;
-        try {
-            acceptInput(history.append(action));
-        } catch (JSONException tooLong) {
-            showHistoryLimit();
-        }
+        if (action < -1) return;
+        acceptStep(Integer.toString(action));
     }
 
     private void slide(String name, int value) {
         if (loading || checkpointBusy || currentScene == null || currentScene.textInput != null) return;
+        if (name == null || name.isEmpty() || !InputHistory.validField(name)) return;
         try {
-            acceptInput(history.slider(name, value));
-        } catch (JSONException tooLong) {
-            showHistoryLimit();
+            acceptStep(new JSONObject().put("slider", name).put("value", value).toString());
+        } catch (JSONException invalid) {
+            Log.w(TAG, "Unable to encode slider input", invalid);
         }
     }
 
-    private void acceptInput(InputHistory updated) {
+    private void acceptStep(String singleInputJson) {
         clearTextInput();
-        history = updated;
         timedIndex = 0;
         timedRemaining = -1;
-        loadScene();
-    }
-
-    private void showHistoryLimit() {
-        Toast.makeText(this, R.string.input_history_limit, Toast.LENGTH_LONG).show();
+        stepScene(singleInputJson);
     }
 
     private void restart() {
         if (loading || checkpointBusy) {
             return;
         }
+        clearTextInput();
         resetSceneAudio(false);
-        acceptInput(InputHistory.EMPTY);
+        clearBaseline();
+        stepCount = 0;
+        timedIndex = 0;
+        timedRemaining = -1;
+        loadFreshScene();
     }
 
     private void showScene(Scene scene, StageView.Content stage) {
@@ -841,7 +918,7 @@ public final class LaunchActivity extends Activity {
             clearTextInput();
             resetSceneAudio(false);
             showMessage(scene.error);
-            if (history.size > 0) {
+            if (stepCount > 0) {
                 addAction(getString(R.string.restart), this::restart);
             }
             return;
@@ -874,7 +951,6 @@ public final class LaunchActivity extends Activity {
         panel.removeAllViews();
         scroll.setVisibility(View.GONE);
         artwork.show(stage, canAdvance, baseEligible);
-        if (nativeImportActive) artwork.logChoices();
         if (stage.missingBackground && !Objects.equals(missingArtwork, frame.backgroundPath)) {
             missingArtwork = frame.backgroundPath;
             Toast.makeText(this, getString(R.string.background_unavailable, frame.backgroundPath),
@@ -985,9 +1061,15 @@ public final class LaunchActivity extends Activity {
             }
         }
         try {
-            acceptInput(cancel ? history.cancel() : history.submit(values));
-        } catch (JSONException tooLong) {
-            showHistoryLimit();
+            if (cancel) {
+                acceptStep("{\"cancel\":true}");
+            } else {
+                JSONArray fields = new JSONArray();
+                for (String value : values) fields.put(value);
+                acceptStep(new JSONObject().put("text", fields).toString());
+            }
+        } catch (JSONException invalid) {
+            Log.w(TAG, "Unable to encode text input", invalid);
         }
     }
 
@@ -1112,17 +1194,20 @@ public final class LaunchActivity extends Activity {
     }
 
     /**
-     * Debug-only entry point: imports a native (original engine) {@code save.dat}
-     * slot and continues the game from a chosen chart. The normal launch, save
-     * and load paths are untouched; failures only log and toast.
+     * Imports a native (original Windows engine) {@code save.dat} slot and
+     * automatically resumes at its decoded chart/line. The imported state is
+     * immediately snapshotted so the player can keep playing and save via either
+     * the module save menu or the game's own save menu.
      */
     private void importNativeSave() {
         if (folder == null || loading || checkpointBusy) return;
         final List<File> saves = new ArrayList<>();
-        File direct = new File(folder, "save.dat");
-        File backup = new File(folder, "全CG存档/save.dat");
-        if (direct.isFile()) saves.add(direct);
-        if (backup.isFile() && !backup.equals(direct)) saves.add(backup);
+        File direct = findChildIgnoreCase(folder, "save.dat");
+        File backupDir = findChildIgnoreCase(folder, "全CG存档");
+        File backup = backupDir != null && backupDir.isDirectory()
+                ? findChildIgnoreCase(backupDir, "save.dat") : null;
+        if (direct != null && direct.isFile()) saves.add(direct);
+        if (backup != null && backup.isFile() && !backup.equals(direct)) saves.add(backup);
         if (saves.isEmpty()) {
             Log.w(TAG, "No native save.dat in " + folder);
             Toast.makeText(this, R.string.native_import_missing, Toast.LENGTH_LONG).show();
@@ -1137,6 +1222,17 @@ public final class LaunchActivity extends Activity {
         new AlertDialog.Builder(this).setTitle(R.string.native_import_choose)
                 .setItems(labels, (dialog, index) -> inspectNativeSave(saves.get(index)))
                 .setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    private static File findChildIgnoreCase(File directory, String target) {
+        File[] children = directory == null ? null : directory.listFiles();
+        if (children == null) return null;
+        for (File child : children) {
+            if (child != null && child.getName().equalsIgnoreCase(target)) {
+                return child;
+            }
+        }
+        return null;
     }
 
     /** Decodes the slot captions off the UI thread, then shows the slot list. */
@@ -1199,38 +1295,13 @@ public final class LaunchActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle(getString(R.string.native_import) + " · " + save.getName())
                 .setItems(labels,
-                        (dialog, position) -> promptNativeTarget(save, numbers[order[position]]))
-                .setNegativeButton(android.R.string.cancel, null).show();
-    }
-
-    private void promptNativeTarget(File save, int slot) {
-        if (folder == null || loading || checkpointBusy) return;
-        EditText target = new EditText(this);
-        target.setSingleLine();
-        target.setText(DEFAULT_NATIVE_TARGET);
-        target.setSelection(target.length());
-        target.setRawInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        FrameLayout frame = new FrameLayout(this);
-        frame.setPadding(dp(20), dp(8), dp(20), 0);
-        frame.addView(target, new FrameLayout.LayoutParams(-1, -2));
-        new AlertDialog.Builder(this)
-                .setTitle(getString(R.string.native_import_target) + " · " + slot)
-                .setView(frame)
-                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
-                    String script = target.getText().toString().trim();
-                    if (script.isEmpty()) {
-                        Toast.makeText(this, R.string.native_import_failed, Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    startNativeImport(save, slot, script);
-                })
+                        (dialog, position) -> startNativeImport(save, numbers[order[position]], ""))
                 .setNegativeButton(android.R.string.cancel, null).show();
     }
 
     /**
-     * Runs the native import on the worker, then displays the returned scene
-     * through the same pipeline as evaluate: {@code Scene.fromPayload} and
-     * {@link #displayScene}. Later taps replay from the imported position.
+     * Runs the native import on the worker, captures its VM snapshot so later
+     * saves persist the imported state, and displays the returned scene.
      */
     private void startNativeImport(File save, int slot, String script) {
         if (folder == null || isFinishing()) return;
@@ -1246,6 +1317,10 @@ public final class LaunchActivity extends Activity {
             Scene imported = null;
             try {
                 imported = Scene.fromPayload(NativeScene.jumpSave(folderPath, savePath, slot, target));
+                if (imported != null && imported.error == null) {
+                    captureSnapshotsOnWorker(imported);
+                    renderBackCaptures(folderPath, imported);
+                }
             } catch (Throwable error) {
                 Log.w(TAG, "Unable to import native save slot " + slot, error);
             }
@@ -1273,10 +1348,7 @@ public final class LaunchActivity extends Activity {
             clearTextInput();
             resetSceneAudio(true);
             clearBaseline();
-            // The native side made the imported position the empty-history
-            // origin, so later taps replay from it through the normal path.
-            history = InputHistory.EMPTY;
-            nativeImportActive = true;
+            stepCount = 1;
             timedIndex = 0;
             timedRemaining = -1;
             Toast.makeText(this, getString(R.string.native_import_loaded, slot), Toast.LENGTH_SHORT).show();
@@ -1352,11 +1424,13 @@ public final class LaunchActivity extends Activity {
 
     private void saveSlot(CheckpointStore store, int slot) {
         if (currentScene == null) return;
-        InputHistory actions = history;
         Scene scene = currentScene;
         int resume = resumeTimedIndex(scene);
+        String identity = scene.checkpointIdentity(resume);
         checkpointTask(() -> {
-            store.save(slot, actions, scene.checkpointIdentity(resume), resume);
+            byte[] snapshot = validSnapshot(NativeScene.snapshot(-1));
+            if (snapshot == null) throw new IOException("Unable to snapshot active session");
+            store.saveSnapshot(slot, snapshot, identity, resume);
             return () -> Toast.makeText(this, getString(R.string.slot_saved, slot), Toast.LENGTH_SHORT).show();
         });
     }
@@ -1366,18 +1440,22 @@ public final class LaunchActivity extends Activity {
         SceneAssets assets = sceneAssets;
         checkpointTask(() -> {
             CheckpointStore.Checkpoint cp = store.read(slot);
-            Scene result = Scene.load(path, cp.inputs);
-            if (result.error != null) throw new IOException("Stored position could not be replayed");
-            // Format 3 hashes the timed index and the complete rendered frame; older formats
+            Scene result = cp.isSnapshot()
+                    ? Scene.fromPayload(NativeScene.restoreSnapshot(path, cp.snapshot))
+                    : Scene.load(path, cp.inputs);
+            if (result.error != null) throw new IOException("Stored position could not be restored");
+            // Formats 3 and 4 hash the timed index and complete rendered frame; older formats
             // are verified with the weaker identity they were written with.
-            String identity = cp.version >= CheckpointStore.FORMAT
+            String identity = cp.version >= 3
                     ? result.checkpointIdentity(cp.timedIndex)
                     : result.checkpointIdentity(cp.legacy());
             if (!identity.equals(cp.sceneHash)) {
-                throw new IOException("Stored position could not be replayed");
+                throw new IOException("Stored position could not be verified");
             }
+            captureSnapshotsOnWorker(result);
+            renderBackCaptures(path, result);
             int resume = Math.min(cp.timedIndex, result.timedFrames.length);
-            // Decode the destination before changing the live scene or its input history.
+            // Decode the destination before changing the live scene.
             StageView.Content stage = resume < result.timedFrames.length ? null
                     : StageView.Content.load(path, result.finalFrame.properties,
                             result.finalFrame.backgroundPath, result.width, result.height,
@@ -1386,7 +1464,8 @@ public final class LaunchActivity extends Activity {
                 cancelPending();
                 clearTextInput();
                 resetSceneAudio(true);
-                history = cp.inputs;
+                clearBaseline();
+                stepCount = 1;
                 setHeader(result.title.isEmpty() ? launchTitle : result.title);
                 if (resume < result.timedFrames.length) {
                     beginTimedPlayback(result, resume);
@@ -1545,6 +1624,10 @@ public final class LaunchActivity extends Activity {
         final LoadRequest[] loadRequests;
         /** Parsed scene payload without host-only fields, used for identity hashing. */
         final JSONObject source;
+        /** VM snapshot captured on the worker when this scene is a gameplay baseline. */
+        byte[] baselineSnapshot;
+        /** Fallback VM snapshot captured on the worker when GameSave needs one. */
+        byte[] currentSnapshot;
 
         Scene(String title, String[] choices, boolean finished, int width, int height,
                 Frame finalFrame, Frame[] timedFrames, TextInput textInput, String archiveRevision,
@@ -1703,14 +1786,21 @@ public final class LaunchActivity extends Activity {
         }
     }
 
-    /** Original `GameSave` request: slot number and the caption built by the game script. */
+    /** Original `GameSave` request: slot number, caption and optional resume page/label. */
     private static final class SaveRequest {
         final int slot;
         final String caption;
+        final String page;
+        final int label;
+        final boolean hasResumeTarget;
+        byte[] snapshot;
 
         SaveRequest(JSONObject properties) throws JSONException {
             slot = properties.getInt("slot");
             caption = properties.optString("caption", "");
+            page = properties.optString("page", "");
+            label = properties.optInt("label", 0);
+            hasResumeTarget = !page.isEmpty() || properties.has("label");
         }
     }
 

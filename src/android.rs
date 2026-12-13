@@ -1,4 +1,4 @@
-use crate::{archive::Archive, find_game, replay::ReplayCache, Input};
+use crate::{archive::Archive, find_game, replay::ReplayCache, script::VmSnapshot, Input};
 use jni::objects::{JByteArray, JClass};
 use jni::sys::jbyteArray;
 use jni::JNIEnv;
@@ -8,6 +8,7 @@ use std::{
 };
 
 static REPLAY: Mutex<ReplayCache> = Mutex::new(ReplayCache::new());
+const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 
 fn utf8(env: &JNIEnv, value: &JByteArray) -> Result<String, String> {
     if env.get_array_length(value).map_err(|e| e.to_string())? > 16384 {
@@ -150,6 +151,85 @@ pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_jumpSave(
         }
         let mut replay = REPLAY.lock().map_err(|_| "Unavailable game session")?;
         let (scene, revision) = replay.import_save(&game_path, &save_path, slot, &target)?;
+        scene_bytes(scene, revision)
+    })();
+    let bytes = result.unwrap_or_else(error_bytes);
+    response(&env, &bytes)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_currentScene(
+    env: JNIEnv,
+    _class: JClass,
+    folder: JByteArray,
+) -> jbyteArray {
+    let result = (|| {
+        let path = find_game(Path::new(&utf8(&env, &folder)?))?;
+        let mut replay = REPLAY.lock().map_err(|_| "Unavailable game session")?;
+        let (scene, revision) = replay.current_scene(&path)?;
+        scene_bytes(scene, revision)
+    })();
+    let bytes = result.unwrap_or_else(error_bytes);
+    response(&env, &bytes)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_step(
+    env: JNIEnv,
+    _class: JClass,
+    folder: JByteArray,
+    input: JByteArray,
+) -> jbyteArray {
+    let result = (|| {
+        let count = env.get_array_length(&input).map_err(|e| e.to_string())? as usize;
+        if count > 128 * 1024 {
+            return Err("Input action exceeds 128 KiB".into());
+        }
+        let encoded = env.convert_byte_array(&input).map_err(|e| e.to_string())?;
+        let action: Input = serde_json::from_slice(&encoded).map_err(|e| e.to_string())?;
+        let path = find_game(Path::new(&utf8(&env, &folder)?))?;
+        let mut replay = REPLAY.lock().map_err(|_| "Unavailable game session")?;
+        let (scene, revision) = replay.step(&path, action)?;
+        scene_bytes(scene, revision)
+    })();
+    let bytes = result.unwrap_or_else(error_bytes);
+    response(&env, &bytes)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_snapshot(
+    env: JNIEnv,
+    _class: JClass,
+    save_slot: jni::sys::jint,
+) -> jbyteArray {
+    let result = (|| {
+        let replay = REPLAY.lock().map_err(|_| "Unavailable game session")?;
+        let snap = replay.snapshot((save_slot >= 0).then_some(save_slot))?;
+        serde_json::to_vec(&snap).map_err(|e| e.to_string())
+    })();
+    let bytes = result.unwrap_or_else(error_bytes);
+    response(&env, &bytes)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_restoreSnapshot(
+    env: JNIEnv,
+    _class: JClass,
+    folder: JByteArray,
+    snapshot: JByteArray,
+) -> jbyteArray {
+    let result = (|| {
+        let count = env.get_array_length(&snapshot).map_err(|e| e.to_string())? as usize;
+        if count == 0 || count > MAX_SNAPSHOT_BYTES {
+            return Err("Snapshot size is invalid".into());
+        }
+        let encoded = env
+            .convert_byte_array(&snapshot)
+            .map_err(|e| e.to_string())?;
+        let snap: VmSnapshot = serde_json::from_slice(&encoded).map_err(|e| e.to_string())?;
+        let path = find_game(Path::new(&utf8(&env, &folder)?))?;
+        let mut replay = REPLAY.lock().map_err(|_| "Unavailable game session")?;
+        let (scene, revision) = replay.restore_snapshot(&path, snap)?;
         scene_bytes(scene, revision)
     })();
     let bytes = result.unwrap_or_else(error_bytes);

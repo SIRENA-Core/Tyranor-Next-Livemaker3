@@ -30,7 +30,7 @@
     <string name="native_save_unavailable">没有可写入原作存档槽的游戏进度。</string>
     <string name="native_save_failed">写入原作存档槽失败。</string>
     <string name="native_load_unavailable">无法读取这个原作存档槽。</string>
-    <string name="native_import">原生存档导入（调试）</string>
+    <string name="native_import">导入原生存档</string>
     <string name="native_import_missing">游戏文件夹中未找到原生存档 save.dat。</string>
     <string name="native_import_choose">选择 save.dat</string>
     <string name="native_import_slot">槽 %1$d · %2$s</string>
