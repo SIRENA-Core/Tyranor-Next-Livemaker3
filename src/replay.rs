@@ -3,7 +3,7 @@
 use crate::{
     archive::{self, Archive, Result},
     save::SaveArchive,
-    script::Scene,
+    script::{Scene, VmSnapshot},
     GameSession, Input, MAX_INPUTS,
 };
 use std::fs;
@@ -12,13 +12,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 #[cfg(not(unix))]
 use std::time::SystemTime;
-
-/// Initialization charts that declare the engine's system variables and build
-/// the standard window components before a late field starts. The same charts
-/// are used by the desktop `jump-save` command.
-const INIT_CHARTS: [&str; 2] = ["ゲームメイン.lsb", r"ノベルシステム\■初期化.lsb"];
-/// Map dispatcher chart that selects the field chart from the saved location.
-const MAP_DISPATCHER: &str = "00000E83.lsb";
 
 #[cfg(unix)]
 #[derive(PartialEq, Eq)]
@@ -90,7 +83,9 @@ impl GameFiles {
 
 struct Cached {
     files: GameFiles,
-    history: Vec<Input>,
+    /// `Some(inputs)` while the session matches a replayable input prefix
+    /// (<= `MAX_INPUTS`), or `None` once live stepping exceeds the legacy limit.
+    history: Option<Vec<Input>>,
     session: GameSession,
 }
 
@@ -112,11 +107,11 @@ impl ReplayCache {
 
     /// Starts a session from a decoded native `save.dat` slot and installs it
     /// as the cached one. The imported position becomes the empty-history
-    /// origin, so later [`ReplayCache::evaluate`] calls with the host's
-    /// (initially empty) input history continue interactively from it.
+    /// origin, so later [`ReplayCache::evaluate`] or [`ReplayCache::step`] calls
+    /// continue interactively from it.
     ///
-    /// The chart to start is the map dispatcher when the host passes an empty
-    /// `target`, otherwise the explicit `script.lsb[:LINE]` target.
+    /// When `target` is empty, the resume chart/line is resolved automatically
+    /// from the decoded `GAMESAVEDATA` header and execution frames.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn import_save(
         &mut self,
@@ -129,19 +124,105 @@ impl ReplayCache {
         let mut saves = SaveArchive::open(save_path)?;
         let slot = saves.read_slot(slot)?;
         let mut archive = Archive::open(path)?;
-        let target = if target.trim().is_empty() {
-            default_target(&archive, &slot)
-        } else {
-            target.trim().to_owned()
-        };
-        let init = init_chart(&archive);
         let mut session = GameSession::open(&mut archive)?;
-        let state = crate::save_state(&slot);
-        session.jump_with_state(init.as_deref(), &target, &state)?;
+        let explicit = (!target.trim().is_empty()).then_some(target.trim());
+        session.import_save_slot(&slot, explicit)?;
+        let same_files = self.game.as_ref().is_some_and(|g| g.files == files);
+        if !same_files {
+            self.revision = self.revision.wrapping_add(1);
+        }
         let cached = Cached {
             files,
             // The imported position is the origin of the host's empty history.
-            history: vec![],
+            history: Some(vec![]),
+            session,
+        };
+        Ok((self.game.insert(cached).session.scene(), self.revision))
+    }
+
+    /// Returns the currently cached scene when the archive files are unchanged,
+    /// or opens a fresh session otherwise.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn current_scene(&mut self, path: &Path) -> Result<(&Scene, u64)> {
+        let files = match GameFiles::read(path) {
+            Ok(files) => files,
+            Err(error) => {
+                self.game = None;
+                return Err(error);
+            }
+        };
+        if self.game.as_ref().is_some_and(|g| g.files == files) {
+            return Ok((self.game.as_ref().unwrap().session.scene(), self.revision));
+        }
+        self.revision = self.revision.wrapping_add(1);
+        let session = Archive::open(path).and_then(|mut archive| GameSession::open(&mut archive))?;
+        let cached = Cached {
+            files,
+            history: Some(vec![]),
+            session,
+        };
+        Ok((self.game.insert(cached).session.scene(), self.revision))
+    }
+
+    /// Advances the cached session by a single [`Input`] without any 4096-step
+    /// input-history ceiling.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn step(&mut self, path: &Path, input: Input) -> Result<(&Scene, u64)> {
+        let files = match GameFiles::read(path) {
+            Ok(files) => files,
+            Err(error) => {
+                self.game = None;
+                return Err(error);
+            }
+        };
+        let mut cached = match self.game.take() {
+            Some(game) if game.files == files => game,
+            _ => return Err("No active game session".into()),
+        };
+        if let Err(error) = cached.session.step(&input) {
+            return Err(error);
+        }
+        if let Some(history) = &mut cached.history {
+            if history.len() < MAX_INPUTS {
+                history.push(input);
+            } else {
+                cached.history = None;
+            }
+        }
+        Ok((self.game.insert(cached).session.scene(), self.revision))
+    }
+
+    /// Captures a serializable [`VmSnapshot`] of the active session. When
+    /// `save_slot` is `Some(slot)` and `GameSave (0x26)` recorded a snapshot
+    /// with an explicit `page`/`label` resume target for that slot, returns it.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn snapshot(&self, save_slot: Option<i32>) -> Result<VmSnapshot> {
+        let cached = self
+            .game
+            .as_ref()
+            .ok_or_else(|| "No active game session".to_owned())?;
+        if let Some(slot) = save_slot {
+            if let Some(snapshot) = cached.session.save_snapshot(slot) {
+                return Ok(snapshot);
+            }
+        }
+        cached.session.snapshot()
+    }
+
+    /// Opens `path` and restores a serialized [`VmSnapshot`] as the active
+    /// cached session.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn restore_snapshot(&mut self, path: &Path, snapshot: VmSnapshot) -> Result<(&Scene, u64)> {
+        let files = GameFiles::read(path)?;
+        let same_files = self.game.as_ref().is_some_and(|g| g.files == files);
+        let mut archive = Archive::open(path)?;
+        let session = GameSession::from_snapshot(&mut archive, snapshot)?;
+        if !same_files {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        let cached = Cached {
+            files,
+            history: Some(vec![]),
             session,
         };
         Ok((self.game.insert(cached).session.scene(), self.revision))
@@ -167,7 +248,15 @@ impl ReplayCache {
         let latest = self.game.take();
         let same_files = latest.as_ref().is_some_and(|g| g.files == files);
         let mut cached = match latest {
-            Some(game) if same_files && inputs.starts_with(&game.history) => game,
+            Some(game)
+                if same_files
+                    && game
+                        .history
+                        .as_deref()
+                        .is_some_and(|prefix| inputs.starts_with(prefix)) =>
+            {
+                game
+            }
             _ => {
                 if !same_files {
                     self.revision = self.revision.wrapping_add(1);
@@ -178,45 +267,20 @@ impl ReplayCache {
                     Ok(session) => Cached {
                         session,
                         files,
-                        history: vec![],
+                        history: Some(vec![]),
                     },
                     Err(error) => return Err(error),
                 }
             }
         };
-        for input in &inputs[cached.history.len()..] {
+        let start = cached.history.as_deref().map_or(0, <[Input]>::len);
+        for input in &inputs[start..] {
             if let Err(error) = cached.session.step(input) {
                 return Err(error);
             }
         }
-        cached.history = inputs;
+        cached.history = Some(inputs);
         Ok((self.game.insert(cached).session.scene(), self.revision))
-    }
-}
-
-/// Initialization chart shipped with `archive`, if the project has one.
-/// Matching is case-insensitive like every other VF member lookup.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-fn init_chart(archive: &Archive) -> Option<String> {
-    let names: Vec<&str> = archive.entries().map(|entry| entry.name.as_str()).collect();
-    INIT_CHARTS
-        .iter()
-        .find(|wanted| names.iter().any(|name| name.eq_ignore_ascii_case(wanted)))
-        .map(|wanted| (*wanted).to_owned())
-}
-
-/// Target used when the host does not supply one: the map dispatcher chart
-/// when the project has it, else the chart recorded in the save header.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-fn default_target(archive: &Archive, slot: &crate::save::SaveSlot) -> String {
-    let has_dispatcher = archive
-        .entries()
-        .any(|entry| entry.name.eq_ignore_ascii_case(MAP_DISPATCHER));
-    if has_dispatcher {
-        // The dispatcher's first branch renders the saved map/location.
-        format!("{MAP_DISPATCHER}:6")
-    } else {
-        format!("{}:0", slot.script)
     }
 }
 
@@ -465,6 +529,117 @@ mod tests {
         assert_eq!(
             serde_json::to_string(cache.evaluate(&path, history).unwrap().0).unwrap(),
             expected
+        );
+    }
+
+    #[test]
+    fn imported_native_save_persists_through_snapshot_and_continues_via_step() {
+        let game = demo();
+        // Build a v202 counted member whose header script is a save menu, while
+        // the execution frame tail points at gamemain.lsb:0.
+        let mut member = Vec::new();
+        member.extend_from_slice(&202u32.to_le_bytes());
+        let push_s = |buf: &mut Vec<u8>, text: &str| {
+            let (raw, _, _) = encoding_rs::SHIFT_JIS.encode(text);
+            buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&raw);
+        };
+        push_s(&mut member, "1. Imported");
+        push_s(&mut member, "ノベルシステム\\システムメニュー\\セーブ.lsb");
+        member.extend_from_slice(&0u32.to_le_bytes());
+        push_s(&mut member, "gamemain.lsb");
+        member.extend_from_slice(&0u32.to_le_bytes());
+        member.extend_from_slice(&[0u8; 8]);
+        // Counted table with 1 string variable.
+        member.extend_from_slice(&1u32.to_le_bytes());
+        member.push(4);
+        push_s(&mut member, "CGBASEDIR");
+        member.extend_from_slice(&0u32.to_le_bytes());
+        member.extend_from_slice(&1u32.to_le_bytes());
+        push_s(&mut member, "");
+        member.extend_from_slice(&[0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00]);
+
+        let save = temporary_save("v202", &[("GAMESAVEDATA12", &member)]);
+        let mut cache = ReplayCache::new();
+        let (scene, _) = cache.import_save(&game, &save, 12, "").unwrap();
+        let imported_json = serde_json::to_string(scene).unwrap();
+        assert_eq!(imported_json, fresh_json(&game, &[]));
+
+        // Step forward with ReplayCache::step, snapshot, clear cache, and restore.
+        let (choices_scene, _) = cache.step(&game, Input::Button(-1)).unwrap();
+        assert_eq!(choices_scene.choices.len(), 2);
+        let choices_json = serde_json::to_string(choices_scene).unwrap();
+        let snapshot_bytes = serde_json::to_vec(&cache.snapshot(None).unwrap()).unwrap();
+        cache.clear();
+
+        let decoded: VmSnapshot = serde_json::from_slice(&snapshot_bytes).unwrap();
+        let (restored, _) = cache.restore_snapshot(&game, decoded).unwrap();
+        assert_eq!(serde_json::to_string(restored).unwrap(), choices_json);
+
+        // Continuing via step() after restoring must reach the chosen branch.
+        let (after, _) = cache.step(&game, Input::Button(0)).unwrap();
+        assert!(after.text.contains("lantern"));
+        fs::remove_file(&save).unwrap();
+    }
+
+    #[test]
+    fn variable_schema_disambiguates_any_empty_string_without_cgbasedir_hardcoding() {
+        let slot = crate::save::SaveSlot {
+            version: 200,
+            slot: 0,
+            caption: String::new(),
+            script: "main.lsb".into(),
+            label: 0,
+            frames: Vec::new(),
+            table_offset: 0,
+            variables: vec![
+                crate::save::SaveVariable {
+                    name: "CUSTOM_BASE_DIR".into(),
+                    kind: 1,
+                    rank: 0,
+                    dims: Vec::new(),
+                    count: 1,
+                    values: vec![crate::save::SaveValue::Int(0)],
+                },
+                crate::save::SaveVariable {
+                    name: "KEEP_INT".into(),
+                    kind: 1,
+                    rank: 0,
+                    dims: Vec::new(),
+                    count: 1,
+                    values: vec![crate::save::SaveValue::Int(0)],
+                },
+                crate::save::SaveVariable {
+                    name: "IS_FLAG".into(),
+                    kind: 1,
+                    rank: 0,
+                    dims: Vec::new(),
+                    count: 1,
+                    values: vec![crate::save::SaveValue::Int(1)],
+                },
+            ],
+        };
+        let schema = std::collections::HashMap::from([
+            ("CUSTOM_BASE_DIR".to_owned(), 4u8),
+            ("KEEP_INT".to_owned(), 1u8),
+            ("IS_FLAG".to_owned(), 3u8),
+        ]);
+        let state = crate::save_state_with_kinds(&slot, &schema);
+        assert_eq!(
+            state[0],
+            (
+                "CUSTOM_BASE_DIR".into(),
+                4,
+                crate::script::ImportedValue::Str(String::new())
+            )
+        );
+        assert_eq!(
+            state[1],
+            ("KEEP_INT".into(), 1, crate::script::ImportedValue::Int(0))
+        );
+        assert_eq!(
+            state[2],
+            ("IS_FLAG".into(), 3, crate::script::ImportedValue::Flag(true))
         );
     }
 }

@@ -26,9 +26,9 @@ use serde_json::{json, Value as Json};
 pub const MAX_SLOT: i32 = 999;
 /// Number of slots the original save/load menus enumerate (`ListSaveCaption`).
 pub const LISTED_SLOTS: i32 = 50;
-/// A host slot file is dominated by its 128 KiB input history; anything much
-/// larger cannot be a slot this runtime wrote.
-const MAX_FILE_BYTES: u64 = 256 * 1024;
+/// A host slot file may hold a full VM snapshot JSON (format 2); anything
+/// larger than 8 MiB cannot be a slot this runtime wrote.
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Captions are short menu labels; an oversized value is treated as corrupt.
 const MAX_CAPTION_CHARS: usize = 4096;
 
@@ -48,8 +48,12 @@ const MAX_VARIABLE_NAME_BYTES: usize = 200;
 const MAX_ARRAY_RANK: u32 = 3;
 /// Element budget of one array; matches the interpreter's own allocation cap.
 const MAX_ARRAY_ELEMENTS: usize = 1_048_576;
-/// First word of every `GAMESAVEDATA` snapshot (engine save format version).
-const SAVE_HEADER_VERSION: u32 = 200;
+/// Observed `GAMESAVEDATA` snapshot format versions (200 in older LiveMaker 3,
+/// 202 in newer releases such as LiveMaker Pro 3).
+const MIN_SAVE_HEADER_VERSION: u32 = 200;
+const MAX_SAVE_HEADER_VERSION: u32 = 202;
+/// Maximum line/label number accepted when decoding execution frames.
+const MAX_FRAME_LINE: u32 = 1_000_000;
 /// x87 80-bit extended-precision floats occupy ten bytes each.
 const EXTENDED_BYTES: usize = 10;
 
@@ -105,13 +109,27 @@ impl SaveVariable {
     }
 }
 
+/// One execution frame `(script.lsb, line/label)` decoded from the context block
+/// immediately preceding the variable table in a `GAMESAVEDATA` snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveFrame {
+    pub script: String,
+    pub line: u32,
+}
+
 /// One decoded native save slot.
 #[derive(Clone, Debug)]
 pub struct SaveSlot {
+    pub version: u32,
     pub slot: i32,
     pub caption: String,
-    /// Script recorded in the snapshot header (the chart that issued GameSave).
+    /// Script recorded in the snapshot header (`Page` passed to `GameSave`).
     pub script: String,
+    /// Label/line recorded in the snapshot header (`Label` passed to `GameSave`).
+    pub label: u32,
+    /// Execution frames and call stack recorded immediately before the variable
+    /// table (active frame first, followed by saved/caller frames).
+    pub frames: Vec<SaveFrame>,
     /// File offset of the decoded variable table inside the member.
     pub table_offset: usize,
     /// Global variable table, in snapshot order.
@@ -119,8 +137,43 @@ pub struct SaveSlot {
 }
 
 impl SaveSlot {
+    /// Picks the best resume target `script.lsb:LINE` present in the game
+    /// archive without hardcoding game-specific chart names.
+    pub fn recommended_target(&self, has_script: impl Fn(&str) -> bool) -> Option<String> {
+        if !self.script.is_empty()
+            && !is_save_menu_script(&self.script)
+            && has_script(&self.script)
+        {
+            return Some(format!("{}:{}", self.script, self.label));
+        }
+        if let Some(frame) = self
+            .frames
+            .iter()
+            .find(|frame| !is_save_menu_script(&frame.script) && has_script(&frame.script))
+        {
+            return Some(format!("{}:{}", frame.script, frame.line));
+        }
+        if let Some(frame) = self.frames.iter().find(|frame| has_script(&frame.script)) {
+            return Some(format!("{}:{}", frame.script, frame.line));
+        }
+        if !self.script.is_empty() && has_script(&self.script) {
+            return Some(format!("{}:{}", self.script, self.label));
+        }
+        None
+    }
+
     /// JSON description of the slot, including every decoded variable.
     pub fn to_json(&self) -> Json {
+        let frames: Vec<Json> = self
+            .frames
+            .iter()
+            .map(|frame| {
+                json!({
+                    "script": frame.script,
+                    "line": frame.line,
+                })
+            })
+            .collect();
         let variables: Vec<Json> = self
             .variables
             .iter()
@@ -136,9 +189,12 @@ impl SaveSlot {
             })
             .collect();
         json!({
+            "version": self.version,
             "slot": self.slot,
             "caption": self.caption,
             "script": self.script,
+            "label": self.label,
+            "frames": frames,
             "variable_table_offset": self.table_offset,
             "variables": variables,
         })
@@ -198,7 +254,9 @@ impl SaveArchive {
             .into_iter()
             .map(|slot| {
                 let caption = match self.read_member(slot) {
-                    Ok(bytes) => parse_header(&bytes).map(|header| header.0).unwrap_or_default(),
+                    Ok(bytes) => parse_header(&bytes)
+                        .map(|header| header.caption)
+                        .unwrap_or_default(),
                     Err(_) => String::new(),
                 };
                 (slot, caption)
@@ -209,12 +267,16 @@ impl SaveArchive {
     /// Reads and decodes one slot.
     pub fn read_slot(&mut self, slot: i32) -> crate::archive::Result<SaveSlot> {
         let bytes = self.read_member(slot)?;
-        let (caption, script) = parse_header(&bytes)?;
+        let header = parse_header(&bytes)?;
         let (table_offset, variables) = parse_variable_table(&bytes)?;
+        let frames = parse_execution_frames(&bytes, header.end, table_offset);
         Ok(SaveSlot {
+            version: header.version,
             slot,
-            caption,
-            script,
+            caption: header.caption,
+            script: header.script,
+            label: header.label,
+            frames,
             table_offset,
             variables,
         })
@@ -248,23 +310,75 @@ fn native_slot_index(name: &str) -> Option<i32> {
         .filter(|slot| (0..=MAX_NATIVE_SLOT).contains(slot))
 }
 
-/// Decodes the fixed header: format version, caption and recorded script.
-fn parse_header(bytes: &[u8]) -> crate::archive::Result<(String, String)> {
+struct SaveHeader {
+    version: u32,
+    caption: String,
+    script: String,
+    label: u32,
+    end: usize,
+}
+
+/// Decodes the fixed header: format version, caption, recorded script and label.
+fn parse_header(bytes: &[u8]) -> crate::archive::Result<SaveHeader> {
     let mut reader = Cursor::new(bytes);
     let version = reader.u32()?;
-    if version != SAVE_HEADER_VERSION {
+    if !(MIN_SAVE_HEADER_VERSION..=MAX_SAVE_HEADER_VERSION).contains(&version) {
         return Err(format!(
-            "Unsupported native save version {version} (expected {SAVE_HEADER_VERSION})"
+            "Unsupported native save version {version} (expected {MIN_SAVE_HEADER_VERSION}..={MAX_SAVE_HEADER_VERSION})"
         ));
     }
     let caption = reader.string(MAX_CAPTION_CHARS)?;
     let script = reader.string(MAX_CAPTION_CHARS)?;
-    Ok((caption, script))
+    let label = if reader.offset + 4 <= bytes.len() {
+        reader.u32()?
+    } else {
+        0
+    };
+    Ok(SaveHeader {
+        version,
+        caption,
+        script,
+        label,
+        end: reader.offset,
+    })
+}
+
+/// True when `script` is an in-game save/load menu chart rather than a gameplay
+/// chart that should be resumed directly.
+fn is_save_menu_script(script: &str) -> bool {
+    let normalized = script.replace('\\', "/").to_ascii_lowercase();
+    let file = normalized.rsplit('/').next().unwrap_or(&normalized);
+    matches!(
+        file,
+        "セーブ.lsb" | "ロード.lsb" | "save.lsb" | "load.lsb" | "クイックセーブ.lsb" | "クイックロード.lsb"
+    )
 }
 
 /// Locates and decodes the global variable table, returning its byte offset.
+///
+/// Real LiveMaker 3 `GAMESAVEDATA` members store `[u32 var_count]` followed by
+/// `var_count` records of `[u8 kind][name][rank][dims][count][values][7-byte trailer]`.
+/// When that exact counted layout is not present (e.g. legacy synthetic fixtures
+/// without a leading count/kind byte), falls back to the legacy record scanner.
 fn parse_variable_table(bytes: &[u8]) -> crate::archive::Result<(usize, Vec<SaveVariable>)> {
     let header_end = header_end(bytes)?;
+    let mut best_counted: Option<(usize, Vec<SaveVariable>)> = None;
+    let mut start = header_end;
+    while start + 12 < bytes.len() {
+        if let Some((variables, _end)) = parse_counted_table(bytes, start) {
+            if best_counted
+                .as_ref()
+                .is_none_or(|(_, existing)| variables.len() > existing.len())
+            {
+                best_counted = Some((start, variables));
+            }
+        }
+        start += 1;
+    }
+    if let Some(found) = best_counted {
+        return Ok(found);
+    }
+
     let mut best: Option<(usize, Vec<SaveVariable>)> = None;
     let mut start = header_end;
     while start + 8 < bytes.len() {
@@ -284,10 +398,157 @@ fn parse_variable_table(bytes: &[u8]) -> crate::archive::Result<(usize, Vec<Save
 /// Byte offset just past the caption/script header.
 fn header_end(bytes: &[u8]) -> crate::archive::Result<usize> {
     let mut reader = Cursor::new(bytes);
-    reader.u32()?;
+    let version = reader.u32()?;
+    if !(MIN_SAVE_HEADER_VERSION..=MAX_SAVE_HEADER_VERSION).contains(&version) {
+        return Err(format!(
+            "Unsupported native save version {version} (expected {MIN_SAVE_HEADER_VERSION}..={MAX_SAVE_HEADER_VERSION})"
+        ));
+    }
     reader.string(MAX_CAPTION_CHARS)?;
     reader.string(MAX_CAPTION_CHARS)?;
     Ok(reader.offset)
+}
+
+/// Parses `[u32 count]` followed by `count` typed variable records, each
+/// prefixed by its own `u8 kind` (1..=4) and ended by the 7-byte trailer
+/// `[0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00]`.
+fn parse_counted_table(bytes: &[u8], start: usize) -> Option<(Vec<SaveVariable>, usize)> {
+    let total = read_u32(bytes, start)? as usize;
+    if total == 0 || total > MAX_SAVE_VARIABLES {
+        return None;
+    }
+    let mut offset = start.checked_add(4)?;
+    let mut variables = Vec::with_capacity(total.min(512));
+    for _ in 0..total {
+        let (variable, next) = parse_typed_variable(bytes, offset)?;
+        variables.push(variable);
+        offset = next;
+    }
+    Some((variables, offset))
+}
+
+/// Parses one leading-kind variable record (`[u8 kind][name][rank][dims][count][values][7-byte trailer]`).
+fn parse_typed_variable(bytes: &[u8], start: usize) -> Option<(SaveVariable, usize)> {
+    let kind = *bytes.get(start)?;
+    let encoding = Encoding::from_kind(kind)?;
+    let mut offset = start.checked_add(1)?;
+    let name_len = read_u32(bytes, offset)? as usize;
+    if name_len == 0 || name_len > MAX_VARIABLE_NAME_BYTES {
+        return None;
+    }
+    let name_start = offset.checked_add(4)?;
+    let name_end = name_start.checked_add(name_len)?;
+    let name_bytes = bytes.get(name_start..name_end)?;
+    if !valid_cp932_name(name_bytes) {
+        return None;
+    }
+    let name = SHIFT_JIS
+        .decode_without_bom_handling_and_without_replacement(name_bytes)?
+        .into_owned();
+    offset = name_end;
+    let rank = read_u32(bytes, offset)?;
+    if rank > MAX_ARRAY_RANK {
+        return None;
+    }
+    offset += 4;
+    let mut dims = Vec::with_capacity(rank as usize);
+    for _ in 0..rank {
+        let dim = read_u32(bytes, offset)? as usize;
+        if dim == 0 || dim > MAX_ARRAY_ELEMENTS {
+            return None;
+        }
+        dims.push(dim as u32);
+        offset += 4;
+    }
+    let count = read_u32(bytes, offset)? as usize;
+    if count > MAX_ARRAY_ELEMENTS {
+        return None;
+    }
+    offset += 4;
+    if rank > 0 {
+        let expected: usize = dims.iter().map(|&dim| dim as usize).product();
+        if expected != count {
+            return None;
+        }
+    }
+    let (values, trailer) = encoding.decode(bytes, offset, count)?;
+    if bytes.get(trailer..trailer + 7)? != [0, 0, 0xff, 0xff, 0xff, 0xff, 0] {
+        return None;
+    }
+    Some((
+        SaveVariable {
+            name,
+            kind,
+            rank,
+            dims,
+            count: count as u32,
+            values,
+        },
+        trailer + 7,
+    ))
+}
+
+/// Extracts `(script.lsb, line)` execution frames & call-stack entries from the
+/// context block immediately preceding the variable table.
+///
+/// Scene objects stored earlier in the snapshot also reference `.lsc` callbacks
+/// and `.gal` artwork; only `.lsb` pairs located *after* the last `.lsc`/`.gal`
+/// component string belong to the execution context / call stack tail.
+fn parse_execution_frames(bytes: &[u8], header_end: usize, table_offset: usize) -> Vec<SaveFrame> {
+    if table_offset <= header_end || table_offset > bytes.len() {
+        return Vec::new();
+    }
+    let region = &bytes[header_end..table_offset];
+    // Find the end of the last component asset/callback string (`.lsc` or `.gal`)
+    // so component-embedded `.lsb` properties are excluded.
+    let mut scan_from = 0usize;
+    let mut i = 0usize;
+    while i + 8 <= region.len() {
+        if let Some((text, end)) = read_cp932_path_string(region, i) {
+            let lower = text.to_ascii_lowercase();
+            if lower.ends_with(".lsc") || lower.ends_with(".gal") || lower.ends_with(".lcm") {
+                scan_from = end;
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    let mut frames = Vec::new();
+    let mut offset = scan_from;
+    while offset + 9 <= region.len() {
+        if let Some((script, end)) = read_cp932_path_string(region, offset) {
+            if script.len() > 4 && script.to_ascii_lowercase().ends_with(".lsb") {
+                if let Some(line) = read_u32(region, end).filter(|&line| line <= MAX_FRAME_LINE) {
+                    let frame = SaveFrame { script, line };
+                    if !frames.contains(&frame) {
+                        frames.push(frame);
+                    }
+                    offset = end + 4;
+                    continue;
+                }
+            }
+        }
+        offset += 1;
+    }
+    frames
+}
+
+fn read_cp932_path_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let len = read_u32(bytes, start)? as usize;
+    if !(5..=MAX_VARIABLE_NAME_BYTES).contains(&len) {
+        return None;
+    }
+    let end = start.checked_add(4)?.checked_add(len)?;
+    let raw = bytes.get(start + 4..end)?;
+    if !valid_cp932_name(raw) {
+        return None;
+    }
+    let text = SHIFT_JIS
+        .decode_without_bom_handling_and_without_replacement(raw)?
+        .into_owned();
+    Some((text, end))
 }
 
 /// Parses consecutive variable records starting at `start`.
@@ -430,6 +691,16 @@ enum Encoding {
 }
 
 impl Encoding {
+    fn from_kind(kind: u8) -> Option<Self> {
+        match kind {
+            1 => Some(Self::Int),
+            2 => Some(Self::Float),
+            3 => Some(Self::Flag),
+            4 => Some(Self::Str),
+            _ => None,
+        }
+    }
+
     fn kind(self) -> u8 {
         match self {
             Self::Int => 1,
@@ -690,7 +961,7 @@ mod tests {
     /// Builds one `GAMESAVEDATA` member from a caption/script and raw records.
     fn synthetic_member(caption: &str, script: &str, records: &[Vec<u8>]) -> Vec<u8> {
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(&SAVE_HEADER_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&MIN_SAVE_HEADER_VERSION.to_le_bytes());
         push_cp932_string(&mut bytes, caption);
         push_cp932_string(&mut bytes, script);
         // Padding between the header and the table must not confuse the scan.
@@ -788,15 +1059,18 @@ mod tests {
                 ),
             ],
         );
-        let (caption, script) = parse_header(&member).unwrap();
-        assert_eq!(caption, "49. 17/06/11 11:33  LV11 艾斯");
-        assert_eq!(script, "ノベルシステム\\システムメニュー\\セーブ.lsb");
+        let header = parse_header(&member).unwrap();
+        assert_eq!(header.caption, "49. 17/06/11 11:33  LV11 艾斯");
+        assert_eq!(header.script, "ノベルシステム\\システムメニュー\\セーブ.lsb");
         let (offset, variables) = parse_variable_table(&member).unwrap();
-        assert!(offset > script.len());
+        assert!(offset > header.script.len());
         let slot = SaveSlot {
+            version: header.version,
             slot: 7,
-            caption,
-            script,
+            caption: header.caption,
+            script: header.script,
+            label: header.label,
+            frames: Vec::new(),
             table_offset: offset,
             variables,
         };
@@ -853,8 +1127,8 @@ mod tests {
     #[test]
     fn malformed_members_are_rejected_without_panicking() {
         assert!(parse_header(&[]).is_err());
-        assert!(parse_header(&SAVE_HEADER_VERSION.to_le_bytes()).is_err());
-        let mut bad_version = SAVE_HEADER_VERSION.to_le_bytes().to_vec();
+        assert!(parse_header(&MIN_SAVE_HEADER_VERSION.to_le_bytes()).is_err());
+        let mut bad_version = MIN_SAVE_HEADER_VERSION.to_le_bytes().to_vec();
         bad_version[0] = 7;
         assert!(parse_header(&bad_version).is_err());
 
@@ -998,5 +1272,126 @@ mod tests {
         assert_eq!(slot.integer("所持金"), Some(2482));
         assert!(archive.read_slot(2).is_err());
         fs::remove_file(&path).unwrap();
+    }
+
+    fn typed_record(kind: u8, name: &str, rank: u32, dims: &[u32], values: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = vec![kind];
+        push_cp932_string(&mut bytes, name);
+        bytes.extend_from_slice(&rank.to_le_bytes());
+        for &dim in dims {
+            bytes.extend_from_slice(&dim.to_le_bytes());
+        }
+        bytes.extend_from_slice(&(values.len() as u32).to_le_bytes());
+        for value in values {
+            bytes.extend_from_slice(value);
+        }
+        bytes.extend_from_slice(&[0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        bytes
+    }
+
+    #[test]
+    fn decodes_counted_v200_and_v202_tables_empty_strings_and_execution_frames() {
+        for version in [200u32, 202u32] {
+            let mut member = Vec::new();
+            member.extend_from_slice(&version.to_le_bytes());
+            push_cp932_string(&mut member, "150. Village");
+            push_cp932_string(&mut member, "ノベルシステム\\システムメニュー\\セーブ.lsb");
+            member.extend_from_slice(&0u32.to_le_bytes()); // header label
+            // Simulated component tree containing an embedded .lsb followed by .lsc/.gal strings.
+            push_cp932_string(&mut member, "noise_component.lsb");
+            member.extend_from_slice(&99u32.to_le_bytes());
+            push_cp932_string(&mut member, "ノベルシステム\\メッセージボックス\\アイドル時.lsc");
+            push_cp932_string(&mut member, "グラフィック\\背景.gal");
+            member.extend_from_slice(&[0u8; 8]);
+            // Execution context & call stack tail immediately before the variable table.
+            push_cp932_string(&mut member, "ノベルシステム\\システムメニュー\\セーブ.lsb");
+            member.extend_from_slice(&4u32.to_le_bytes());
+            member.extend_from_slice(&[0u8; 14]);
+            push_cp932_string(&mut member, "00000FDC.lsb");
+            member.extend_from_slice(&7u32.to_le_bytes());
+            member.extend_from_slice(&[0u8; 19]);
+            member.extend_from_slice(&1u32.to_le_bytes()); // call stack depth
+            push_cp932_string(&mut member, "0000001C.lsb");
+            member.extend_from_slice(&996u32.to_le_bytes());
+            member.extend_from_slice(&[0u8; 16]);
+            // Counted variable table with leading kind bytes and 7-byte trailers.
+            let records = [
+                typed_record(4, "CGBASEDIR", 0, &[], &[string_value("")]),
+                typed_record(1, "整数ゼロ", 0, &[], &[int_value(0)]),
+                typed_record(2, "割合", 0, &[], &[extended80_value(100.0)]),
+                typed_record(3, "既読", 0, &[], &[vec![1]]),
+                typed_record(
+                    4,
+                    "名前配列",
+                    1,
+                    &[2],
+                    &[string_value(""), string_value("菲娜")],
+                ),
+            ];
+            member.extend_from_slice(&(records.len() as u32).to_le_bytes());
+            for rec in &records {
+                member.extend_from_slice(rec);
+            }
+            member.extend_from_slice(&[0x32, 0x00, 0x00, 0x00]);
+
+            let header = parse_header(&member).unwrap();
+            assert_eq!(header.version, version);
+            let (table_offset, variables) = parse_variable_table(&member).unwrap();
+            let frames = parse_execution_frames(&member, header.end, table_offset);
+            assert_eq!(
+                frames,
+                vec![
+                    SaveFrame {
+                        script: "ノベルシステム\\システムメニュー\\セーブ.lsb".into(),
+                        line: 4,
+                    },
+                    SaveFrame {
+                        script: "00000FDC.lsb".into(),
+                        line: 7,
+                    },
+                    SaveFrame {
+                        script: "0000001C.lsb".into(),
+                        line: 996,
+                    },
+                ]
+            );
+            assert_eq!(variables.len(), 5);
+            assert_eq!(variables[0].name, "CGBASEDIR");
+            assert_eq!(variables[0].kind, 4);
+            assert_eq!(variables[0].values, vec![SaveValue::Str(String::new())]);
+            assert_eq!(variables[1].kind, 1);
+            assert_eq!(variables[1].values, vec![SaveValue::Int(0)]);
+            assert_eq!(variables[2].values, vec![SaveValue::Float(100.0)]);
+            assert_eq!(variables[3].values, vec![SaveValue::Flag(true)]);
+            assert_eq!(
+                variables[4].values,
+                vec![SaveValue::Str(String::new()), SaveValue::Str("菲娜".into())]
+            );
+
+            let slot = SaveSlot {
+                version: header.version,
+                slot: 1,
+                caption: header.caption,
+                script: header.script,
+                label: header.label,
+                frames,
+                table_offset,
+                variables,
+            };
+            // Automatically skips the save menu script and picks the gameplay frame.
+            assert_eq!(
+                slot.recommended_target(|s| s.eq_ignore_ascii_case("00000FDC.lsb")
+                    || s.contains("セーブ.lsb")),
+                Some("00000FDC.lsb:7".into())
+            );
+            // When header.script is a non-menu chart, header script:label wins.
+            let mut explicit = slot.clone();
+            explicit.script = "chapter2.lsb".into();
+            explicit.label = 42;
+            assert_eq!(
+                explicit.recommended_target(|s| s == "chapter2.lsb"),
+                Some("chapter2.lsb:42".into())
+            );
+        }
     }
 }

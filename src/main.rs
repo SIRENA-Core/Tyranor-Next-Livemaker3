@@ -111,35 +111,19 @@ fn run() -> Result<(), String> {
             let slot: i32 = args.next().ok_or(USAGE)?.parse().map_err(|_| USAGE)?;
             let mut saves = SaveArchive::open(&save_path(Path::new(&save_file))?)?;
             let slot = saves.read_slot(slot)?;
-            let names: Vec<String> = archive.entries().map(|entry| entry.name.clone()).collect();
-            let has = |want: &str| names.iter().any(|name| name.eq_ignore_ascii_case(want));
-            // The game main chart declares the engine's system variables and
-            // builds the standard window components before the field starts.
-            let init = ["ゲームメイン.lsb", r"ノベルシステム\■初期化.lsb"]
-                .into_iter()
-                .find(|name| has(name));
-            // The map dispatcher chart selects the field chart from 場所番号;
-            // starting at its first branch renders the saved map. Fall back to
-            // the chart recorded in the save header for projects without it.
-            let default_target = if has("00000E83.lsb") {
-                "00000E83.lsb:6".to_owned()
-            } else {
-                format!("{}:0", slot.script)
-            };
-            let mut target = default_target.clone();
+            let mut explicit_target = None;
             let mut inputs = Vec::new();
             let mut rest = args.peekable();
             if let Some(first) = rest.peek() {
                 if first == "next" || first.starts_with('{') {
-                    // No explicit target: use the map dispatcher.
+                    // No explicit target: resolve automatically from the save.
                 } else {
-                    target = rest.next().unwrap();
+                    explicit_target = rest.next();
                 }
             }
             inputs.extend(rest);
-            let state = livemaker_android::save_state(&slot);
             let mut session = GameSession::open(&mut archive)?;
-            session.jump_with_state(init, &target, &state)?;
+            session.import_save_slot(&slot, explicit_target.as_deref())?;
             apply_inputs(&mut session, inputs.into_iter())?;
         }
         "play" if args.next().is_none() => {

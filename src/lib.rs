@@ -12,6 +12,7 @@ pub mod script;
 
 use archive::{key, Archive, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const MAX_INPUTS: usize = 4096;
@@ -53,12 +54,16 @@ pub struct GameSession {
     vm: script::Vm,
     scene: script::Scene,
     project_title: String,
+    entry: String,
+    script_keys: HashSet<String>,
     width: i32,
     height: i32,
 }
 
 impl GameSession {
-    pub fn open(archive: &mut Archive) -> Result<Self> {
+    fn load_archive(
+        archive: &mut Archive,
+    ) -> Result<(script::Vm, String, String, HashSet<String>, i32, i32)> {
         let project = project::Project::parse(&archive.read("live.lpb")?)?;
         let mut vm = script::Vm::new(&project.entry).map_err(|e| e.to_string())?;
         // The container's parent is the game folder holding livemaker-saves/.
@@ -75,6 +80,7 @@ impl GameSession {
                 .map_err(|e| e.to_string())?;
         }
         let paths: Vec<_> = archive.entries().map(|e| e.name.clone()).collect();
+        let mut script_keys = HashSet::new();
         let mut total = 0;
         for path in paths {
             let canonical = key(&path)?;
@@ -99,7 +105,10 @@ impl GameSession {
                 return Err("Script and resource tables exceed the memory budget".into());
             }
             let result = match ext {
-                "lsb" => vm.insert_script(&path, &bytes),
+                "lsb" => {
+                    script_keys.insert(canonical);
+                    vm.insert_script(&path, &bytes)
+                }
                 "lpm" => vm.insert_preview_menu(
                     &path,
                     menu::parse(&path, &bytes).map_err(|e| format!("{path}: {e}")),
@@ -108,16 +117,112 @@ impl GameSession {
             };
             result.map_err(|e| format!("{path}: {e}"))?;
         }
+        Ok((vm, project.title, project.entry, script_keys, width, height))
+    }
+
+    pub fn open(archive: &mut Archive) -> Result<Self> {
+        let (mut vm, project_title, entry, script_keys, width, height) =
+            Self::load_archive(archive)?;
         let scene = vm.advance(None).map_err(|e| e.to_string())?.clone();
         let mut session = Self {
             vm,
             scene,
-            project_title: project.title,
+            project_title,
+            entry,
+            script_keys,
             width,
             height,
         };
         session.set_project_metadata();
         Ok(session)
+    }
+
+    /// Opens an archive and immediately restores a serialized [`script::VmSnapshot`]
+    /// without running the project's entry script.
+    pub fn from_snapshot(archive: &mut Archive, snapshot: script::VmSnapshot) -> Result<Self> {
+        let (mut vm, project_title, entry, script_keys, width, height) =
+            Self::load_archive(archive)?;
+        let scene = vm
+            .restore_snapshot(snapshot)
+            .map_err(|e| e.to_string())?
+            .clone();
+        let mut session = Self {
+            vm,
+            scene,
+            project_title,
+            entry,
+            script_keys,
+            width,
+            height,
+        };
+        session.set_project_metadata();
+        Ok(session)
+    }
+
+    /// Captures the current VM runtime state as a serializable snapshot.
+    pub fn snapshot(&self) -> Result<script::VmSnapshot> {
+        self.vm.snapshot().map_err(|e| e.to_string())
+    }
+
+    /// Returns the snapshot captured at `GameSave (0x26)` for `slot` when the
+    /// script specified an explicit `page`/`label` resume destination.
+    pub fn save_snapshot(&self, slot: i32) -> Option<script::VmSnapshot> {
+        self.vm.save_snapshot(slot).cloned()
+    }
+
+    /// Restores a serialized [`script::VmSnapshot`] into this session.
+    pub fn restore_snapshot(&mut self, snapshot: script::VmSnapshot) -> Result<&script::Scene> {
+        let scene = self
+            .vm
+            .restore_snapshot(snapshot)
+            .map_err(|e| e.to_string())?;
+        self.scene = scene.clone();
+        self.set_project_metadata();
+        Ok(&self.scene)
+    }
+
+    pub fn has_script(&self, path: &str) -> bool {
+        key(path).is_ok_and(|normalized| self.script_keys.contains(&normalized))
+    }
+
+    pub fn declared_variable_kinds(&mut self) -> HashMap<String, u8> {
+        self.vm.declared_variable_kinds()
+    }
+
+    /// Resolves the default initialization chart and resume target for a decoded
+    /// native `save.dat` slot using the project's own entry chart and the slot's
+    /// decoded header/call-stack frames (no hardcoded game chart names).
+    pub fn import_save_slot(
+        &mut self,
+        slot: &save::SaveSlot,
+        explicit_target: Option<&str>,
+    ) -> Result<&script::Scene> {
+        let target = match explicit_target.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(target) => target.to_owned(),
+            None => slot
+                .recommended_target(|path| self.has_script(path))
+                .unwrap_or_else(|| format!("{}:0", self.entry)),
+        };
+        let target_key = split_target(&target).and_then(|(path, _)| key(path)).ok();
+        let init = self
+            .vm
+            .startup_init_charts()
+            .into_iter()
+            .find(|chart| target_key.as_deref() != Some(chart.as_str()))
+            .or_else(|| {
+                // Fallback for archives whose entry jumps indirectly to a standard
+                // initialization chart.
+                self.script_keys
+                    .iter()
+                    .find(|chart| {
+                        chart.ends_with("初期化.lsb")
+                            && target_key.as_deref() != Some(chart.as_str())
+                    })
+                    .cloned()
+            });
+        let declared = self.declared_variable_kinds();
+        let state = save_state_with_kinds(slot, &declared);
+        self.jump_with_state(init.as_deref(), &target, &state)
     }
 
     fn set_project_metadata(&mut self) {
@@ -158,13 +263,15 @@ impl GameSession {
     }
 
     /// Imports the variables of a decoded native save slot, mapping arrays to
-    /// the interpreter's nested [`script::ImportedValue`] representation.
+    /// the interpreter's nested [`script::ImportedValue`] representation and
+    /// disambiguating variable types against the project's declared schema.
     pub fn import_save_variables(
         &mut self,
         slot: &save::SaveSlot,
         target: &str,
     ) -> Result<&script::Scene> {
-        let state = save_state(slot);
+        let declared = self.declared_variable_kinds();
+        let state = save_state_with_kinds(slot, &declared);
         self.jump_with_state(None, target, &state)
     }
 
@@ -226,28 +333,68 @@ pub fn split_target(target: &str) -> Result<(&str, u32)> {
 
 /// Converts a decoded native save slot into interpreter variable state.
 pub fn save_state(slot: &save::SaveSlot) -> Vec<(String, u8, script::ImportedValue)> {
+    save_state_with_kinds(slot, &HashMap::new())
+}
+
+/// Converts a decoded native save slot into interpreter variable state, using
+/// `declared_kinds` (from `live.lpb` and compiled `VarNew` declarations) to
+/// disambiguate empty strings vs integer 0 or flags when a legacy fallback
+/// decode lacked a leading type byte.
+pub fn save_state_with_kinds(
+    slot: &save::SaveSlot,
+    declared_kinds: &HashMap<String, u8>,
+) -> Vec<(String, u8, script::ImportedValue)> {
     slot.variables
         .iter()
         .map(|variable| {
-            // `CGBASEDIR` is an empty string in the original engine, but an empty
-            // string and integer 0 share the same 4-byte body in GAMESAVEDATA.
-            // Importing it as int 0 makes CREATECG prepend "0" to every artwork
-            // path (`CGBASEDIR ++ source`), which breaks shop/map backgrounds.
-            if variable.name == "CGBASEDIR"
-                && variable.rank == 0
-                && variable.kind == 1
-                && matches!(variable.values.first(), Some(save::SaveValue::Int(0)))
-            {
-                return (
-                    variable.name.clone(),
-                    4,
-                    script::ImportedValue::Str(String::new()),
-                );
-            }
-            let value = import_value(&variable.values, &variable.dims, variable.rank as usize);
-            (variable.name.clone(), variable.kind, value)
+            let declared = declared_kinds.get(&variable.name).copied();
+            let (kind, values) = disambiguate_variable(variable, declared);
+            let value = import_value(&values, &variable.dims, variable.rank as usize);
+            (variable.name.clone(), kind, value)
         })
         .collect()
+}
+
+fn disambiguate_variable(
+    variable: &save::SaveVariable,
+    declared_kind: Option<u8>,
+) -> (u8, Vec<save::SaveValue>) {
+    match declared_kind {
+        // Empty CP932 strings (4 zero bytes) and integer 0 share the same raw
+        // payload when decoded without a leading type byte.
+        Some(4)
+            if variable.kind == 1
+                && variable
+                    .values
+                    .iter()
+                    .all(|v| matches!(v, save::SaveValue::Int(0))) =>
+        {
+            (
+                4,
+                vec![save::SaveValue::Str(String::new()); variable.values.len()],
+            )
+        }
+        Some(3)
+            if variable.kind == 1
+                && variable
+                    .values
+                    .iter()
+                    .all(|v| matches!(v, save::SaveValue::Int(0 | 1))) =>
+        {
+            (
+                3,
+                variable
+                    .values
+                    .iter()
+                    .map(|v| match v {
+                        save::SaveValue::Int(n) => save::SaveValue::Flag(*n != 0),
+                        other => other.clone(),
+                    })
+                    .collect(),
+            )
+        }
+        _ => (variable.kind, variable.values.clone()),
+    }
 }
 
 /// Rebuilds nested arrays from the engine's row-major flat value list.
