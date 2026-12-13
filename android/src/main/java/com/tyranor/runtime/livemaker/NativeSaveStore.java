@@ -50,7 +50,8 @@ import org.json.JSONTokener;
  * writer.
  */
 final class NativeSaveStore {
-    static final int SLOTS = 50;
+    /** Matches Rust's `save::MAX_SLOT` (0..=999), covering autosave slots such as 150. */
+    static final int SLOTS = 1000;
     static final int FORMAT = 2;
     /** Matches the Rust caption reader's limit; longer captions are rejected, not truncated. */
     static final int MAX_CAPTION_CHARS = 4096;

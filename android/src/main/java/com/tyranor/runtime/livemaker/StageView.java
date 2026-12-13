@@ -49,12 +49,17 @@ final class StageView extends ImageView {
         void onLink(int linkIndex);
     }
 
+    interface TransformListener {
+        void onTransformChanged(float originX, float originY, float scale);
+    }
+
     private static final float SLIDER_HIT_PADDING = 8f;
 
     private final GestureDetector taps;
     private final IntConsumer choose;
     private final SliderListener slide;
     private final LinkListener linkListener;
+    private TransformListener transformListener;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final AccessibilityManager accessibilityManager;
     private final StageNodes nodes = new StageNodes();
@@ -193,14 +198,23 @@ final class StageView extends ImageView {
         updateTransform();
     }
 
+    void setTransformListener(TransformListener listener) {
+        this.transformListener = listener;
+        if (listener != null && scale > 0) {
+            listener.onTransformChanged(originX, originY, scale);
+        }
+    }
+
     private void updateTransform() {
         if (content == null) {
             scale = 0;
+            if (transformListener != null) transformListener.onTransformChanged(0f, 0f, 0f);
             return;
         }
         scale = Math.min((float) getWidth() / content.width, (float) getHeight() / content.height);
         originX = (getWidth() - content.width * scale) / 2;
         originY = (getHeight() - content.height * scale) / 2;
+        if (transformListener != null) transformListener.onTransformChanged(originX, originY, scale);
     }
 
     @Override
@@ -255,6 +269,10 @@ final class StageView extends ImageView {
     }
 
     private static void drawPicture(Canvas canvas, Picture picture, Paint stagePaint) {
+        if (picture.effect != null) {
+            drawEffect(canvas, picture, stagePaint);
+            return;
+        }
         stagePaint.setColor(picture.color);
         stagePaint.setAlpha(picture.opacity);
         int saved = picture.clip == null ? -1 : canvas.save();
@@ -266,6 +284,111 @@ final class StageView extends ImageView {
             canvas.drawRect(picture.area, stagePaint);
         }
         if (saved != -1) canvas.restoreToCount(saved);
+    }
+
+    private static float hash01(int seed) {
+        int x = seed * 0x27d4eb2d;
+        x = (x ^ (x >>> 15)) * 0x85ebca6b;
+        x = x ^ (x >>> 13);
+        return (x & 0x7fffffff) / (float) 0x7fffffff;
+    }
+
+    private static void drawEffect(Canvas canvas, Picture picture, Paint stagePaint) {
+        EffectSpec fx = picture.effect;
+        if (picture.opacity <= 0) return;
+        int saved = canvas.save();
+        if (picture.clip != null) canvas.clipRect(picture.clip);
+        canvas.clipRect(picture.area);
+        float t = fx.paused ? 0f : (SystemClock.uptimeMillis() % 600_000L) / 1000f;
+        float left = picture.area.left;
+        float top = picture.area.top;
+        float width = Math.max(1f, picture.area.width());
+        float height = Math.max(1f, picture.area.height());
+        Bitmap sprite = picture.frame();
+        if ("wave".equals(fx.type)) {
+            if (sprite != null) {
+                stagePaint.setColor(Color.WHITE);
+                stagePaint.setAlpha(picture.opacity);
+                int strip = 4;
+                float wavelen = Math.max(4f, fx.wavelen);
+                float amp = Math.max(0f, fx.amp);
+                int srcW = sprite.getWidth();
+                int srcH = sprite.getHeight();
+                Rect srcRect = new Rect();
+                RectF dstRect = new RectF();
+                for (int y = 0; y < Math.ceil(height); y += strip) {
+                    float bandH = Math.min(strip, height - y);
+                    int sy0 = Math.max(0, Math.min(srcH - 1, Math.round(y * srcH / height)));
+                    int sy1 = Math.max(sy0 + 1, Math.min(srcH, Math.round((y + bandH) * srcH / height)));
+                    float phase = (y + t * (40f + Math.abs(fx.scrollY))) / wavelen;
+                    float dx = (float) Math.sin(phase * Math.PI * 2.0) * amp;
+                    srcRect.set(0, sy0, srcW, sy1);
+                    dstRect.set(left + dx, top + y, left + width + dx, top + y + bandH);
+                    canvas.drawBitmap(sprite, srcRect, dstRect, stagePaint);
+                }
+            }
+        } else if ("fire".equals(fx.type)) {
+            int count = Math.max(8, Math.min(48, fx.count > 0 ? fx.count : 20));
+            float speed = 0.6f + Math.max(10, Math.min(200, fx.power)) / 80f;
+            int baseColor = fx.color != 0 ? fx.color : 0xffff7820;
+            int baseR = Color.red(baseColor);
+            int baseG = Color.green(baseColor);
+            int baseB = Color.blue(baseColor);
+            stagePaint.setStyle(Paint.Style.FILL);
+            for (int i = 0; i < count; i++) {
+                float seedX = hash01(i * 17 + 3);
+                float seedPhase = hash01(i * 31 + 7);
+                float seedSize = hash01(i * 43 + 11);
+                float life = (t * speed * (0.7f + 0.6f * seedSize) + seedPhase) % 1f;
+                float sway = (float) Math.sin((life * 5f + seedPhase * 6.28f)) * (width * 0.12f * life);
+                float px = left + width * (0.18f + 0.64f * seedX) + sway;
+                float py = top + height * (1f - life * 0.92f);
+                float radius = Math.max(4f, Math.min(width, height) * (0.14f + 0.12f * seedSize) * (1f - life * 0.65f));
+                int r = Math.min(255, Math.round(baseR + (255 - baseR) * (1f - life) * 0.6f));
+                int g = Math.min(255, Math.round(baseG * (1f - life * 0.45f) + 120 * (1f - life) * (1f - life)));
+                int b = Math.min(255, Math.round(baseB * (1f - life * 0.7f)));
+                int alpha = Math.round(picture.opacity * (1f - life) * (life < 0.15f ? life / 0.15f : 1f) * 0.75f);
+                stagePaint.setColor(Color.argb(Math.max(0, Math.min(255, alpha)), r, g, b));
+                canvas.drawCircle(px, py, radius, stagePaint);
+            }
+        } else {
+            // Default: particle emitter ("particle").
+            int count = Math.max(4, Math.min(96, fx.count > 0 ? fx.count : 24));
+            double rad = Math.toRadians(fx.angle);
+            float vx = (float) Math.cos(rad);
+            float vy = (float) Math.sin(rad);
+            float speed = 24f + Math.max(0, Math.min(300, fx.power)) * 1.4f;
+            int color = fx.color != 0 ? fx.color : Color.WHITE;
+            stagePaint.setStyle(Paint.Style.FILL);
+            RectF dst = new RectF();
+            for (int i = 0; i < count; i++) {
+                float sx = hash01(i * 19 + 1);
+                float sy = hash01(i * 29 + 5);
+                float sp = hash01(i * 37 + 13);
+                float drift = t * speed * (0.6f + 0.8f * sp);
+                float wobble = (float) Math.sin(t * 2.2f + i) * (fx.motion != 0 ? 14f : 6f);
+                float px = ((sx * width + vx * drift + wobble) % width + width) % width;
+                float py = ((sy * height + vy * drift) % height + height) % height;
+                float pulse = 0.55f + 0.45f * (float) Math.sin(t * 3f + sp * 6.28f);
+                int alpha = Math.round(picture.opacity * pulse * 0.85f);
+                if (sprite != null) {
+                    stagePaint.setColor(Color.WHITE);
+                    stagePaint.setAlpha(Math.max(0, Math.min(255, alpha)));
+                    float scaleSprite = 0.5f + 0.5f * sp;
+                    float sw = Math.max(4f, sprite.getWidth() * scaleSprite);
+                    float sh = Math.max(4f, sprite.getHeight() * scaleSprite);
+                    dst.set(left + px - sw * 0.5f, top + py - sh * 0.5f,
+                            left + px + sw * 0.5f, top + py + sh * 0.5f);
+                    canvas.drawBitmap(sprite, null, dst, stagePaint);
+                } else {
+                    float radius = 2.5f + 4.5f * sp;
+                    stagePaint.setColor(color);
+                    stagePaint.setAlpha(Math.max(0, Math.min(255, alpha)));
+                    canvas.drawCircle(left + px, top + py, radius, stagePaint);
+                }
+            }
+        }
+        canvas.restoreToCount(saved);
     }
 
     private static void drawTransitionPictures(Canvas canvas, Content stage, Paint stagePaint) {
@@ -1031,7 +1154,36 @@ final class StageView extends ImageView {
                 int top = item.optInt("top", 0);
                 int opacity = Math.max(0, Math.min(255, item.optInt("opacity", 255)));
                 RectF clip = clipRect(item);
-                if (item.has("fill_rgb")) {
+                if (item.has("effect")) {
+                    String type = item.optString("effect", "particle");
+                    int width = item.optInt("width", 0);
+                    int height = item.optInt("height", 0);
+                    if (width > 0 && height > 0 && opacity > 0) {
+                        Bitmap sprite = null;
+                        if (!item.isNull("source")) {
+                            String member = item.optString("source", "");
+                            if (!member.isEmpty()) {
+                                Artwork art = loadArtwork(folder, member, 0, cache);
+                                if (art != null) sprite = art.bitmap;
+                            }
+                        }
+                        int fxColor = item.has("color_rgb")
+                                ? (Color.BLACK | (item.optInt("color_rgb") & 0x00ffffff)) : 0;
+                        EffectSpec spec = new EffectSpec(
+                                type,
+                                fxColor,
+                                item.optInt("count", 0),
+                                item.optInt("power", 0),
+                                item.optInt("angle", 0),
+                                item.optInt("amp", 0),
+                                item.optInt("wavelen", 0),
+                                item.optInt("scroll_x", 0),
+                                item.optInt("scroll_y", 0),
+                                item.optInt("motion", 0),
+                                item.optBoolean("paused", false));
+                        images.add(Picture.effect(sprite, left, top, width, height, opacity, clip, spec));
+                    }
+                } else if (item.has("fill_rgb")) {
                     int width = item.optInt("width"), height = item.optInt("height");
                     if (width > 0 && height > 0 && opacity > 0) {
                         int color = Color.BLACK | (item.optInt("fill_rgb") & 0x00ffffff);
@@ -1148,6 +1300,35 @@ final class StageView extends ImageView {
         }
     }
 
+    private static final class EffectSpec {
+        final String type;
+        final int color;
+        final int count;
+        final int power;
+        final int angle;
+        final int amp;
+        final int wavelen;
+        final int scrollX;
+        final int scrollY;
+        final int motion;
+        final boolean paused;
+
+        EffectSpec(String type, int color, int count, int power, int angle, int amp, int wavelen,
+                int scrollX, int scrollY, int motion, boolean paused) {
+            this.type = type;
+            this.color = color;
+            this.count = count;
+            this.power = power;
+            this.angle = angle;
+            this.amp = amp;
+            this.wavelen = wavelen;
+            this.scrollX = scrollX;
+            this.scrollY = scrollY;
+            this.motion = motion;
+            this.paused = paused;
+        }
+    }
+
     private static final class Picture {
         final Bitmap[] frames;
         final RectF area;
@@ -1156,9 +1337,15 @@ final class StageView extends ImageView {
         final int opacity;
         final RectF clip;
         final int selected;
+        final EffectSpec effect;
 
         Picture(Bitmap[] frames, int left, int top, int width, int height, int index, int color,
                 int opacity, RectF clip, int selected) {
+            this(frames, left, top, width, height, index, color, opacity, clip, selected, null);
+        }
+
+        Picture(Bitmap[] frames, int left, int top, int width, int height, int index, int color,
+                int opacity, RectF clip, int selected, EffectSpec effect) {
             this.frames = frames;
             this.area = new RectF(left, top, (float) left + width, (float) top + height);
             this.index = index;
@@ -1166,16 +1353,23 @@ final class StageView extends ImageView {
             this.opacity = opacity;
             this.clip = clip;
             this.selected = selected;
+            this.effect = effect;
         }
 
         static Picture fill(int left, int top, int width, int height, int color, int opacity,
                 RectF clip) {
             return new Picture(new Bitmap[] {null}, left, top, width, height, -1, color, opacity,
-                    clip, 0);
+                    clip, 0, null);
+        }
+
+        static Picture effect(Bitmap sprite, int left, int top, int width, int height, int opacity,
+                RectF clip, EffectSpec effect) {
+            return new Picture(new Bitmap[] {sprite}, left, top, width, height, -1, Color.WHITE,
+                    opacity, clip, 0, effect);
         }
 
         boolean animated() {
-            return frames.length > 1;
+            return frames.length > 1 || (effect != null && !effect.paused);
         }
 
         Bitmap frame() {

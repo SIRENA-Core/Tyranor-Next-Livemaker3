@@ -126,6 +126,7 @@ public final class LaunchActivity extends Activity {
     private String missingArtwork;
     private boolean checkpointBusy;
     private StageView artwork;
+    private SceneMovie movieOverlay;
     private ScrollView scroll;
     private LinearLayout panel;
     private boolean loading;
@@ -161,6 +162,7 @@ public final class LaunchActivity extends Activity {
         super.onResume();
         resumed = true;
         audio.setResumed(openMenu == null);
+        if (movieOverlay != null) movieOverlay.setResumed(openMenu == null);
         hideSystemBars();
         if (waitingForStorage && hasStorageAccess()) {
             openFolder();
@@ -172,6 +174,7 @@ public final class LaunchActivity extends Activity {
     protected void onPause() {
         resumed = false;
         audio.setResumed(false);
+        if (movieOverlay != null) movieOverlay.setResumed(false);
         timedRemaining = timeLeft();
         stopTimedClock();
         super.onPause();
@@ -194,6 +197,7 @@ public final class LaunchActivity extends Activity {
         cancelPending();
         if (openMenu != null) openMenu.dismiss();
         audio.close();
+        if (movieOverlay != null) movieOverlay.close();
         if (!isChangingConfigurations()) {
             worker.execute(() -> {
                 try {
@@ -871,6 +875,7 @@ public final class LaunchActivity extends Activity {
 
     private void resetSceneAudio(boolean restore) {
         audio.reset(restore);
+        if (movieOverlay != null) movieOverlay.stop();
     }
 
     private void advance(int action) {
@@ -963,6 +968,9 @@ public final class LaunchActivity extends Activity {
         panel.removeAllViews();
         scroll.setVisibility(View.GONE);
         artwork.show(stage, canAdvance, baseEligible);
+        if (movieOverlay != null && folder != null) {
+            movieOverlay.show(scenePath(), frame.properties);
+        }
         if (stage.missingBackground && !Objects.equals(missingArtwork, frame.backgroundPath)) {
             missingArtwork = frame.backgroundPath;
             Toast.makeText(this, getString(R.string.background_unavailable, frame.backgroundPath),
@@ -973,6 +981,7 @@ public final class LaunchActivity extends Activity {
     private void showMessage(String message) {
         currentScene = null;
         artwork.show(null, false, false);
+        if (movieOverlay != null) movieOverlay.stop();
         panel.removeAllViews();
         addText(message, 18, INK);
         scroll.setVisibility(View.VISIBLE);
@@ -1101,6 +1110,13 @@ public final class LaunchActivity extends Activity {
         root.setBackgroundColor(Color.BLACK);
         artwork = new StageView(this, this::advance, this::slide, this::activateLink);
         root.addView(artwork, new FrameLayout.LayoutParams(-1, -1));
+        movieOverlay = new SceneMovie(this, () -> {
+            if (currentScene != null && gameplayScene(currentScene)) {
+                advance(-1);
+            }
+        });
+        artwork.setTransformListener((ox, oy, sc) -> movieOverlay.updateStageTransform(ox, oy, sc));
+        root.addView(movieOverlay.view(), new FrameLayout.LayoutParams(1, 1, Gravity.TOP | Gravity.START));
 
         // Permissions, errors and script input are transient overlays.
         scroll = new ScrollView(this);
@@ -1126,6 +1142,7 @@ public final class LaunchActivity extends Activity {
 
         menuButton = new ImageButton(this);
         menuButton.setId(R.id.game_menu);
+        menuButton.setFocusable(false);
         menuButton.setContentDescription(getString(R.string.game_menu));
         menuButton.setImageResource(R.drawable.game_menu);
         menuButton.setBackgroundResource(R.drawable.game_menu_background);
@@ -1196,11 +1213,13 @@ public final class LaunchActivity extends Activity {
         timedRemaining = timeLeft();
         stopTimedClock();
         audio.setResumed(false);
+        if (movieOverlay != null) movieOverlay.setResumed(false);
         openMenu = popup;
         popup.setOnDismissListener(closed -> {
             openMenu = null;
             if (resumed && !isFinishing() && !isDestroyed()) {
                 audio.setResumed(true);
+                if (movieOverlay != null) movieOverlay.setResumed(true);
                 scheduleTimedFrame();
                 hideSystemBars();
             }
