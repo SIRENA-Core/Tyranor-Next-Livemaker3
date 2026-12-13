@@ -32,6 +32,7 @@
 - `SaveScreen`/`CopyFile` 虚拟截图：抓取上一帧已显示画面为 Bitmap（支持单边等比缩放与 `back = TRUE` 后台缓冲快照），支持 `mem:`/`save:`/`runimage\` 资源名；`save:` 截图以 PNG 持久化到 `livemaker-saves/native-assets/`，用于存档缩略图。
 - Phase 1 修复：`ListSaveCaption (0x86)` 支持写回槽号与标题输出数组；同表单回调未返回重入时自动安全退栈，解决连续提交空存档名触及调用栈上限的问题；补齐 GAL 调色板索引/帧级 `TransColor`、全 255 alpha 色键回退与 `PR_INDEX` 显式选帧，修复绿色光标/选择方块成因。
 - Phase 2 升级：落地可序列化 `VmSnapshot`（Checkpoint v4 / Native Slot v2）与单步推进接口，打破 4096 步输入重放上限并支持 `GameSave (0x26)` 的 `page`/`label` 恢复点；`save.dat` 解码升级至 v200–v202 前置类型字节表 + 调用栈/执行帧提取，基于 `live.lpb` + `VarNew` 类型表移除 `CGBASEDIR` 与 `00000E83.lsb`/`00000FDC.lsb` 硬编码。
+- Phase 3 升级：落地 TpWord 富文本修饰（前景色/阴影/描边、字号、字体、粗/斜/下划线/删除线、Ruby 注音、`Word::Div`/缩进、内联图片、可点击链接与打字机速度）、历史回放与已读系统（`CallHist`/`ClearHistory`/`FormatHistory`/`ClrRead` 及 Android 端「对话历史」弹窗，移除 `Word::History` 注入主文本框权宜逻辑）、`PropertyMotion` 多曲线中间帧插值、`Flip` 几何擦除与灰度规则遮罩转场，以及 `LiveCinema106–113` 动态帧时间轴与多帧合成。
 
 ## 验证记录
 
@@ -56,5 +57,5 @@
 - Android 已完成一次端到端往返：游戏内存档点保存到槽位 1（native/slot-0.json + 缩略图）→ 强制停止并重新启动游戏 → 读档列表显示「1. …神殿」→ 点击槽位弹出「1号存档读入」按钮对话框 → OK 后恢复到保存前的提示/地图场景。
 
 - 战斗、商店、物品使用等更深层系统尚未逐项验收。
-- Windows 原版 `save.dat` 写回仍待实现（当前支持 v200–v202 只读导入并在导入后以模块快照再存档）；长流程 VM 状态快照与 `GameSave` 的 `page`/`label` 恢复点已在 Phase 2 源码落地，待打包 APK 上机复验。
+- Windows 原版 `save.dat` 写回仍待实现（当前支持 v200–v202 只读导入并在导入后以模块快照再存档）；长流程 VM 状态快照、`GameSave` 恢复点以及 Phase 3 的富文本/历史回放/动态演出已在源码落地，待打包 APK 上机复验。
 - 粒子/火焰、视频、Map/Wave 表面等继续按警告降级。
