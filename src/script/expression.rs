@@ -656,6 +656,101 @@ impl Variables {
             self.assign(name.clone(), Value::Array(array))?;
             return Ok(Value::Int(count));
         }
+        if operation.function == Some(0x43) {
+            if let [Operand::Variable(name), index_op, value_op] = operation.args.as_slice() {
+                let index = read(index_op)?.integer()?;
+                let value = read(value_op)?;
+                let previous = self.get(name).cloned().unwrap_or_default();
+                let mut array = match previous {
+                    Value::Array(array) => array,
+                    Value::Empty => Arc::new(Vec::new()),
+                    scalar => Arc::new(vec![scalar]),
+                };
+                let extra = match &value {
+                    Value::Array(values) => values.len(),
+                    _ => 1,
+                };
+                if extra > MAX_ARRAY_ITEMS.saturating_sub(array.len()) {
+                    return Err(fail("array item limit exceeded"));
+                }
+                let items = Arc::make_mut(&mut array);
+                let pos = index.max(0) as usize;
+                let pos = pos.min(items.len());
+                match value {
+                    Value::Array(values) => {
+                        items.splice(pos..pos, values.iter().cloned());
+                    }
+                    scalar => items.insert(pos, scalar),
+                }
+                let count = items.len() as i32;
+                self.assign(name.clone(), Value::Array(array))?;
+                return Ok(Value::Int(count));
+            }
+        }
+        if operation.function == Some(0x44) {
+            if let [Operand::Variable(name), index_op, rest @ ..] = operation.args.as_slice() {
+                if rest.len() <= 1 {
+                    let index = read(index_op)?.integer()?;
+                    let count = match rest.first() {
+                        Some(count_op) => read(count_op)?.integer()?,
+                        None => 1,
+                    };
+                    let previous = self.get(name).cloned().unwrap_or_default();
+                    let mut array = match previous {
+                        Value::Array(array) => array,
+                        Value::Empty => Arc::new(Vec::new()),
+                        scalar => Arc::new(vec![scalar]),
+                    };
+                    let items = Arc::make_mut(&mut array);
+                    if index >= 0 && count > 0 {
+                        let start = (index as usize).min(items.len());
+                        let end = start.saturating_add(count as usize).min(items.len());
+                        items.drain(start..end);
+                    }
+                    let len = items.len() as i32;
+                    let updated = if len == 0 {
+                        Value::Empty
+                    } else {
+                        Value::Array(array)
+                    };
+                    self.assign(name.clone(), updated)?;
+                    return Ok(Value::Int(len));
+                }
+            }
+        }
+        if operation.function == Some(0x46) {
+            if let [Operand::Variable(dst), src_op, rest @ ..] = operation.args.as_slice() {
+                if rest.len() <= 2 {
+                    let src = read(src_op)?;
+                    let src_items: Vec<Value> = match src {
+                        Value::Array(values) => values.as_ref().clone(),
+                        Value::Empty => Vec::new(),
+                        scalar => vec![scalar],
+                    };
+                    let start = match rest.first() {
+                        Some(op) => read(op)?.integer()?.max(0) as usize,
+                        None => 0,
+                    };
+                    let start = start.min(src_items.len());
+                    let copied: Vec<Value> = match rest.get(1) {
+                        Some(op) => {
+                            let count = read(op)?.integer()?.max(0) as usize;
+                            let end = start.saturating_add(count).min(src_items.len());
+                            src_items[start..end].to_vec()
+                        }
+                        None => src_items[start..].to_vec(),
+                    };
+                    let len = copied.len() as i32;
+                    let value = if len == 0 {
+                        Value::Empty
+                    } else {
+                        Value::Array(Arc::new(copied))
+                    };
+                    self.assign(dst.clone(), value)?;
+                    return Ok(Value::Int(len));
+                }
+            }
+        }
         let args = operation
             .args
             .iter()
@@ -978,8 +1073,8 @@ impl Variables {
                 Ok(updated)
             }
             (0x14, [value]) => Ok(Value::Flag(!value.truth()?)),
-            // SetArray(var, size): one-dimensional array of Empty slots.
-            (0x15, [_, size]) => {
+            // SetArray(var, size): resize/reshape to a 1D array, preserving existing items.
+            (0x15, [existing, size]) => {
                 let [Operand::Variable(name), _] = operands else {
                     return Err(fail("SetArray requires a variable"));
                 };
@@ -987,14 +1082,14 @@ impl Variables {
                 if count > MAX_ARRAY_ITEMS {
                     return Err(fail("array item limit exceeded"));
                 }
-                self.assign(
-                    name.clone(),
-                    Value::Array(Arc::new(vec![Value::Empty; count])),
-                )?;
+                let mut flat = Vec::new();
+                flatten_array_values(existing, &mut flat, count);
+                flat.resize(count, Value::Empty);
+                self.assign(name.clone(), Value::Array(Arc::new(flat)))?;
                 Ok(Value::Int(count as i32))
             }
-            // SetArray(var, rows, cols): rows nested arrays of cols Empty slots.
-            (0x15, [_, rows, cols]) => {
+            // SetArray(var, rows, cols): resize/reshape to rows x cols, preserving existing items.
+            (0x15, [existing, rows, cols]) => {
                 let [Operand::Variable(name), _, _] = operands else {
                     return Err(fail("SetArray requires a variable"));
                 };
@@ -1007,8 +1102,24 @@ impl Variables {
                     .checked_mul(cols)
                     .filter(|total| *total <= MAX_ARRAY_ELEMENTS)
                     .ok_or_else(|| fail("array element limit exceeded"))?;
-                let row = Value::Array(Arc::new(vec![Value::Empty; cols]));
-                self.assign(name.clone(), Value::Array(Arc::new(vec![row; rows])))?;
+                let mut flat = Vec::new();
+                flatten_array_values(existing, &mut flat, total);
+                let result = if flat.is_empty() {
+                    let row = Value::Array(Arc::new(vec![Value::Empty; cols]));
+                    Value::Array(Arc::new(vec![row; rows]))
+                } else {
+                    let mut iter = flat.into_iter();
+                    let mut grid = Vec::with_capacity(rows);
+                    for _ in 0..rows {
+                        let mut row = Vec::with_capacity(cols);
+                        for _ in 0..cols {
+                            row.push(iter.next().unwrap_or(Value::Empty));
+                        }
+                        grid.push(Value::Array(Arc::new(row)));
+                    }
+                    Value::Array(Arc::new(grid))
+                };
+                self.assign(name.clone(), result)?;
                 Ok(Value::Int(total as i32))
             }
             // FillMem(var, value): fill the array, descending into nested rows.
@@ -1938,7 +2049,10 @@ fn binary(
             (Value::Str(l), Value::Str(r)) => Some(l.cmp(r)),
             (Value::Empty, Value::Str(r)) => Some("".cmp(r)),
             (Value::Str(l), Value::Empty) => Some(l.as_str().cmp("")),
-            _ => left.number()?.partial_cmp(&right.number()?),
+            _ => match (left.number(), right.number()) {
+                (Ok(l), Ok(r)) => l.partial_cmp(&r),
+                _ => Some(left.string()?.cmp(&right.string()?)),
+            },
         };
         let flag = match opcode {
             0x0c => order == Some(Ordering::Equal),
@@ -2064,6 +2178,24 @@ fn set_element_path(
 
 /// Rebuild an array with every scalar slot replaced by `value`, keeping nested
 /// row structure intact. Returns the rebuilt array and the number of slots filled.
+fn flatten_array_values(value: &Value, out: &mut Vec<Value>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    match value {
+        Value::Empty => {}
+        Value::Array(items) => {
+            for item in items.iter() {
+                if out.len() >= limit {
+                    break;
+                }
+                flatten_array_values(item, out, limit);
+            }
+        }
+        scalar => out.push(scalar.clone()),
+    }
+}
+
 fn filled_array(
     items: &Arc<Vec<Value>>,
     value: &Value,
@@ -2921,5 +3053,87 @@ mod tests {
                 .unwrap();
             assert_eq!(result, Value::Str(expected.into()));
         }
+    }
+
+    #[test]
+    fn array_insert_delete_copy_reshape_and_mixed_comparison() {
+        let mut vars = Variables::default();
+        vars.assign("arr".into(), Value::Str("hdr".into())).unwrap();
+        call_with(
+            &mut vars,
+            0x42,
+            vec![var("arr"), literal(Value::Array(Arc::new(vec![
+                Value::Str("a".into()),
+                Value::Str("b".into()),
+                Value::Str("c".into()),
+                Value::Str("d".into()),
+            ])))],
+        )
+        .unwrap();
+        // DeleteArray(arr, 0, 1) removes the header element.
+        assert_eq!(
+            call_with(
+                &mut vars,
+                0x44,
+                vec![var("arr"), literal(Value::Int(0)), literal(Value::Int(1))],
+            )
+            .unwrap(),
+            Value::Int(4)
+        );
+        // SetArray(arr, 2, 2) reshapes preserving elements in row-major order.
+        assert_eq!(
+            call_with(
+                &mut vars,
+                0x15,
+                vec![var("arr"), literal(Value::Int(2)), literal(Value::Int(2))],
+            )
+            .unwrap(),
+            Value::Int(4)
+        );
+        assert_eq!(vars.read("arr[0][0]").unwrap(), Value::Str("a".into()));
+        assert_eq!(vars.read("arr[1][1]").unwrap(), Value::Str("d".into()));
+        // InsertArray and CopyArray
+        vars.assign("v".into(), Value::Array(Arc::new(vec![Value::Int(1), Value::Int(3)])))
+            .unwrap();
+        assert_eq!(
+            call_with(
+                &mut vars,
+                0x43,
+                vec![var("v"), literal(Value::Int(1)), literal(Value::Int(2))],
+            )
+            .unwrap(),
+            Value::Int(3)
+        );
+        assert_eq!(vars.read("v[1]").unwrap(), Value::Int(2));
+        assert_eq!(
+            call_with(
+                &mut vars,
+                0x46,
+                vec![var("dst"), var("v"), literal(Value::Int(1)), literal(Value::Int(2))],
+            )
+            .unwrap(),
+            Value::Int(2)
+        );
+        assert_eq!(vars.read("dst[0]").unwrap(), Value::Int(2));
+        assert_eq!(vars.read("dst[1]").unwrap(), Value::Int(3));
+        // Non-numeric string compared with integer falls back to string order without error.
+        let eq = Expression(vec![op(
+            0x0c,
+            "____arg",
+            vec![literal(Value::Str("NG".into())), literal(Value::Int(0))],
+        )]);
+        assert_eq!(
+            vars.evaluate(&eq, &mut |_, _| unreachable!()).unwrap(),
+            Value::Flag(false)
+        );
+        let neq = Expression(vec![op(
+            0x14,
+            "____arg",
+            vec![literal(Value::Str("NG".into())), literal(Value::Int(0))],
+        )]);
+        assert_eq!(
+            vars.evaluate(&neq, &mut |_, _| unreachable!()).unwrap(),
+            Value::Flag(true)
+        );
     }
 }

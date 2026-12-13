@@ -11,7 +11,7 @@ const MAX_TABLES: usize = 256;
 const MAX_TABLE_NAME_BYTES: usize = 1024;
 const MAX_TSV_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DATABASE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_FIELDS: usize = 128;
+const MAX_FIELDS: usize = 512;
 const MAX_ROWS: usize = 65_536;
 
 #[derive(Default)]
@@ -24,6 +24,7 @@ pub(super) struct Database {
 struct Table {
     name: String,
     status: bool,
+    cursor: usize,
     data: TableData,
 }
 
@@ -59,6 +60,8 @@ struct TableSnapshot {
     name: String,
     status: bool,
     #[serde(default)]
+    cursor: usize,
+    #[serde(default)]
     fields: Vec<FieldSnapshot>,
     #[serde(default)]
     rows: Vec<Vec<ValueSnapshot>>,
@@ -79,11 +82,57 @@ impl Database {
     ) -> Result<Option<Value>, ScriptError> {
         let result = match (opcode, args) {
             (0x57, [name, status]) => Value::Flag(self.create(name.string()?, status.truth()?)),
+            (0x58, [name]) => Value::Flag(self.set_active(&name.string()?)),
+            (0x59, [name, kind]) => {
+                Value::Flag(self.add_field(name.string()?, kind.integer()?, 0))
+            }
+            (0x59, [name, kind, size]) => {
+                Value::Flag(self.add_field(name.string()?, kind.integer()?, size.integer()?))
+            }
+            (0x5a, [index]) => Value::Flag(self.set_rec_no(index.integer()?)),
+            (0x5b, []) => Value::Flag(self.insert_row()),
+            (0x5c, []) => Value::Flag(self.delete_row()),
+            (0x5d, [field]) => self.get_cursor_cell(&field.string()?, DirectKind::Int),
+            (0x5e, [field, value]) => {
+                Value::Flag(self.set_cursor_cell(&field.string()?, value.clone())?)
+            }
+            (0x5f, [field]) => self.get_cursor_cell(&field.string()?, DirectKind::Float),
+            (0x60, [field, value]) => {
+                Value::Flag(self.set_cursor_cell(&field.string()?, value.clone())?)
+            }
+            (0x61, [field]) => self.get_cursor_cell(&field.string()?, DirectKind::Flag),
+            (0x62, [field, value]) => {
+                Value::Flag(self.set_cursor_cell(&field.string()?, value.clone())?)
+            }
+            (0x63, [field]) => self.get_cursor_cell(&field.string()?, DirectKind::Text),
+            (0x64, [field, value]) => {
+                Value::Flag(self.set_cursor_cell(&field.string()?, value.clone())?)
+            }
+            (0x65, []) => Value::Int(self.record_count(None)),
+            (0x65, [name]) => Value::Int(self.record_count(Some(&name.string()?))),
+            (0x66, []) => Value::Flag(self.find_first()),
+            (0x67, []) => Value::Flag(self.find_last()),
+            (0x68, []) => Value::Flag(self.find_next()),
+            (0x69, []) => Value::Flag(self.find_prior()),
+            (0x6a, [fields, values]) => Value::Flag(self.locate(fields, values, false, false)?),
+            (0x6a, [fields, values, insensitive]) => {
+                Value::Flag(self.locate(fields, values, insensitive.truth()?, false)?)
+            }
+            (0x6a, [fields, values, insensitive, partial]) => Value::Flag(self.locate(
+                fields,
+                values,
+                insensitive.truth()?,
+                partial.truth()?,
+            )?),
             (0x6b, [path]) => {
                 let source = key(&path.string()?)
                     .ok()
                     .and_then(|path| resources.get(&path));
                 Value::Flag(source.is_some_and(|source| self.load_tsv(source)))
+            }
+            (0x74, [src, dst]) => Value::Flag(self.copy_table(&src.string()?, dst.string()?, None)),
+            (0x74, [src, dst, status]) => {
+                Value::Flag(self.copy_table(&src.string()?, dst.string()?, Some(status.truth()?)))
             }
             (0x75, []) => Value::Flag(self.delete(self.active)),
             (0x75, [name]) => {
@@ -91,6 +140,19 @@ impl Database {
                 let index = self.tables.iter().position(|table| table.name == name);
                 Value::Flag(self.delete(index))
             }
+            (0x78, []) => Value::Flag(self.clear_table(self.active)),
+            (0x78, [name]) => {
+                let name = name.string()?;
+                let index = self.tables.iter().position(|table| table.name == name);
+                Value::Flag(self.clear_table(index))
+            }
+            (0x7a, []) => Value::Str(
+                self.active
+                    .and_then(|idx| self.tables.get(idx))
+                    .map(|table| table.name.clone())
+                    .unwrap_or_default(),
+            ),
+            (0x7b, []) => Value::Int(self.get_rec_no()),
             (0x9f, []) => Value::Int(self.tables.len() as i32),
             (0xa0, [index]) => {
                 let index = index.integer()?;
@@ -195,8 +257,297 @@ impl Database {
         self.tables.push(Table {
             name,
             status,
+            cursor: 0,
             data: TableData::default(),
         });
+        true
+    }
+
+    fn set_active(&mut self, name: &str) -> bool {
+        let Some(index) = self.tables.iter().position(|table| table.name == name) else {
+            return false;
+        };
+        self.active = Some(index);
+        true
+    }
+
+    fn add_field(&mut self, name: String, kind: i32, size: i32) -> bool {
+        let Some(active) = self.active else {
+            return false;
+        };
+        if name.is_empty() || name.len() > MAX_TABLE_NAME_BYTES {
+            return false;
+        }
+        let field_kind = match kind {
+            1 => FieldKind::Int,
+            2 => FieldKind::Float,
+            3 => FieldKind::Flag,
+            4 => FieldKind::Text(size.max(0) as usize),
+            _ => return false,
+        };
+        let table = &mut self.tables[active];
+        if table.data.fields.len() >= MAX_FIELDS
+            || table.data.fields.iter().any(|f| f.name == name)
+        {
+            return false;
+        }
+        let default_val = match field_kind {
+            FieldKind::Int => Value::Int(0),
+            FieldKind::Float => Value::Float(0.0),
+            FieldKind::Flag => Value::Flag(false),
+            FieldKind::Text(_) => Value::Str(String::new()),
+        };
+        let before = table.data.memory_size();
+        table.data.fields.push(Field {
+            name,
+            kind: field_kind,
+        });
+        for row in &mut table.data.rows {
+            row.push(default_val.clone());
+        }
+        let after = table.data.memory_size();
+        self.data_bytes = self.data_bytes + after - before;
+        true
+    }
+
+    fn set_rec_no(&mut self, index: i32) -> bool {
+        let Some(active) = self.active else {
+            return false;
+        };
+        let table = &mut self.tables[active];
+        if index < 0 || (index as usize) >= table.data.rows.len() {
+            return false;
+        }
+        table.cursor = index as usize;
+        true
+    }
+
+    fn get_rec_no(&self) -> i32 {
+        let Some(table) = self.active.and_then(|idx| self.tables.get(idx)) else {
+            return -1;
+        };
+        if table.data.rows.is_empty() || table.cursor >= table.data.rows.len() {
+            return -1;
+        }
+        table.cursor as i32
+    }
+
+    fn insert_row(&mut self) -> bool {
+        let Some(active) = self.active else {
+            return false;
+        };
+        let table = &mut self.tables[active];
+        if table.data.rows.len() >= MAX_ROWS {
+            return false;
+        }
+        let row: Vec<Value> = table
+            .data
+            .fields
+            .iter()
+            .map(|field| match field.kind {
+                FieldKind::Int => Value::Int(0),
+                FieldKind::Float => Value::Float(0.0),
+                FieldKind::Flag => Value::Flag(false),
+                FieldKind::Text(_) => Value::Str(String::new()),
+            })
+            .collect();
+        let added = row_size(&row);
+        if self.data_bytes + added > MAX_DATABASE_BYTES {
+            return false;
+        }
+        table.cursor = table.data.rows.len();
+        table.data.rows.push(row);
+        self.data_bytes += added;
+        true
+    }
+
+    fn delete_row(&mut self) -> bool {
+        let Some(active) = self.active else {
+            return false;
+        };
+        let table = &mut self.tables[active];
+        if table.cursor >= table.data.rows.len() {
+            return false;
+        }
+        let removed = table.data.rows.remove(table.cursor);
+        self.data_bytes = self.data_bytes.saturating_sub(row_size(&removed));
+        if table.cursor >= table.data.rows.len() && !table.data.rows.is_empty() {
+            table.cursor = table.data.rows.len() - 1;
+        }
+        true
+    }
+
+    fn get_cursor_cell(&self, field: &str, kind: DirectKind) -> Value {
+        let default = match kind {
+            DirectKind::Int => Value::Int(0),
+            DirectKind::Float => Value::Float(0.0),
+            DirectKind::Flag => Value::Flag(false),
+            DirectKind::Text => Value::Str(String::new()),
+        };
+        let Some(table) = self.active.and_then(|idx| self.tables.get(idx)) else {
+            return default;
+        };
+        let Some(row) = table.data.rows.get(table.cursor) else {
+            return default;
+        };
+        let Some(col) = table.data.field_index(field) else {
+            return default;
+        };
+        kind.read(&row[col])
+    }
+
+    fn set_cursor_cell(&mut self, field: &str, value: Value) -> Result<bool, ScriptError> {
+        let Some(active) = self.active else {
+            return Ok(false);
+        };
+        let table = &mut self.tables[active];
+        if table.cursor >= table.data.rows.len() {
+            return Ok(false);
+        }
+        let Some(col) = table.data.field_index(field) else {
+            return Ok(false);
+        };
+        let coerced = table.data.fields[col].coerce(value)?;
+        let before = table.data.memory_size();
+        table.data.rows[table.cursor][col] = coerced;
+        let after = table.data.memory_size();
+        self.data_bytes = self.data_bytes + after - before;
+        Ok(true)
+    }
+
+    fn record_count(&self, name: Option<&str>) -> i32 {
+        let table = match name {
+            Some(name) if !name.is_empty() => self.tables.iter().find(|t| t.name == name),
+            _ => self.active.and_then(|idx| self.tables.get(idx)),
+        };
+        table.map_or(0, |t| t.data.rows.len() as i32)
+    }
+
+    fn find_first(&mut self) -> bool {
+        let Some(active) = self.active else {
+            return false;
+        };
+        let table = &mut self.tables[active];
+        table.cursor = 0;
+        !table.data.rows.is_empty()
+    }
+
+    fn find_last(&mut self) -> bool {
+        let Some(active) = self.active else {
+            return false;
+        };
+        let table = &mut self.tables[active];
+        if table.data.rows.is_empty() {
+            table.cursor = 0;
+            return false;
+        }
+        table.cursor = table.data.rows.len() - 1;
+        true
+    }
+
+    fn find_next(&mut self) -> bool {
+        let Some(active) = self.active else {
+            return false;
+        };
+        let table = &mut self.tables[active];
+        if table.cursor + 1 < table.data.rows.len() {
+            table.cursor += 1;
+            true
+        } else {
+            table.cursor = table.data.rows.len();
+            false
+        }
+    }
+
+    fn find_prior(&mut self) -> bool {
+        let Some(active) = self.active else {
+            return false;
+        };
+        let table = &mut self.tables[active];
+        if table.cursor > 0 && !table.data.rows.is_empty() {
+            table.cursor = (table.cursor - 1).min(table.data.rows.len() - 1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn locate(
+        &mut self,
+        fields: &Value,
+        values: &Value,
+        insensitive: bool,
+        partial: bool,
+    ) -> Result<bool, ScriptError> {
+        let Some(active) = self.active else {
+            return Ok(false);
+        };
+        let fields = string_list(fields)?;
+        let values = value_list(values);
+        if fields.is_empty() || fields.len() != values.len() {
+            return Ok(false);
+        }
+        let table = &mut self.tables[active];
+        let Some(index) = table
+            .data
+            .rows
+            .iter()
+            .position(|row| row_matches(&table.data, row, &fields, &values, insensitive, partial))
+        else {
+            return Ok(false);
+        };
+        table.cursor = index;
+        Ok(true)
+    }
+
+    fn copy_table(&mut self, src: &str, dst: String, status: Option<bool>) -> bool {
+        if dst.is_empty()
+            || dst.len() > MAX_TABLE_NAME_BYTES
+            || self.tables.len() >= MAX_TABLES
+            || self.tables.iter().any(|t| t.name == dst)
+        {
+            return false;
+        }
+        let Some(source) = self.tables.iter().find(|t| t.name == src) else {
+            return false;
+        };
+        let mem = source.data.memory_size();
+        if self.data_bytes + mem > MAX_DATABASE_BYTES {
+            return false;
+        }
+        let cloned = Table {
+            name: dst,
+            status: status.unwrap_or(source.status),
+            cursor: 0,
+            data: TableData {
+                fields: source
+                    .data
+                    .fields
+                    .iter()
+                    .map(|f| Field {
+                        name: f.name.clone(),
+                        kind: f.kind.clone(),
+                    })
+                    .collect(),
+                rows: source.data.rows.clone(),
+            },
+        };
+        self.data_bytes += mem;
+        self.active = Some(self.tables.len());
+        self.tables.push(cloned);
+        true
+    }
+
+    fn clear_table(&mut self, index: Option<usize>) -> bool {
+        let Some(index) = index else {
+            return false;
+        };
+        let table = &mut self.tables[index];
+        let before = table.data.memory_size();
+        table.data.rows.clear();
+        table.cursor = 0;
+        let after = table.data.memory_size();
+        self.data_bytes = self.data_bytes + after - before;
         true
     }
 
@@ -224,6 +575,7 @@ impl Database {
         };
         self.data_bytes = other_data + data.memory_size();
         table.data = data;
+        table.cursor = 0;
         true
     }
 
@@ -234,6 +586,7 @@ impl Database {
             .map(|table| TableSnapshot {
                 name: table.name.clone(),
                 status: table.status,
+                cursor: table.cursor,
                 fields: table
                     .data
                     .fields
@@ -301,9 +654,11 @@ impl Database {
                 .checked_add(mem)
                 .filter(|&total| total <= MAX_DATABASE_BYTES)
                 .ok_or_else(|| fail("snapshot database exceeds memory budget"))?;
+            let cursor = table_snap.cursor.min(data.rows.len());
             tables.push(Table {
                 name: table_snap.name,
                 status: table_snap.status,
+                cursor,
                 data,
             });
         }
@@ -463,17 +818,17 @@ impl Field {
     fn parse(column: &str) -> Option<Self> {
         let mut parts = column.split_ascii_whitespace();
         let name = parts.next()?.to_owned();
-        let kind = match parts.next() {
+        let kind = match parts.next().map(str::to_ascii_lowercase).as_deref() {
             None => FieldKind::Text(80),
-            Some("char") => {
+            Some("char" | "cha" | "chr") => {
                 let width = match parts.next() {
                     Some(width) => width.parse::<usize>().ok()?,
                     None => 80,
                 };
-                if width == 0 || width > MAX_TSV_BYTES {
+                if width > MAX_TSV_BYTES {
                     return None;
                 }
-                FieldKind::Text(width)
+                FieldKind::Text(if width == 0 { MAX_TSV_BYTES } else { width })
             }
             Some("int") => FieldKind::Int,
             Some("float") => FieldKind::Float,
@@ -517,8 +872,10 @@ impl Field {
             }
             FieldKind::Flag => return None,
             FieldKind::Text(width) => {
-                // LiveMaker measures text fields in half-width character units.
-                Value::Str(truncate_text(column, width).to_owned())
+                // LiveMaker measures text fields in half-width character units
+                // and encodes line breaks in TSV text cells as literal `\n`.
+                let unescaped = unescape_tsv_text(column);
+                Value::Str(truncate_text(&unescaped, width).to_owned())
             }
         })
     }
@@ -532,6 +889,25 @@ impl Field {
             FieldKind::Text(width) => Value::Str(truncate_text(&value.string()?, width).to_owned()),
         })
     }
+}
+
+/// Convert LiveMaker TSV `\n` line-break escapes into real newlines while
+/// leaving Windows asset paths (e.g. `foo\nav.gal`) untouched.
+fn unescape_tsv_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("\\n") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let lower = text.trim().to_ascii_lowercase();
+    let looks_like_path = [
+        ".gal", ".ogg", ".wav", ".mp3", ".wmv", ".mpg", ".avi", ".lcm", ".lpm", ".lsb", ".lsc",
+        ".txt", ".tsv", ".png", ".jpg", ".bmp", ".cur", ".ico",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext));
+    if looks_like_path {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(text.replace("\\n", "\n"))
 }
 
 /// Cut a text field at the declared half-width unit budget.
@@ -903,5 +1279,57 @@ mod tests {
             set(&mut vm, 0x6d, "名前", "花子", "体重", Value::Int(1)),
             Value::Flag(false)
         );
+    }
+
+    #[test]
+    fn cursor_navigation_mutation_and_tolerant_tsv_parsing_work_end_to_end() {
+        let mut vm = Vm::new("start.lsb").unwrap();
+        let source = "No int\t項目 cha 50\t説明 CHR 0\t画像 CHA 120\r\n\
+                      1\t注意\t一行目\\n二行目\tdir\\nav.gal\r\n\
+                      2\t確認\t次へ\tdir\\next.gal\r\n";
+        let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode(source);
+        vm.insert_text_resource("notes.tsv", &bytes).unwrap();
+
+        assert_eq!(
+            call(&mut vm, 0x57, vec![text("notes"), boolean(false)]),
+            Value::Flag(true)
+        );
+        assert_eq!(call(&mut vm, 0x6b, vec![text("notes.tsv")]), Value::Flag(true));
+        assert_eq!(call(&mut vm, 0x7a, vec![]), Value::Str("notes".into()));
+        assert_eq!(call(&mut vm, 0x65, vec![]), Value::Int(2));
+        assert_eq!(call(&mut vm, 0x66, vec![]), Value::Flag(true));
+        assert_eq!(call(&mut vm, 0x7b, vec![]), Value::Int(0));
+        // Literal \n in prose unescapes to newline; Windows asset paths stay intact.
+        assert_eq!(
+            call(&mut vm, 0x63, vec![text("説明")]),
+            Value::Str("一行目\n二行目".into())
+        );
+        assert_eq!(
+            call(&mut vm, 0x63, vec![text("画像")]),
+            Value::Str("dir\\nav.gal".into())
+        );
+        // Next / Prior / Last / Locate / SetRecNo
+        assert_eq!(call(&mut vm, 0x68, vec![]), Value::Flag(true));
+        assert_eq!(call(&mut vm, 0x7b, vec![]), Value::Int(1));
+        assert_eq!(call(&mut vm, 0x63, vec![text("項目")]), Value::Str("確認".into()));
+        assert_eq!(call(&mut vm, 0x68, vec![]), Value::Flag(false));
+        assert_eq!(call(&mut vm, 0x69, vec![]), Value::Flag(true));
+        assert_eq!(call(&mut vm, 0x6a, vec![text("No"), Operand::Literal(Value::Int(2))]), Value::Flag(true));
+        assert_eq!(call(&mut vm, 0x7b, vec![]), Value::Int(1));
+        assert_eq!(call(&mut vm, 0x64, vec![text("項目"), text("更新")]), Value::Flag(true));
+        assert_eq!(call(&mut vm, 0x63, vec![text("項目")]), Value::Str("更新".into()));
+        // Copy / Insert / Delete / Clear + snapshot cursor preservation
+        assert_eq!(call(&mut vm, 0x74, vec![text("notes"), text("copy")]), Value::Flag(true));
+        assert_eq!(call(&mut vm, 0x58, vec![text("notes")]), Value::Flag(true));
+        assert_eq!(call(&mut vm, 0x5a, vec![Operand::Literal(Value::Int(1))]), Value::Flag(true));
+        let snap = vm.database.snapshot();
+        let restored = Database::restore(snap).unwrap();
+        assert_eq!(restored.get_rec_no(), 1);
+        assert_eq!(call(&mut vm, 0x5b, vec![]), Value::Flag(true));
+        assert_eq!(call(&mut vm, 0x65, vec![]), Value::Int(3));
+        assert_eq!(call(&mut vm, 0x5c, vec![]), Value::Flag(true));
+        assert_eq!(call(&mut vm, 0x65, vec![]), Value::Int(2));
+        assert_eq!(call(&mut vm, 0x78, vec![text("copy")]), Value::Flag(true));
+        assert_eq!(call(&mut vm, 0x65, vec![text("copy")]), Value::Int(0));
     }
 }
