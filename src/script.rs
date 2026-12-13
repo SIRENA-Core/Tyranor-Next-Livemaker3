@@ -410,6 +410,12 @@ enum Script {
     Loaded(Arc<Program>),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EventOrigin {
+    TextInput { root: String },
+    Choice { name: String, callback: String },
+}
+
 #[derive(Debug)]
 struct Frame {
     path: String,
@@ -420,6 +426,7 @@ struct Frame {
     writing: Option<TextRun>,
     pending_callback: Option<(String, String, Vec<Value>)>,
     wait_deadline: Option<u64>,
+    event_origin: Option<EventOrigin>,
 }
 
 impl Frame {
@@ -433,6 +440,7 @@ impl Frame {
             writing: None,
             pending_callback: None,
             wait_deadline: None,
+            event_origin: None,
         }
     }
 }
@@ -1010,7 +1018,12 @@ impl Vm {
             }
         }
         self.scene.text_input = None;
-        if let Err(error) = self.invoke(&callback, &sender, Vec::new()) {
+        if let Err(error) = self.invoke_event(
+            EventOrigin::TextInput { root: input.root },
+            &callback,
+            &sender,
+            Vec::new(),
+        ) {
             self.failed = true;
             return Err(error);
         }
@@ -1930,6 +1943,26 @@ impl Vm {
     }
 
     fn invoke(&mut self, spec: &str, sender: &str, args: Vec<Value>) -> Result<(), ScriptError> {
+        self.invoke_with_origin(None, spec, sender, args)
+    }
+
+    fn invoke_event(
+        &mut self,
+        origin: EventOrigin,
+        spec: &str,
+        sender: &str,
+        args: Vec<Value>,
+    ) -> Result<(), ScriptError> {
+        self.invoke_with_origin(Some(origin), spec, sender, args)
+    }
+
+    fn invoke_with_origin(
+        &mut self,
+        origin: Option<EventOrigin>,
+        spec: &str,
+        sender: &str,
+        args: Vec<Value>,
+    ) -> Result<(), ScriptError> {
         let (script, label) = spec.rsplit_once(':').unwrap_or((spec, ""));
         let path = script_key(script)?;
         let line = if label.is_empty() {
@@ -1946,9 +1979,70 @@ impl Vm {
                 .or_else(|| label.parse().ok())
                 .ok_or_else(|| fail(format!("{path}: missing callback label {label:?}")))?
         };
-        self.enter_call(&Target { path, line }, "", args)?;
+        if let Some(ref origin) = origin {
+            if let Some(target_depth) = self.stale_event_depth(origin) {
+                self.unwind_to_depth(target_depth)?;
+            }
+        }
+        self.enter_call_with_origin(&Target { path, line }, "", args, origin)?;
         self.variables
             .assign("@Sender".into(), Value::Str(sender.to_owned()))
+    }
+
+    /// Detects an earlier interactive callback for the same UI event that never
+    /// returned (e.g. a save-name validation handler that jumps back to the wait
+    /// loop or re-opens the same input dialog on empty input). Unwinding back to
+    /// its caller prevents repeated submissions from exhausting `CALL_LIMIT` or
+    /// re-running post-wait code multiple times once the dialog finally closes.
+    fn stale_event_depth(&self, origin: &EventOrigin) -> Option<usize> {
+        for depth in (1..=self.calls.len()).rev() {
+            let frame = if depth == self.calls.len() {
+                &self.frame
+            } else {
+                &self.calls[depth].0
+            };
+            let matches = match (&frame.event_origin, origin) {
+                (
+                    Some(EventOrigin::TextInput { root: existing }),
+                    EventOrigin::TextInput { root },
+                ) => existing == root,
+                (
+                    Some(EventOrigin::Choice {
+                        name: n1,
+                        callback: c1,
+                    }),
+                    EventOrigin::Choice {
+                        name: n2,
+                        callback: c2,
+                    },
+                ) => {
+                    n1 == n2
+                        && c1 == c2
+                        && self.calls[depth - 1].0.path == self.frame.path
+                        && self.calls[depth - 1].0.pc == self.frame.pc
+                }
+                _ => false,
+            };
+            if matches {
+                return Some(depth);
+            }
+        }
+        None
+    }
+
+    fn unwind_to_depth(&mut self, target_depth: usize) -> Result<(), ScriptError> {
+        while self.calls.len() >= target_depth {
+            let Some((caller, previous_result, previous_sender)) = self.calls.pop() else {
+                break;
+            };
+            self.variables.leave_frame();
+            self.variables
+                .assign("@Result".to_owned(), previous_result)?;
+            self.variables
+                .assign("@Sender".to_owned(), previous_sender)?;
+            self.frame = caller;
+        }
+        self.set_arguments()
     }
 
     fn destination(&mut self, target: &Target) -> Result<(String, usize), ScriptError> {
@@ -1994,6 +2088,16 @@ impl Vm {
         result: &str,
         args: Vec<Value>,
     ) -> Result<(), ScriptError> {
+        self.enter_call_with_origin(target, result, args, None)
+    }
+
+    fn enter_call_with_origin(
+        &mut self,
+        target: &Target,
+        result: &str,
+        args: Vec<Value>,
+        event_origin: Option<EventOrigin>,
+    ) -> Result<(), ScriptError> {
         if self.calls.len() >= CALL_LIMIT {
             return Err(fail("script call stack limit exceeded"));
         }
@@ -2009,6 +2113,7 @@ impl Vm {
                 writing: None,
                 pending_callback: None,
                 wait_deadline: None,
+                event_origin,
             },
         );
         let saved_result = self.variables.read("@Result").unwrap_or_default();
@@ -2350,7 +2455,15 @@ impl Vm {
                 .assign("@SelStr".to_owned(), Value::Str(label))?;
             self.variables
                 .assign("@SelIndex".to_owned(), Value::Int(index as i32))?;
-            return self.invoke(&callback, &name, Vec::new());
+            return self.invoke_event(
+                EventOrigin::Choice {
+                    name: name.clone(),
+                    callback: callback.clone(),
+                },
+                &callback,
+                &name,
+                Vec::new(),
+            );
         }
         let name = self
             .presented_menu
@@ -2380,7 +2493,15 @@ impl Vm {
             self.remove_object(&name);
         }
         if click.is_empty() {
-            self.invoke(&callback, &name, args)
+            self.invoke_event(
+                EventOrigin::Choice {
+                    name: name.clone(),
+                    callback: callback.clone(),
+                },
+                &callback,
+                &name,
+                args,
+            )
         } else {
             self.frame.pending_callback = Some((callback, name.clone(), args.clone()));
             self.invoke(&click, &name, args)
@@ -5333,6 +5454,221 @@ mod tests {
             Value::Array(Arc::new(Vec::new()))
         );
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn repeated_empty_save_name_submissions_do_not_overflow_call_stack() {
+        // Mirrors a save-name dialog whose OK callback jumps back to the wait
+        // loop instead of exiting when the edit box is blank.
+        let mut vm = program_vm(vec![
+            Command::Declare {
+                name: "done".into(),
+                kind: 1,
+                initial: number(0),
+                scope: 0,
+            },
+            Command::Declare {
+                name: "saved_count".into(),
+                kind: 1,
+                initial: number(0),
+                scope: 0,
+            },
+            Command::Box(BTreeMap::from([(1, string("dlg"))])),
+            Command::Edit(BTreeMap::from([
+                (1, string("dlg_edit")),
+                (2, string("dlg")),
+                (TEXT, string("")),
+            ])),
+            Command::Button(BTreeMap::from([
+                (1, string("dlg_ok")),
+                (2, string("dlg")),
+                (TEXT, string("OK")),
+                (HANDLE_KEY, number(1)),
+                (TIMER_CALLBACK, string("start.lsb:on_ok")),
+            ])),
+            Command::Calc(Expression(vec![Operation {
+                opcode: 1,
+                destination: "@ActiveCompo".into(),
+                function: None,
+                args: vec![Operand::Literal(Value::Str("dlg_edit".into()))],
+            }])),
+            Command::Label("wait_loop".into()),
+            wait_for(
+                Expression(vec![Operation {
+                    opcode: 0x0c,
+                    destination: String::new(),
+                    function: None,
+                    args: vec![
+                        Operand::Variable("done".into()),
+                        Operand::Literal(Value::Int(0)),
+                    ],
+                }]),
+                0,
+            ),
+            Command::Calc(Expression(vec![Operation {
+                opcode: 2,
+                destination: "saved_count".into(),
+                function: None,
+                args: vec![
+                    Operand::Variable("saved_count".into()),
+                    Operand::Literal(Value::Int(1)),
+                ],
+            }])),
+            Command::Terminate,
+            Command::Label("on_ok".into()),
+            Command::GetProperty {
+                name: string("dlg_edit"),
+                property: string("TEXT"),
+                result: "entered".into(),
+            },
+            Command::Jump(
+                Target {
+                    path: "start.lsb".into(),
+                    line: 6,
+                },
+                Expression(vec![Operation {
+                    opcode: 0x0c,
+                    destination: String::new(),
+                    function: None,
+                    args: vec![
+                        Operand::Variable("entered".into()),
+                        Operand::Literal(Value::Str(String::new())),
+                    ],
+                }]),
+            ),
+            Command::Calc(Expression(vec![Operation {
+                opcode: 1,
+                destination: "done".into(),
+                function: None,
+                args: vec![Operand::Literal(Value::Int(1))],
+            }])),
+            Command::Exit(literal(Value::Flag(true))),
+        ]);
+        let initial = vm.advance(None).unwrap();
+        assert!(initial.text_input.is_some());
+        for _ in 0..100 {
+            let scene = vm.submit_text(Some(&[String::new()])).unwrap();
+            assert!(scene.text_input.is_some());
+            assert!(
+                vm.calls.len() <= 2,
+                "call stack grew to {} on repeated empty submissions",
+                vm.calls.len()
+            );
+        }
+        let finished = vm.submit_text(Some(&["Hero".into()])).unwrap();
+        assert!(finished.finished);
+        assert_eq!(vm.variables.read("saved_count").unwrap(), Value::Int(1));
+    }
+
+    #[test]
+    fn nested_different_dialogs_preserve_their_call_frames() {
+        let mut vm = program_vm(vec![
+            Command::Declare {
+                name: "outer_done".into(),
+                kind: 1,
+                initial: number(0),
+                scope: 0,
+            },
+            Command::Declare {
+                name: "inner_done".into(),
+                kind: 1,
+                initial: number(0),
+                scope: 0,
+            },
+            Command::Declare {
+                name: "confirmed".into(),
+                kind: 1,
+                initial: number(0),
+                scope: 0,
+            },
+            Command::Box(BTreeMap::from([(1, string("outer"))])),
+            Command::Edit(BTreeMap::from([
+                (1, string("outer_edit")),
+                (2, string("outer")),
+            ])),
+            Command::Button(BTreeMap::from([
+                (1, string("outer_ok")),
+                (2, string("outer")),
+                (TEXT, string("OK")),
+                (HANDLE_KEY, number(1)),
+                (TIMER_CALLBACK, string("start.lsb:outer_ok")),
+            ])),
+            Command::Calc(Expression(vec![Operation {
+                opcode: 1,
+                destination: "@ActiveCompo".into(),
+                function: None,
+                args: vec![Operand::Literal(Value::Str("outer_edit".into()))],
+            }])),
+            wait_for(
+                Expression(vec![Operation {
+                    opcode: 0x0c,
+                    destination: String::new(),
+                    function: None,
+                    args: vec![
+                        Operand::Variable("outer_done".into()),
+                        Operand::Literal(Value::Int(0)),
+                    ],
+                }]),
+                0,
+            ),
+            Command::Terminate,
+            Command::Label("outer_ok".into()),
+            Command::Box(BTreeMap::from([(1, string("inner"))])),
+            Command::Button(BTreeMap::from([
+                (1, string("inner_ok")),
+                (2, string("inner")),
+                (TEXT, string("Confirm")),
+                (HANDLE_KEY, number(1)),
+                (TIMER_CALLBACK, string("start.lsb:inner_ok")),
+            ])),
+            Command::Calc(Expression(vec![Operation {
+                opcode: 1,
+                destination: "@ActiveCompo".into(),
+                function: None,
+                args: vec![Operand::Literal(Value::Str("inner_ok".into()))],
+            }])),
+            wait_for(
+                Expression(vec![Operation {
+                    opcode: 0x0c,
+                    destination: String::new(),
+                    function: None,
+                    args: vec![
+                        Operand::Variable("inner_done".into()),
+                        Operand::Literal(Value::Int(0)),
+                    ],
+                }]),
+                0,
+            ),
+            Command::Calc(Expression(vec![Operation {
+                opcode: 1,
+                destination: "confirmed".into(),
+                function: None,
+                args: vec![Operand::Literal(Value::Int(1))],
+            }])),
+            Command::Calc(Expression(vec![Operation {
+                opcode: 1,
+                destination: "outer_done".into(),
+                function: None,
+                args: vec![Operand::Literal(Value::Int(1))],
+            }])),
+            Command::Exit(literal(Value::Flag(true))),
+            Command::Label("inner_ok".into()),
+            Command::Calc(Expression(vec![Operation {
+                opcode: 1,
+                destination: "inner_done".into(),
+                function: None,
+                args: vec![Operand::Literal(Value::Int(1))],
+            }])),
+            Command::Exit(literal(Value::Flag(true))),
+        ]);
+        let scene = vm.advance(None).unwrap();
+        assert_eq!(scene.text_input.as_ref().unwrap().fields.len(), 1);
+        let confirm = vm.submit_text(Some(&["Slot 1".into()])).unwrap();
+        assert_eq!(confirm.text_input.as_ref().unwrap().fields.len(), 0);
+        assert_eq!(confirm.text_input.as_ref().unwrap().submit_label, "Confirm");
+        let done = vm.submit_text(Some(&[])).unwrap();
+        assert!(done.finished);
+        assert_eq!(vm.variables.read("confirmed").unwrap(), Value::Int(1));
     }
 
     #[test]
