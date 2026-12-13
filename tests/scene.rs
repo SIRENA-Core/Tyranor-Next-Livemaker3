@@ -9,7 +9,10 @@ fn fixture() -> PathBuf {
 #[test]
 fn reads_live_project_and_artwork_from_the_same_vf() {
     let path = fixture();
-    assert_eq!(find_game(path.parent().unwrap()).unwrap(), path);
+    assert_eq!(
+        find_game(path.parent().unwrap()).unwrap(),
+        std::fs::canonicalize(&path).unwrap()
+    );
     let mut archive = Archive::open(&path).unwrap();
     assert_eq!(archive.version, 102);
     let project = archive.read("LIVE.LPB").unwrap();

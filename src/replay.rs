@@ -7,8 +7,11 @@ use crate::{
     GameSession, Input, MAX_INPUTS,
 };
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+#[cfg(not(unix))]
+use std::time::SystemTime;
 
 /// Initialization charts that declare the engine's system variables and build
 /// the standard window components before a late field starts. The same charts
@@ -17,6 +20,7 @@ const INIT_CHARTS: [&str; 2] = ["ゲームメイン.lsb", r"ノベルシステ�
 /// Map dispatcher chart that selects the field chart from the saved location.
 const MAP_DISPATCHER: &str = "00000E83.lsb";
 
+#[cfg(unix)]
 #[derive(PartialEq, Eq)]
 struct FileStamp {
     inode: u64,
@@ -26,6 +30,14 @@ struct FileStamp {
     ctime: (i64, i64),
 }
 
+#[cfg(not(unix))]
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    length: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+}
+
 impl FileStamp {
     fn read(path: &Path) -> Result<Self> {
         let m =
@@ -33,13 +45,24 @@ impl FileStamp {
         if !m.is_file() {
             return Err("Expected a regular game file".into());
         }
-        Ok(Self {
-            inode: m.ino(),
-            device: m.dev(),
-            length: m.len(),
-            mtime: (m.mtime(), m.mtime_nsec()),
-            ctime: (m.ctime(), m.ctime_nsec()),
-        })
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                inode: m.ino(),
+                device: m.dev(),
+                length: m.len(),
+                mtime: (m.mtime(), m.mtime_nsec()),
+                ctime: (m.ctime(), m.ctime_nsec()),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                length: m.len(),
+                modified: m.modified().ok(),
+                created: m.created().ok(),
+            })
+        }
     }
 }
 
