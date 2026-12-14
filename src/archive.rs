@@ -1,5 +1,5 @@
 //! Read-only LiveMaker 3 VF directory. Assets are read in place and never extracted.
-use encoding_rs::SHIFT_JIS;
+use encoding_rs::{GBK, SHIFT_JIS};
 use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 
 pub type Result<T> = std::result::Result<T, String>;
 
-pub const MAX_ASSET: u64 = 32 * 1024 * 1024;
-const MAX_NAMES: usize = 2 * 1024 * 1024;
-const MAX_ENTRIES: u32 = 32768;
+pub const MAX_ASSET: u64 = 128 * 1024 * 1024;
+const MAX_NAMES: usize = 4 * 1024 * 1024;
+const MAX_ENTRIES: u32 = 65536;
 const SEED: u32 = 0x75d6ee39;
 
 #[derive(Debug)]
@@ -20,6 +20,7 @@ pub struct Entry {
     size: u64,
     method: u8,
     flag: u8,
+    disk_path: Option<PathBuf>,
 }
 
 struct ArchivePart {
@@ -28,8 +29,13 @@ struct ArchivePart {
     len: u64,
 }
 
+enum ArchiveBackend {
+    Vf(Vec<ArchivePart>),
+    Directory,
+}
+
 pub struct Archive {
-    parts: Vec<ArchivePart>,
+    backend: ArchiveBackend,
     pub version: u32,
     entries: BTreeMap<String, Entry>,
     /// Container path the archive was opened from; its parent is the game folder.
@@ -255,7 +261,80 @@ impl Archive {
         Self::open_internal(path, true)
     }
 
+    fn open_directory(root: &Path, source: PathBuf, lenient: bool) -> Result<Self> {
+        let mut entries = BTreeMap::new();
+        let mut stack = vec![(root.to_path_buf(), String::new())];
+        while let Some((dir, prefix)) = stack.pop() {
+            let mut items = Vec::new();
+            for item in std::fs::read_dir(&dir)
+                .map_err(|e| format!("Reading LiveMaker project folder {}: {e}", dir.display()))?
+            {
+                items.push(item.map_err(|e| e.to_string())?);
+            }
+            items.sort_by_key(|item| item.file_name());
+            for item in items {
+                let file_type = item.file_type().map_err(|e| e.to_string())?;
+                let Some(segment) = item.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let rel = if prefix.is_empty() {
+                    segment
+                } else {
+                    format!("{prefix}/{segment}")
+                };
+                let full_path = item.path();
+                if file_type.is_dir() {
+                    if !rel.eq_ignore_ascii_case("livemaker-saves") {
+                        stack.push((full_path, rel));
+                    }
+                    continue;
+                }
+                if !file_type.is_file() {
+                    continue;
+                }
+                let Ok(index) = key(&rel) else {
+                    if lenient {
+                        continue;
+                    }
+                    return Err(format!("Invalid project member name: {rel:?}"));
+                };
+                let size = item.metadata().map_err(|e| e.to_string())?.len();
+                entries.insert(
+                    index,
+                    Entry {
+                        name: rel,
+                        offset: 0,
+                        size,
+                        method: 1,
+                        flag: 0,
+                        disk_path: Some(full_path),
+                    },
+                );
+                if entries.len() > MAX_ENTRIES as usize {
+                    return Err("Too many project entries".into());
+                }
+            }
+        }
+        Ok(Self {
+            backend: ArchiveBackend::Directory,
+            version: 0,
+            entries,
+            source,
+        })
+    }
+
     fn open_internal(path: &Path, lenient: bool) -> Result<Self> {
+        if path.is_dir() {
+            return Self::open_directory(path, path.join("live.lpb"), lenient);
+        }
+        if path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("live.lpb"))
+        {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                return Self::open_directory(parent, path.to_owned(), lenient);
+            }
+        }
         let ext = path.extension().unwrap_or_default();
         let index = if ext.eq_ignore_ascii_case("dat") {
             sibling(path, "ext")?
@@ -296,7 +375,7 @@ impl Archive {
             return Err("Missing LiveMaker VF signature".into());
         }
         let version = word(&mut r)?;
-        if !(100..=102).contains(&version) {
+        if version < 100 {
             return Err(format!("Unsupported VF archive version {version}"));
         }
         let count = word(&mut r)?;
@@ -319,7 +398,8 @@ impl Archive {
             }
             let name = SHIFT_JIS
                 .decode_without_bom_handling_and_without_replacement(&bytes)
-                .ok_or("Invalid CP932 filename")?
+                .or_else(|| GBK.decode_without_bom_handling_and_without_replacement(&bytes))
+                .ok_or("Invalid CP932/GBK filename")?
                 .into_owned();
             names.push(name);
         }
@@ -424,15 +504,17 @@ impl Archive {
                         size,
                         method: methods[i],
                         flag: flags[i],
+                        disk_path: None,
                     },
                 )
                 .is_some()
+                && !lenient
             {
                 return Err("Duplicate VF member name".into());
             }
         }
         Ok(Self {
-            parts,
+            backend: ArchiveBackend::Vf(parts),
             version,
             entries,
             source: path.to_owned(),
@@ -440,12 +522,12 @@ impl Archive {
     }
 
     fn read_range(&mut self, mut offset: u64, mut dst: &mut [u8]) -> Result<()> {
+        let ArchiveBackend::Vf(parts) = &mut self.backend else {
+            return Err("VF range read called on directory project".into());
+        };
         while !dst.is_empty() {
-            let part_index = self
-                .parts
-                .partition_point(|part| part.start + part.len <= offset);
-            let part = self
-                .parts
+            let part_index = parts.partition_point(|part| part.start + part.len <= offset);
+            let part = parts
                 .get_mut(part_index)
                 .ok_or("VF read extends past archive end")?;
             let local = offset - part.start;
@@ -476,7 +558,13 @@ impl Archive {
     /// Read an image header without loading the entire image when stored verbatim.
     pub fn prefix(&mut self, name: &str, limit: usize) -> Result<Vec<u8>> {
         let entry = self.entries.get(&key(name)?).ok_or("Missing VF member")?;
-        if entry.method != 1 || entry.flag != 0 {
+        if let Some(disk_path) = &entry.disk_path {
+            let (mut file, size) = open_regular(disk_path)?;
+            let mut data = vec![0; size.min(limit as u64) as usize];
+            read_exact(&mut file, &mut data)?;
+            return Ok(data);
+        }
+        if entry.method != 1 {
             let mut data = self.read(name)?;
             data.truncate(limit);
             return Ok(data);
@@ -492,15 +580,19 @@ impl Archive {
             .entries
             .get(&key(name)?)
             .ok_or_else(|| format!("Missing VF member {name}"))?;
-        // Methods 0/1 are plain or zlib; 2/3 are LiveMaker Pro scrambled
-        // (method 3 combines scrambling with zlib). The per-entry flag only
-        // changes checksum semantics, so scrambled members ignore 0/1 flags.
-        let supported = match entry.method {
-            0 | 1 => entry.flag == 0,
-            2 | 3 => entry.flag <= 1,
-            _ => false,
-        };
-        if !supported {
+        if let Some(disk_path) = entry.disk_path.clone() {
+            let (mut file, size) = open_regular(&disk_path)?;
+            if size > MAX_ASSET {
+                return Err(format!("Project file {name} exceeds the size limit"));
+            }
+            let mut data = vec![0; size as usize];
+            read_exact(&mut file, &mut data)?;
+            return Ok(data);
+        }
+        // Methods 0/1 are zlib/uncompressed; 2/3 are LiveMaker Pro scrambled
+        // (method 3 combines scrambling with zlib). Per pylivemaker, encrypt_flag
+        // only controls checksum computation and does not alter decompression.
+        if entry.method > 3 {
             return Err(format!(
                 "Unsupported encoding {} (flag {}) for {name}",
                 entry.method, entry.flag

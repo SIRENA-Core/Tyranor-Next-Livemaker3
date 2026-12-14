@@ -25,6 +25,7 @@ pub fn find_game(dir: &Path) -> Result<PathBuf> {
         .canonicalize()
         .map_err(|e| format!("Game folder: {e}"))?;
     let mut matches = Vec::new();
+    let mut loose_lpb = None;
     for item in std::fs::read_dir(&dir).map_err(|e| format!("Reading game folder: {e}"))? {
         let item = item.map_err(|e| e.to_string())?;
         if item.file_name().eq_ignore_ascii_case("game.dat") {
@@ -32,11 +33,15 @@ pub fn find_game(dir: &Path) -> Result<PathBuf> {
                 return Err("game.dat must be a regular file".into());
             }
             matches.push(item.path());
+        } else if item.file_name().eq_ignore_ascii_case("live.lpb")
+            && item.file_type().map_err(|e| e.to_string())?.is_file()
+        {
+            loose_lpb = Some(item.path());
         }
     }
     match matches.len() {
         1 => Ok(matches.remove(0)),
-        0 => Err("No game.dat in the game folder".into()),
+        0 => loose_lpb.ok_or_else(|| "No game.dat or live.lpb in the game folder".into()),
         _ => Err("Ambiguous game.dat filename".into()),
     }
 }

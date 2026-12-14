@@ -1,6 +1,6 @@
 //! Image selection menus stored by LiveMaker's preview menu editor.
 use crate::archive::{key, Result};
-use encoding_rs::{Encoding, SHIFT_JIS, UTF_8};
+use encoding_rs::{Encoding, GBK, SHIFT_JIS, UTF_8};
 use roxmltree::{Document, ParsingOptions};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -93,7 +93,7 @@ pub fn parse(path: &str, data: &[u8]) -> Result<Vec<MenuButton>> {
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
         .ok_or("Invalid LPM version")?;
-    if !(100..=106).contains(&version) {
+    if version < 100 {
         return Err(format!("Unsupported LPM version {version}"));
     }
     r.take(8)?;
@@ -168,7 +168,10 @@ fn parse_xml(path: &str, data: &[u8]) -> Result<Vec<MenuButton>> {
         .and_then(|node| node.text())
         .ok_or("Missing XML LPM version")?
         .trim();
-    if version != "200" {
+    let version_num = version
+        .parse::<u16>()
+        .map_err(|_| format!("Unsupported XML LPM version {version:?}"))?;
+    if version_num < 200 {
         return Err(format!("Unsupported XML LPM version {version:?}"));
     }
     let list = root
@@ -239,13 +242,19 @@ fn decode_xml(data: &[u8]) -> Result<Cow<'_, str>> {
                 .split_once(quote)
                 .ok_or("Invalid XML LPM encoding attribute")?;
             encoding = Encoding::for_label(label.as_bytes())
-                .filter(|encoding| *encoding == UTF_8 || *encoding == SHIFT_JIS)
+                .filter(|encoding| *encoding == UTF_8 || *encoding == SHIFT_JIS || *encoding == GBK)
                 .ok_or("Unsupported XML LPM encoding")?;
         }
     }
-    encoding
-        .decode_without_bom_handling_and_without_replacement(data)
-        .ok_or_else(|| "Invalid XML LPM text encoding".into())
+    if let Some(decoded) = encoding.decode_without_bom_handling_and_without_replacement(data) {
+        return Ok(decoded);
+    }
+    if encoding == SHIFT_JIS {
+        if let Some(decoded) = GBK.decode_without_bom_handling_and_without_replacement(data) {
+            return Ok(decoded);
+        }
+    }
+    Err("Invalid XML LPM text encoding".into())
 }
 
 #[cfg(test)]
