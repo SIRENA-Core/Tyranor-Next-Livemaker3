@@ -98,6 +98,7 @@ struct Cached {
 pub(crate) struct ReplayCache {
     game: Option<Cached>,
     revision: u64,
+    save_root: Option<PathBuf>,
 }
 
 impl ReplayCache {
@@ -105,10 +106,19 @@ impl ReplayCache {
         Self {
             game: None,
             revision: 0,
+            save_root: None,
         }
     }
     pub fn clear(&mut self) {
         self.game = None;
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn set_save_root(&mut self, save_root: Option<PathBuf>) {
+        if self.save_root != save_root {
+            self.save_root = save_root;
+            self.game = None;
+        }
     }
 
     /// Starts a session from a decoded native `save.dat` slot and installs it
@@ -130,7 +140,7 @@ impl ReplayCache {
         let mut saves = SaveArchive::open(save_path)?;
         let slot = saves.read_slot(slot)?;
         let mut archive = Archive::open(path)?;
-        let mut session = GameSession::open(&mut archive)?;
+        let mut session = GameSession::open_with_save_root(&mut archive, self.save_root.as_deref())?;
         let explicit = (!target.trim().is_empty()).then_some(target.trim());
         session.import_save_slot(&slot, explicit)?;
         let same_files = self.game.as_ref().is_some_and(|g| g.files == files);
@@ -161,7 +171,9 @@ impl ReplayCache {
             return Ok((self.game.as_ref().unwrap().session.scene(), self.revision));
         }
         self.revision = self.revision.wrapping_add(1);
-        let session = Archive::open(path).and_then(|mut archive| GameSession::open(&mut archive))?;
+        let save_root = self.save_root.as_deref();
+        let session = Archive::open(path)
+            .and_then(|mut archive| GameSession::open_with_save_root(&mut archive, save_root))?;
         let cached = Cached {
             files,
             history: Some(vec![]),
@@ -222,7 +234,8 @@ impl ReplayCache {
         let files = GameFiles::read(path)?;
         let same_files = self.game.as_ref().is_some_and(|g| g.files == files);
         let mut archive = Archive::open(path)?;
-        let session = GameSession::from_snapshot(&mut archive, snapshot)?;
+        let session =
+            GameSession::from_snapshot_with_save_root(&mut archive, snapshot, self.save_root.as_deref())?;
         if !same_files {
             self.revision = self.revision.wrapping_add(1);
         }
@@ -267,8 +280,10 @@ impl ReplayCache {
                 if !same_files {
                     self.revision = self.revision.wrapping_add(1);
                 }
-                let session =
-                    Archive::open(path).and_then(|mut archive| GameSession::open(&mut archive));
+                let save_root = self.save_root.as_deref();
+                let session = Archive::open(path).and_then(|mut archive| {
+                    GameSession::open_with_save_root(&mut archive, save_root)
+                });
                 match session {
                     Ok(session) => Cached {
                         session,

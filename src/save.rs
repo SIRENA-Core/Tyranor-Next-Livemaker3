@@ -795,28 +795,26 @@ fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     ))
 }
 
-/// Path of slot `slot` below the game folder, or `None` for an invalid number.
-pub fn slot_path(folder: &Path, slot: i32) -> Option<PathBuf> {
+/// Path of slot `slot` below a host-managed save root (`<save_root>/native/slot-<N>.json`),
+/// or `None` for an invalid number.
+pub fn slot_path_in_save_root(save_root: &Path, slot: i32) -> Option<PathBuf> {
     if !(0..=MAX_SLOT).contains(&slot) {
         return None;
     }
-    Some(
-        folder
-            .join("livemaker-saves")
-            .join("native")
-            .join(format!("slot-{slot}.json")),
-    )
+    Some(save_root.join("native").join(format!("slot-{slot}.json")))
 }
 
-/// Caption stored for `slot`, or `""` when the slot is missing or unreadable.
-///
-/// An empty caption is how the original save UI represents an unused slot: the
-/// load script exits when `GetSaveCaption(slot) == ""`.
-pub fn read_caption(folder: Option<&Path>, slot: i32) -> String {
-    let Some(folder) = folder else {
+/// Path of slot `slot` below the game folder, or `None` for an invalid number.
+pub fn slot_path(folder: &Path, slot: i32) -> Option<PathBuf> {
+    slot_path_in_save_root(&folder.join("livemaker-saves"), slot)
+}
+
+/// Caption stored for `slot` below `save_root`, or `""` when missing or unreadable.
+pub fn read_caption_from_save_root(save_root: Option<&Path>, slot: i32) -> String {
+    let Some(save_root) = save_root else {
         return String::new();
     };
-    let Some(path) = slot_path(folder, slot) else {
+    let Some(path) = slot_path_in_save_root(save_root, slot) else {
         return String::new();
     };
     let Ok(bytes) = fs::read(&path) else {
@@ -826,6 +824,15 @@ pub fn read_caption(folder: Option<&Path>, slot: i32) -> String {
         return String::new();
     }
     parse_caption(&bytes)
+}
+
+/// Caption stored for `slot`, or `""` when the slot is missing or unreadable.
+///
+/// An empty caption is how the original save UI represents an unused slot: the
+/// load script exits when `GetSaveCaption(slot) == ""`.
+pub fn read_caption(folder: Option<&Path>, slot: i32) -> String {
+    let save_root = folder.map(|dir| dir.join("livemaker-saves"));
+    read_caption_from_save_root(save_root.as_deref(), slot)
 }
 
 fn parse_caption(bytes: &[u8]) -> String {

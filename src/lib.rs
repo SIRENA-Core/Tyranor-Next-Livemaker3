@@ -18,32 +18,129 @@ use std::path::{Path, PathBuf};
 pub const MAX_INPUTS: usize = 4096;
 const MAX_SCRIPTS_BYTES: usize = 128 * 1024 * 1024;
 
-/// The runtime module's directory contract is a single file named game.dat.
-/// CLI inspection additionally accepts an explicit standalone DAT or appended EXE.
+/// Discovers the LiveMaker game container inside `dir` without writing to `dir`.
+///
+/// Search order:
+/// 1. `game.dat` (case-insensitive) for backward compatibility with standalone/external VF layouts.
+/// 2. Any `<stem>.ext` + `<stem>.dat` pair (excluding `save.ext`) whose index opens with `live.lpb`.
+/// 3. Any other `*.dat` (excluding `save.dat`) that opens as a LiveMaker archive with `live.lpb`.
+/// 4. Any `*.exe` carrying an appended LiveMaker VF container (`MZ` + trailing `lv` + `live.lpb`).
 pub fn find_game(dir: &Path) -> Result<PathBuf> {
     let dir = dir
         .canonicalize()
         .map_err(|e| format!("Game folder: {e}"))?;
-    let mut matches = Vec::new();
-    let mut loose_lpb = None;
+    let mut entries = Vec::new();
     for item in std::fs::read_dir(&dir).map_err(|e| format!("Reading game folder: {e}"))? {
         let item = item.map_err(|e| e.to_string())?;
-        if item.file_name().eq_ignore_ascii_case("game.dat") {
-            if !item.file_type().map_err(|e| e.to_string())?.is_file() {
+        let file_name = item.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let is_file = item.file_type().map_err(|e| e.to_string())?.is_file();
+        entries.push((name.to_ascii_lowercase(), is_file, item.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // 1. Explicit game.dat contract (prefer valid game.dat; keep an invalid game.dat as fallback
+    // so an unrelated game.dat does not shadow a valid .ext/.dat, .exe, or loose live.lpb).
+    let mut game_dat = Vec::new();
+    for (lower, is_file, path) in &entries {
+        if lower == "game.dat" {
+            if !*is_file {
                 return Err("game.dat must be a regular file".into());
             }
-            matches.push(item.path());
-        } else if item.file_name().eq_ignore_ascii_case("live.lpb")
-            && item.file_type().map_err(|e| e.to_string())?.is_file()
-        {
-            loose_lpb = Some(item.path());
+            game_dat.push(path.clone());
         }
     }
-    match matches.len() {
-        1 => Ok(matches.remove(0)),
-        0 => loose_lpb.ok_or_else(|| "No game.dat or live.lpb in the game folder".into()),
-        _ => Err("Ambiguous game.dat filename".into()),
+    let fallback_game_dat = match game_dat.len() {
+        1 => {
+            let candidate = game_dat.remove(0);
+            if is_live_maker_game_archive(&candidate) {
+                return Ok(candidate);
+            }
+            Some(candidate)
+        }
+        n if n > 1 => return Err("Ambiguous game.dat filename".into()),
+        _ => None,
+    };
+
+    // 2. External VF index pair: <stem>.ext + <stem>.dat (excluding save.ext).
+    let mut ext_pairs = Vec::new();
+    for (lower, is_file, path) in &entries {
+        if !*is_file || !lower.ends_with(".ext") || lower == "save.ext" {
+            continue;
+        }
+        if let Ok(Some(dat)) = archive::sibling(path, "dat") {
+            if is_live_maker_game_archive(&dat) {
+                ext_pairs.push(dat);
+            }
+        }
     }
+    if ext_pairs.len() == 1 {
+        return Ok(ext_pairs.remove(0));
+    }
+    if ext_pairs.len() > 1 {
+        return Err("Ambiguous LiveMaker .ext/.dat archives in game folder".into());
+    }
+
+    // 3. Other standalone *.dat containers (excluding save.dat).
+    let mut other_dats = Vec::new();
+    for (lower, is_file, path) in &entries {
+        if !*is_file || !lower.ends_with(".dat") || lower == "save.dat" {
+            continue;
+        }
+        if is_live_maker_game_archive(path) {
+            other_dats.push(path.clone());
+        }
+    }
+    if other_dats.len() == 1 {
+        return Ok(other_dats.remove(0));
+    }
+    if other_dats.len() > 1 {
+        return Err("Ambiguous LiveMaker .dat archives in game folder".into());
+    }
+
+    // 4. Appended-VF Windows executable (*.exe with MZ header + trailing `lv` + `vf` + `live.lpb`).
+    let mut exes = Vec::new();
+    for (lower, is_file, path) in &entries {
+        if !*is_file || !lower.ends_with(".exe") {
+            continue;
+        }
+        if is_live_maker_game_archive(path) {
+            exes.push(path.clone());
+        }
+    }
+    match exes.len() {
+        1 => return Ok(exes.remove(0)),
+        n if n > 1 => return Err("Ambiguous LiveMaker executables in game folder".into()),
+        _ => {}
+    }
+
+    // 5. Unpacked / loose-file project folder containing `live.lpb` directly on disk.
+    for (lower, is_file, path) in &entries {
+        if *is_file && lower == "live.lpb" {
+            return Ok(path.clone());
+        }
+    }
+
+    if let Some(candidate) = fallback_game_dat {
+        return Ok(candidate);
+    }
+
+    Err(
+        "No LiveMaker game archive (game.dat, .ext/.dat, VF .exe, or loose live.lpb) in the game folder"
+            .into(),
+    )
+}
+
+fn is_live_maker_game_archive(path: &Path) -> bool {
+    let Ok(archive) = Archive::open_lenient(path) else {
+        return false;
+    };
+    let found = archive
+        .entries()
+        .any(|entry| entry.name.eq_ignore_ascii_case("live.lpb"));
+    found
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +166,7 @@ pub struct GameSession {
 impl GameSession {
     fn load_archive(
         archive: &mut Archive,
+        save_root: Option<&Path>,
     ) -> Result<(script::Vm, String, String, HashSet<String>, i32, i32)> {
         let project = project::Project::parse(&archive.read("live.lpb")?)?;
         let mut vm = script::Vm::new(&project.entry).map_err(|e| e.to_string())?;
@@ -76,6 +174,9 @@ impl GameSession {
         // A bare relative file name has no usable parent; keep the slot bridge off.
         if let Some(folder) = archive.source().parent().filter(|path| !path.as_os_str().is_empty()) {
             vm.set_game_folder(folder);
+        }
+        if let Some(root) = save_root {
+            vm.set_save_root(root);
         }
         let width = project.width;
         let height = project.height;
@@ -130,8 +231,12 @@ impl GameSession {
     }
 
     pub fn open(archive: &mut Archive) -> Result<Self> {
+        Self::open_with_save_root(archive, None)
+    }
+
+    pub fn open_with_save_root(archive: &mut Archive, save_root: Option<&Path>) -> Result<Self> {
         let (mut vm, project_title, entry, script_keys, width, height) =
-            Self::load_archive(archive)?;
+            Self::load_archive(archive, save_root)?;
         let scene = vm.advance(None).map_err(|e| e.to_string())?.clone();
         let mut session = Self {
             vm,
@@ -149,8 +254,16 @@ impl GameSession {
     /// Opens an archive and immediately restores a serialized [`script::VmSnapshot`]
     /// without running the project's entry script.
     pub fn from_snapshot(archive: &mut Archive, snapshot: script::VmSnapshot) -> Result<Self> {
+        Self::from_snapshot_with_save_root(archive, snapshot, None)
+    }
+
+    pub fn from_snapshot_with_save_root(
+        archive: &mut Archive,
+        snapshot: script::VmSnapshot,
+        save_root: Option<&Path>,
+    ) -> Result<Self> {
         let (mut vm, project_title, entry, script_keys, width, height) =
-            Self::load_archive(archive)?;
+            Self::load_archive(archive, save_root)?;
         let scene = vm
             .restore_snapshot(snapshot)
             .map_err(|e| e.to_string())?
@@ -478,5 +591,76 @@ pub fn artwork(archive: &mut Archive, path: &str, frame: u32) -> Result<gal::Gal
         cinema::render_frame(archive, path, &raw, frame)
     } else {
         gal::decode_frame(&raw, frame)
+    }
+}
+
+#[cfg(test)]
+mod host_discovery_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "olivemaker-find-game-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn find_game_discovers_appended_vf_exe_and_ignores_save_dat() {
+        let dir = temp_dir("exe");
+        let demo_bytes =
+            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("demo/game.dat")).unwrap();
+        // Put an unrelated save.dat and an unrelated helper.exe in the folder.
+        std::fs::write(dir.join("save.dat"), b"vf\x64\x00\x00\x00\x00\x00\x00\x00").unwrap();
+        std::fs::write(dir.join("helper.exe"), b"MZ\x90\x00not-a-livemaker-exe").unwrap();
+        // Build a synthetic appended-VF executable: MZ prefix + demo VF + [u32 offset]["lv"].
+        let mut exe = b"MZ\x90\x00PADDING_HEADER".to_vec();
+        let vf_offset = exe.len() as u32;
+        exe.extend_from_slice(&demo_bytes);
+        exe.extend_from_slice(&vf_offset.to_le_bytes());
+        exe.extend_from_slice(b"lv");
+        let exe_path = dir.join("SampleGame.exe");
+        std::fs::write(&exe_path, exe).unwrap();
+
+        let found = find_game(&dir).unwrap();
+        assert_eq!(found.canonicalize().unwrap(), exe_path.canonicalize().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn find_game_discovers_renamed_dat_when_game_dat_absent() {
+        let dir = temp_dir("dat");
+        let demo_bytes =
+            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("demo/game.dat")).unwrap();
+        let custom = dir.join("story.dat");
+        std::fs::write(&custom, demo_bytes).unwrap();
+        let found = find_game(&dir).unwrap();
+        assert_eq!(found.canonicalize().unwrap(), custom.canonicalize().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_root_override_reads_captions_outside_game_folder() {
+        let dir = temp_dir("saveroot");
+        let save_root = dir.join("private_userdata");
+        std::fs::create_dir_all(save_root.join("native")).unwrap();
+        std::fs::write(
+            save_root.join("native/slot-2.json"),
+            r#"{"caption":"Slot 2 Private"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            save::read_caption_from_save_root(Some(&save_root), 2),
+            "Slot 2 Private"
+        );
+        assert_eq!(save::read_caption(Some(&dir), 2), "");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

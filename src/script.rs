@@ -18,7 +18,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::archive::key;
 use crate::menu::MenuButton;
 use crate::project::ProjectValue;
-use crate::save::{read_caption, LISTED_SLOTS, MAX_SLOT};
+use crate::save::{read_caption, read_caption_from_save_root, LISTED_SLOTS, MAX_SLOT};
 use audio::{volume_percent, Audio, AUTOSCRAP, PAUSED, PLAYING, REPEAT, VOLUME};
 use binary::{
     Command, InlineImage, Instruction, Properties, Target, TextDecorator, TextLink, Word,
@@ -1231,6 +1231,9 @@ pub struct Vm {
     pending_loads: Vec<LoadRequest>,
     /// Game folder owning `livemaker-saves/native` (None outside a real game).
     game_folder: Option<PathBuf>,
+    /// Optional host-private save root (`filesDir/games/<GAME_KEY>/userdata`) owning `native/`.
+    /// When set, `GetSaveCaption` / `ListSaveCaption` read from here instead of `game_folder`.
+    save_root: Option<PathBuf>,
     /// Number of message pages committed to the on-screen backlog.
     history_count: i32,
     /// Active TpWord hyperlinks registered for the currently displayed message layers.
@@ -1473,6 +1476,7 @@ impl Vm {
             pending_save_snapshots: BTreeMap::new(),
             pending_loads: Vec::new(),
             game_folder: None,
+            save_root: None,
             history_count: 0,
             text_links: Vec::new(),
             input_pending: false,
@@ -1497,6 +1501,12 @@ impl Vm {
     /// `livemaker-saves/native` (set by `GameSession::open`).
     pub fn set_game_folder(&mut self, folder: &Path) {
         self.game_folder = Some(folder.to_owned());
+    }
+
+    /// Override the native save bridge root (used by Android host private storage
+    /// so the game directory stays strictly read-only).
+    pub fn set_save_root(&mut self, save_root: &Path) {
+        self.save_root = Some(save_root.to_owned());
     }
 
     pub fn insert_preview_menu(
@@ -2003,6 +2013,7 @@ impl Vm {
         let pending_captures = &mut self.pending_captures;
         let pending_copies = &mut self.pending_copies;
         let game_folder = self.game_folder.as_deref();
+        let save_root = self.save_root.as_deref();
         let history_count = self.history_count;
         let mut stack_changed = false;
         let mut notes: Vec<String> = Vec::new();
@@ -2379,7 +2390,12 @@ impl Vm {
                     // load menu decides whether an entry can be selected.
                     (0x1b, [slot]) => {
                         let slot = save_slot_number(slot).unwrap_or(-1);
-                        Ok(Value::Str(read_caption(game_folder, slot)))
+                        let caption = if save_root.is_some() {
+                            read_caption_from_save_root(save_root, slot)
+                        } else {
+                            read_caption(game_folder, slot)
+                        };
+                        Ok(Value::Str(caption))
                     }
                     (0x1b, _) => {
                         notes.push(
@@ -2394,7 +2410,11 @@ impl Vm {
                     (0x86, _) => {
                         let entries = (0..LISTED_SLOTS)
                             .filter_map(|slot| {
-                                let caption = read_caption(game_folder, slot);
+                                let caption = if save_root.is_some() {
+                                    read_caption_from_save_root(save_root, slot)
+                                } else {
+                                    read_caption(game_folder, slot)
+                                };
                                 (!caption.is_empty()).then(|| {
                                     Value::Array(Arc::new(vec![
                                         Value::Int(slot),
