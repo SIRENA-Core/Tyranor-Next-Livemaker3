@@ -263,7 +263,6 @@ def build(output):
                 archive.writebytes(name, contents, LMCompressType.NONE)
             else:
                 archive.writebytes(name, zlib.compress(contents), LMCompressType.ZLIB)
-    (output / "livemaker.runtime").write_text("livemaker\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

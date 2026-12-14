@@ -5,7 +5,7 @@
 #   ANDROID_NDK_HOME / ANDROID_NDK_ROOT  explicit NDK to use
 #   ANDROID_SDK_ROOT / ANDROID_HOME      SDK to search when no NDK is set
 #   LIVEMAKER_NDK_VERSION                select $SDK/ndk/<version> (default: newest)
-#   LIVEMAKER_MIN_API                    linker API level (default: 26)
+#   LIVEMAKER_MIN_API                    linker API level (default: 30)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -56,7 +56,7 @@ for tag in $host_tags; do
 done
 [ -n "$ndk_bin" ] || fail "No LLVM toolchain in $ndk (tried: $host_tags)."
 
-api=${LIVEMAKER_MIN_API:-26}
+api=${LIVEMAKER_MIN_API:-30}
 
 build_abi() {
     target=$1
@@ -69,11 +69,11 @@ build_abi() {
     env "CARGO_TARGET_${cargo_var}_LINKER=$linker" \
         "CARGO_TARGET_${cargo_var}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384" \
         tools/cargo-local build --locked --release --lib --target "$target"
-    mkdir -p "build/jniLibs/$abi"
+    mkdir -p "android/app/src/main/jniLibs/$abi"
     "$ndk_bin/llvm-strip" --strip-unneeded \
-        -o "build/jniLibs/$abi/liblivemaker_android.so" \
+        -o "android/app/src/main/jniLibs/$abi/liblivemaker_android.so" \
         "$target_dir/$target/release/liblivemaker_android.so"
-    printf 'Built build/jniLibs/%s/liblivemaker_android.so\n' "$abi"
+    printf 'Built android/app/src/main/jniLibs/%s/liblivemaker_android.so\n' "$abi"
 }
 
 build_abi aarch64-linux-android arm64-v8a

@@ -2,7 +2,7 @@
 
 原创 LiveMaker 3 测试剧本。`game.dat` 包含 VF v102 目录、LPB 项目设置、三份 LSB v117 脚本和 640×480 的港口背景。对白使用 TpWord v105。剧本引擎通过选择值执行条件跳转。
 
-将 `game.dat` 和 `livemaker.runtime` 放在同一个游戏目录。进入游戏后点击开场对白继续，然后选择 **Follow the lighthouse** 或 **Wait on the pier**。两条路线各有一页结局。
+将 `game.dat` 放在单独的游戏目录中即可被 Tyranor Next 自动识别为 LiveMaker（不再需要 `livemaker.runtime` 标记文件）。进入游戏后点击开场对白继续，然后选择 **Follow the lighthouse** 或 **Wait on the pier**。两条路线各有一页结局。
 
 ## 重新生成和校验
 
