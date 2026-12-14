@@ -207,6 +207,8 @@ pub(super) struct VariablesSnapshot {
     pub frames: Vec<BTreeMap<String, VariableSnapshot>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temp_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub var_stack: Vec<ValueSnapshot>,
 }
 
 #[derive(Debug)]
@@ -221,6 +223,8 @@ pub(super) struct Variables {
     frames: Vec<HashMap<String, Variable>>,
     /// AssignTemp target: `@Temp` reads and writes forward to this variable.
     temp_alias: Option<String>,
+    /// Internal variable stack for `PushVar (0x9B)` / `PopVar (0x9C)`.
+    var_stack: Vec<Value>,
     /// Diagnostics for reads of variables no script ever declared. LiveMaker
     /// returns an empty value here (some localized scripts reference stale
     /// names), so a read must not abort the scene; the VM drains these into
@@ -265,6 +269,7 @@ impl Variables {
         self.globals.clear();
         self.frames.clear();
         self.temp_alias = None;
+        self.var_stack.clear();
     }
 
     /// Drop only call-frame scopes, keeping globals (PCReset with AllClear).
@@ -358,6 +363,11 @@ impl Variables {
             globals,
             frames,
             temp_alias: self.temp_alias.clone(),
+            var_stack: self
+                .var_stack
+                .iter()
+                .map(ValueSnapshot::from_value)
+                .collect(),
         }
     }
 
@@ -392,10 +402,15 @@ impl Variables {
             }
             frames.push(frame);
         }
+        let mut var_stack = Vec::with_capacity(snapshot.var_stack.len());
+        for item in snapshot.var_stack {
+            var_stack.push(item.into_value()?);
+        }
         Ok(Self {
             globals,
             frames,
             temp_alias: snapshot.temp_alias,
+            var_stack,
             pending: RefCell::new(Vec::new()),
         })
     }
@@ -540,6 +555,12 @@ impl Variables {
                 },
             }
         };
+        if operation.opcode == 0 && operation.function.is_none() {
+            return match operation.args.first() {
+                Some(arg) => read(arg),
+                None => Ok(Value::Empty),
+            };
+        }
         if operation.opcode == 1 {
             return operation
                 .args
@@ -558,6 +579,67 @@ impl Variables {
             let mut value = read(array)?;
             for index in indices {
                 value = index_array(&value, read(index)?.integer()?)?;
+            }
+            return Ok(value);
+        }
+        if operation.function == Some(0x17) {
+            // CopyMem(dst, src): copy contents of src (scalar or array) into dst.
+            if let [Operand::Variable(dst), src_op] = operation.args.as_slice() {
+                let value = read(src_op)?;
+                self.assign(dst.clone(), value)?;
+                return Ok(Value::Flag(true));
+            }
+        }
+        if operation.function == Some(0x35) {
+            // DecodeDate(dt, yearVar, monthVar, dayVar)
+            if let [dt_op, Operand::Variable(y_var), Operand::Variable(m_var), Operand::Variable(d_var)] =
+                operation.args.as_slice()
+            {
+                let (y, m, d) = delphi_decode_date(read(dt_op)?.number()?);
+                self.assign(y_var.clone(), Value::Int(y))?;
+                self.assign(m_var.clone(), Value::Int(m))?;
+                self.assign(d_var.clone(), Value::Int(d))?;
+                return Ok(Value::Flag(true));
+            }
+        }
+        if operation.function == Some(0x36) {
+            // DecodeTime(tm, hourVar, minVar, secVar[, msVar])
+            match operation.args.as_slice() {
+                [tm_op, Operand::Variable(h_var), Operand::Variable(m_var), Operand::Variable(s_var)] => {
+                    let (h, m, s, _) = delphi_decode_time(read(tm_op)?.number()?);
+                    self.assign(h_var.clone(), Value::Int(h))?;
+                    self.assign(m_var.clone(), Value::Int(m))?;
+                    self.assign(s_var.clone(), Value::Int(s))?;
+                    return Ok(Value::Flag(true));
+                }
+                [tm_op, Operand::Variable(h_var), Operand::Variable(m_var), Operand::Variable(s_var), Operand::Variable(ms_var)] => {
+                    let (h, m, s, ms) = delphi_decode_time(read(tm_op)?.number()?);
+                    self.assign(h_var.clone(), Value::Int(h))?;
+                    self.assign(m_var.clone(), Value::Int(m))?;
+                    self.assign(s_var.clone(), Value::Int(s))?;
+                    self.assign(ms_var.clone(), Value::Int(ms))?;
+                    return Ok(Value::Flag(true));
+                }
+                _ => {}
+            }
+        }
+        if operation.function == Some(0x9b) {
+            // PushVar(value): push a value onto the VM's internal variable stack.
+            let value = match operation.args.first() {
+                Some(op) => read(op)?,
+                None => Value::Empty,
+            };
+            if self.var_stack.len() >= 4096 {
+                return Err(fail("variable stack overflow"));
+            }
+            self.var_stack.push(value);
+            return Ok(Value::Int(self.var_stack.len() as i32));
+        }
+        if operation.function == Some(0x9c) {
+            // PopVar([dst]): pop top value from variable stack, optionally storing into dst.
+            let value = self.var_stack.pop().unwrap_or(Value::Empty);
+            if let Some(Operand::Variable(dst)) = operation.args.first() {
+                self.assign(dst.clone(), value.clone())?;
             }
             return Ok(value);
         }
@@ -880,15 +962,52 @@ impl Variables {
         engine: &mut EngineFunction<'_>,
     ) -> Result<Value, ScriptError> {
         match (opcode, args) {
-            // Some compilers pass an extra formatting operand.
-            (0x00, [value, ..]) => Ok(Value::Str(value.integer()?.to_string())),
+            // IntToStr(value[, digits]): optional zero-padding width.
+            (0x00, [value]) => Ok(Value::Str(value.integer()?.to_string())),
+            (0x00, [value, digits, ..]) => {
+                let n = value.integer()?;
+                let width = digits.integer()?.clamp(0, 64) as usize;
+                if width == 0 {
+                    Ok(Value::Str(n.to_string()))
+                } else {
+                    Ok(Value::Str(format!("{n:0width$}")))
+                }
+            }
+            // IntToHex(value[, digits]): uppercase hexadecimal padded to digits.
+            (0x01, [value]) => Ok(Value::Str(format!("{:X}", value.integer()? as u32))),
+            (0x01, [value, digits, ..]) => {
+                let n = value.integer()? as u32;
+                let width = digits.integer()?.clamp(0, 64) as usize;
+                Ok(Value::Str(format!("{n:0width$X}")))
+            }
             (0x04, [Value::Array(values)]) => Ok(Value::Int(values.len() as i32)),
             (0x04, [value]) => Ok(Value::Int(i32::from(!value.string()?.is_empty()))),
+            (0x04, [value, dim]) => {
+                let dim = dim.integer()?;
+                Ok(Value::Int(array_dim_size(value, dim)))
+            }
             (0x05, [value]) => Ok(Value::Int(
                 encoding_rs::SHIFT_JIS.encode(&value.string()?).0.len() as i32,
             )),
             (0x06, [value]) => Ok(Value::Int(value.string()?.chars().count() as i32)),
-            (0x07 | 0x08, [value, index] | [value, index, _]) => {
+            // Copy (0x07): 1-based CP932 byte slicing; JCopy (0x08): 1-based character slicing.
+            (0x07, [value, index] | [value, index, _]) => {
+                let index = index.integer()?.saturating_sub(1).max(0) as usize;
+                let count = args
+                    .get(2)
+                    .map(Value::integer)
+                    .transpose()?
+                    .unwrap_or(i32::MAX)
+                    .max(0) as usize;
+                let text = value.string()?;
+                let encoded = encoding_rs::SHIFT_JIS.encode(&text).0;
+                let start = index.min(encoded.len());
+                let end = start.saturating_add(count).min(encoded.len());
+                let (decoded, _) =
+                    encoding_rs::SHIFT_JIS.decode_without_bom_handling(&encoded[start..end]);
+                Ok(Value::Str(decoded.into_owned()))
+            }
+            (0x08, [value, index] | [value, index, _]) => {
                 let index = index.integer()?.saturating_sub(1).max(0) as usize;
                 let count = args
                     .get(2)
@@ -912,7 +1031,14 @@ impl Variables {
                         + 1
                 })))
             }
-            (0x11 | 0x12, [value]) => Ok(Value::Str(value.string()?.trim().to_owned())),
+            // Trim (0x11): ASCII <= 0x20 only (keeps full-width space); JTrim (0x12): Unicode trim.
+            (0x11, [value]) => Ok(Value::Str(
+                value
+                    .string()?
+                    .trim_matches(|ch: char| ch.is_ascii() && (ch as u32) <= 0x20)
+                    .to_owned(),
+            )),
+            (0x12, [value]) => Ok(Value::Str(value.string()?.trim().to_owned())),
             // ---- M2: math, string, path and mutation functions -------------------
             (0x27 | 0x28 | 0x29, [value]) => {
                 let value = value.number()?;
@@ -936,9 +1062,12 @@ impl Variables {
             (0x30, [value]) => Ok(Value::Int(value.integer()?.wrapping_abs())),
             (0x31, [value]) => Ok(Value::Float(value.number()?.abs())),
             (0x98, [value]) => Ok(Value::Str(chr_from_code(value.integer()?))),
-            (0x99, [value]) => Ok(Value::Int(
-                value.string()?.chars().next().map_or(0, |ch| ch as i32),
-            )),
+            // Ord (0x99): first CP932 byte (0..=255), or 0 for empty string.
+            (0x99, [value]) => {
+                let text = value.string()?;
+                let encoded = encoding_rs::SHIFT_JIS.encode(&text).0;
+                Ok(Value::Int(encoded.first().copied().map_or(0, i32::from)))
+            }
             (0x52, [character, count]) => {
                 let character = character.string()?;
                 let count = count.integer()?.max(0) as usize;
@@ -1073,56 +1202,33 @@ impl Variables {
                 Ok(updated)
             }
             (0x14, [value]) => Ok(Value::Flag(!value.truth()?)),
-            // SetArray(var, size): resize/reshape to a 1D array, preserving existing items.
-            (0x15, [existing, size]) => {
-                let [Operand::Variable(name), _] = operands else {
+            // SetArray(var, d0[, d1, ...]): resize/reshape to arbitrary N-D array,
+            // preserving existing flattened elements.
+            (0x15, [existing, dims @ ..]) if !dims.is_empty() && dims.len() <= 8 => {
+                let Some(Operand::Variable(name)) = operands.first() else {
                     return Err(fail("SetArray requires a variable"));
                 };
-                let count = size.integer()?.max(0) as usize;
-                if count > MAX_ARRAY_ITEMS {
-                    return Err(fail("array item limit exceeded"));
+                let mut shape = Vec::with_capacity(dims.len());
+                let mut total = 1usize;
+                for dim in dims {
+                    let count = dim.integer()?.max(0) as usize;
+                    if count > MAX_ARRAY_ITEMS {
+                        return Err(fail("array item limit exceeded"));
+                    }
+                    total = total
+                        .checked_mul(count)
+                        .filter(|t| *t <= MAX_ARRAY_ELEMENTS)
+                        .ok_or_else(|| fail("array element limit exceeded"))?;
+                    shape.push(count);
                 }
-                let mut flat = Vec::new();
-                flatten_array_values(existing, &mut flat, count);
-                flat.resize(count, Value::Empty);
-                self.assign(name.clone(), Value::Array(Arc::new(flat)))?;
-                Ok(Value::Int(count as i32))
-            }
-            // SetArray(var, rows, cols): resize/reshape to rows x cols, preserving existing items.
-            (0x15, [existing, rows, cols]) => {
-                let [Operand::Variable(name), _, _] = operands else {
-                    return Err(fail("SetArray requires a variable"));
-                };
-                let rows = rows.integer()?.max(0) as usize;
-                let cols = cols.integer()?.max(0) as usize;
-                if rows > MAX_ARRAY_ITEMS || cols > MAX_ARRAY_ITEMS {
-                    return Err(fail("array item limit exceeded"));
-                }
-                let total = rows
-                    .checked_mul(cols)
-                    .filter(|total| *total <= MAX_ARRAY_ELEMENTS)
-                    .ok_or_else(|| fail("array element limit exceeded"))?;
                 let mut flat = Vec::new();
                 flatten_array_values(existing, &mut flat, total);
-                let result = if flat.is_empty() {
-                    let row = Value::Array(Arc::new(vec![Value::Empty; cols]));
-                    Value::Array(Arc::new(vec![row; rows]))
-                } else {
-                    let mut iter = flat.into_iter();
-                    let mut grid = Vec::with_capacity(rows);
-                    for _ in 0..rows {
-                        let mut row = Vec::with_capacity(cols);
-                        for _ in 0..cols {
-                            row.push(iter.next().unwrap_or(Value::Empty));
-                        }
-                        grid.push(Value::Array(Arc::new(row)));
-                    }
-                    Value::Array(Arc::new(grid))
-                };
+                let mut iter = flat.into_iter();
+                let result = build_shaped_array(&shape, &mut iter);
                 self.assign(name.clone(), result)?;
                 Ok(Value::Int(total as i32))
             }
-            // FillMem(var, value): fill the array, descending into nested rows.
+            // FillMem(var, value): fill arrays recursively or overwrite scalar variables.
             (0x16, [Value::Array(items), amount]) => {
                 let [Operand::Variable(name), _] = operands else {
                     return Err(fail("FillMem requires a variable"));
@@ -1131,6 +1237,126 @@ impl Variables {
                 let (filled, count) = filled_array(items, amount, &mut budget)?;
                 self.assign(name.clone(), filled)?;
                 Ok(Value::Int(count))
+            }
+            (0x16, [_, amount]) => {
+                let [Operand::Variable(name), _] = operands else {
+                    return Err(fail("FillMem requires a variable"));
+                };
+                self.assign(name.clone(), amount.clone())?;
+                Ok(Value::Int(1))
+            }
+            // SortStr(arr[, reverse[, numeric]]): sort array in place.
+            (0x1f, [source, rest @ ..]) if rest.len() <= 2 => {
+                let Some(Operand::Variable(name)) = operands.first() else {
+                    return Err(fail("SortStr requires a variable"));
+                };
+                let reverse = rest.first().map(Value::truth).transpose()?.unwrap_or(false);
+                let numeric = rest.get(1).map(Value::truth).transpose()?.unwrap_or(false);
+                let mut items: Vec<Value> = match source {
+                    Value::Array(values) => values.as_ref().clone(),
+                    Value::Empty => Vec::new(),
+                    scalar => vec![scalar.clone()],
+                };
+                items.sort_by(|a, b| {
+                    let ord = if numeric {
+                        let la = a.number().unwrap_or(0.0);
+                        let lb = b.number().unwrap_or(0.0);
+                        la.partial_cmp(&lb).unwrap_or(Ordering::Equal)
+                    } else {
+                        let la = a.string().unwrap_or_default();
+                        let lb = b.string().unwrap_or_default();
+                        la.cmp(&lb)
+                    };
+                    if reverse {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
+                });
+                let len = items.len() as i32;
+                self.assign(name.clone(), Value::Array(Arc::new(items)))?;
+                Ok(Value::Int(len))
+            }
+            // Date / Time built-ins (Delphi TDateTime: 1899-12-30 = 0.0).
+            (0x33, [year, month, day]) => Ok(Value::Float(delphi_encode_date(
+                year.integer()?,
+                month.integer()?,
+                day.integer()?,
+            ))),
+            (0x34, [hour, min, sec, rest @ ..]) if rest.len() <= 1 => {
+                let ms = rest
+                    .first()
+                    .map(Value::integer)
+                    .transpose()?
+                    .unwrap_or(0);
+                Ok(Value::Float(delphi_encode_time(
+                    hour.integer()?,
+                    min.integer()?,
+                    sec.integer()?,
+                    ms,
+                )))
+            }
+            (0x37, [dt]) => Ok(Value::Int(delphi_decode_date(dt.number()?).0)),
+            (0x38, [dt]) => Ok(Value::Int(delphi_decode_date(dt.number()?).1)),
+            (0x39, [dt]) => Ok(Value::Int(delphi_decode_date(dt.number()?).2)),
+            (0x3a, [tm]) => Ok(Value::Int(delphi_decode_time(tm.number()?).0)),
+            (0x3b, [tm]) => Ok(Value::Int(delphi_decode_time(tm.number()?).1)),
+            (0x3c, [tm]) => Ok(Value::Int(delphi_decode_time(tm.number()?).2)),
+            (0x3d, [dt]) => Ok(Value::Int(delphi_day_of_week(dt.number()?))),
+            (0x3e, [dt]) => {
+                const NAMES: [&str; 7] = [
+                    "Sunday",
+                    "Monday",
+                    "Tuesday",
+                    "Wednesday",
+                    "Thursday",
+                    "Friday",
+                    "Saturday",
+                ];
+                let idx = (delphi_day_of_week(dt.number()?) - 1).clamp(0, 6) as usize;
+                Ok(Value::Str(NAMES[idx].to_owned()))
+            }
+            (0x3f, [dt]) => {
+                const NAMES: [&str; 7] = ["日", "月", "火", "水", "木", "金", "土"];
+                let idx = (delphi_day_of_week(dt.number()?) - 1).clamp(0, 6) as usize;
+                Ok(Value::Str(NAMES[idx].to_owned()))
+            }
+            // IsPathDelimiter(text, byteIndex1Based)
+            (0x4e, [value, index]) => {
+                let text = value.string()?;
+                Ok(Value::Flag(cp932_is_delimiter("\\", &text, index.integer()?)))
+            }
+            // HanToZen (0x55) / ZenToHan (0x56)
+            (0x55, [value]) => Ok(Value::Str(han_to_zen(&value.string()?))),
+            (0x56, [value]) => Ok(Value::Str(zen_to_han(&value.string()?))),
+            // Fmin (0x80) / Fmax (0x81)
+            (0x80 | 0x81, [left, right]) => {
+                let (left, right) = (left.number()?, right.number()?);
+                Ok(Value::Float(if opcode == 0x80 {
+                    left.min(right)
+                } else {
+                    left.max(right)
+                }))
+            }
+            // UniqueArray (0xA4): deduplicate array in place, preserving first occurrence order.
+            (0xa4, [source]) => {
+                let Some(Operand::Variable(name)) = operands.first() else {
+                    return Err(fail("UniqueArray requires a variable"));
+                };
+                let items: Vec<Value> = match source {
+                    Value::Array(values) => values.as_ref().clone(),
+                    Value::Empty => Vec::new(),
+                    scalar => vec![scalar.clone()],
+                };
+                let mut unique = Vec::with_capacity(items.len());
+                for item in items {
+                    if !unique.iter().any(|existing| existing == &item) {
+                        unique.push(item);
+                    }
+                }
+                let len = unique.len() as i32;
+                self.assign(name.clone(), Value::Array(Arc::new(unique)))?;
+                Ok(Value::Int(len))
             }
             (0x1c, [Value::Array(values)] | [Value::Array(values), _]) => {
                 let delimiter = args
@@ -1196,8 +1422,16 @@ impl Variables {
                     return Err(fail("LoadTextFile requires a destination variable"));
                 };
                 let source = engine(0x48, std::slice::from_ref(path))?;
-                self.assign(destination.clone(), text_array(&source.string()?, None)?)?;
-                Ok(Value::Flag(true))
+                match source {
+                    Value::Empty => {
+                        self.assign(destination.clone(), Value::Array(Arc::new(Vec::new())))?;
+                        Ok(Value::Flag(false))
+                    }
+                    other => {
+                        self.assign(destination.clone(), text_array(&other.string()?, None)?)?;
+                        Ok(Value::Flag(true))
+                    }
+                }
             }
             (0x49, [value]) => Ok(Value::Str(value.string()?.to_lowercase())),
             (0x4a, [value]) => Ok(Value::Str(value.string()?.to_uppercase())),
@@ -1210,15 +1444,15 @@ impl Variables {
                         .to_owned(),
                 ))
             }
+            // IsDelimiter(delimiters, text, byteIndex1Based) — CP932 byte index with DBCS lead-byte safety.
             (0x51, [delimiters, value, index]) => {
                 let delimiters = delimiters.string()?;
-                let character = value
-                    .string()?
-                    .chars()
-                    .nth(index.integer()?.saturating_sub(1) as usize);
-                Ok(Value::Flag(
-                    character.is_some_and(|ch| delimiters.contains(ch)),
-                ))
+                let text = value.string()?;
+                Ok(Value::Flag(cp932_is_delimiter(
+                    &delimiters,
+                    &text,
+                    index.integer()?,
+                )))
             }
             (0x7e | 0x7f, [left, right]) => {
                 let (left, right) = (left.integer()?, right.integer()?);
@@ -2039,7 +2273,13 @@ fn binary(
         return index_array(left, right.integer()?);
     }
     let (left, right) = (left.scalar(), right.scalar());
-    if opcode == 0x13 || (opcode == 2 && matches!(destination, Some(Value::Str(_)))) {
+    if opcode == 0x13
+        || (opcode == 2
+            && (matches!(destination, Some(Value::Str(_)))
+                || (matches!(left, Value::Str(_)) && matches!(right, Value::Str(_)))
+                || (matches!(left, Value::Str(_)) && left.number().is_err())
+                || (matches!(right, Value::Str(_)) && right.number().is_err())))
+    {
         let mut value = left.string()?;
         append(&mut value, &right.string()?)?;
         return Ok(Value::Str(value));
@@ -2312,6 +2552,237 @@ pub(super) fn append(text: &mut String, suffix: &str) -> Result<(), ScriptError>
     }
     text.push_str(suffix);
     Ok(())
+}
+
+fn array_dim_size(value: &Value, dim: i32) -> i32 {
+    if dim < 0 {
+        return 0;
+    }
+    let mut current = value;
+    for _ in 0..dim {
+        match current {
+            Value::Array(items) => match items.first() {
+                Some(first) => current = first,
+                None => return 0,
+            },
+            _ => return 0,
+        }
+    }
+    match current {
+        Value::Array(items) => items.len() as i32,
+        _ => 0,
+    }
+}
+
+fn build_shaped_array(shape: &[usize], iter: &mut std::vec::IntoIter<Value>) -> Value {
+    let Some((&len, rest)) = shape.split_first() else {
+        return iter.next().unwrap_or(Value::Empty);
+    };
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        out.push(build_shaped_array(rest, iter));
+    }
+    Value::Array(Arc::new(out))
+}
+
+/// Delphi `TDateTime` epoch offset: days between 1899-12-30 and 1970-01-01.
+const DELPHI_UNIX_EPOCH_DAYS: i64 = 25_569;
+
+fn civil_to_unix_days(year: i32, month: i32, day: i32) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = i64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as u64 + 2) / 5 + (day.max(1) as u64 - 1);
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn unix_days_to_civil(days: i64) -> (i32, i32, i32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as i32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as i32;
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m, d)
+}
+
+fn delphi_encode_date(year: i32, month: i32, day: i32) -> f64 {
+    (civil_to_unix_days(year, month, day) + DELPHI_UNIX_EPOCH_DAYS) as f64
+}
+
+fn delphi_encode_time(hour: i32, min: i32, sec: i32, ms: i32) -> f64 {
+    let total_ms = i64::from(hour) * 3_600_000
+        + i64::from(min) * 60_000
+        + i64::from(sec) * 1_000
+        + i64::from(ms);
+    total_ms as f64 / 86_400_000.0
+}
+
+fn delphi_decode_date(dt: f64) -> (i32, i32, i32) {
+    let delphi_days = dt.trunc() as i64;
+    unix_days_to_civil(delphi_days - DELPHI_UNIX_EPOCH_DAYS)
+}
+
+fn delphi_decode_time(tm: f64) -> (i32, i32, i32, i32) {
+    let frac = tm.fract().abs();
+    let total_ms = (frac * 86_400_000.0).round() as i64 % 86_400_000;
+    let hour = (total_ms / 3_600_000) as i32;
+    let rem = total_ms % 3_600_000;
+    let min = (rem / 60_000) as i32;
+    let rem = rem % 60_000;
+    let sec = (rem / 1_000) as i32;
+    let ms = (rem % 1_000) as i32;
+    (hour, min, sec, ms)
+}
+
+/// LiveNovel `GetWeek`: 1 = Sunday .. 7 = Saturday.
+fn delphi_day_of_week(dt: f64) -> i32 {
+    let delphi_days = dt.trunc() as i64;
+    // 1899-12-30 (day 0) was Saturday -> 7; 1899-12-31 (day 1) was Sunday -> 1.
+    ((delphi_days + 6).rem_euclid(7) as i32) + 1
+}
+
+/// Checks whether the 1-based CP932 byte position `index` is a single-byte
+/// delimiter character (not a DBCS trail byte) contained in `delimiters`.
+fn cp932_is_delimiter(delimiters: &str, text: &str, index: i32) -> bool {
+    if index < 1 {
+        return false;
+    }
+    let target = (index - 1) as usize;
+    let encoded = encoding_rs::SHIFT_JIS.encode(text).0;
+    if target >= encoded.len() {
+        return false;
+    }
+    let delim_bytes = encoding_rs::SHIFT_JIS.encode(delimiters).0;
+    let mut pos = 0usize;
+    while pos < encoded.len() {
+        let b = encoded[pos];
+        let is_lead = matches!(b, 0x81..=0x9f | 0xe0..=0xfc) && pos + 1 < encoded.len();
+        if pos == target {
+            if is_lead {
+                return false;
+            }
+            return delim_bytes.contains(&b);
+        }
+        pos += if is_lead { 2 } else { 1 };
+    }
+    false
+}
+
+/// Half-width ASCII & Katakana -> Full-width (`HanToZen 0x55`).
+fn han_to_zen(input: &str) -> String {
+    const BASE: [char; 63] = [
+        '。', '「', '」', '、', '・', 'ヲ', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ャ', 'ュ', 'ョ', 'ッ',
+        'ー', 'ア', 'イ', 'ウ', 'エ', 'オ', 'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ',
+        'ソ', 'タ', 'チ', 'ツ', 'テ', 'ト', 'ナ', 'ニ', 'ヌ', 'ネ', 'ノ', 'ハ', 'ヒ', 'フ', 'ヘ',
+        'ホ', 'マ', 'ミ', 'ム', 'メ', 'モ', 'ヤ', 'ユ', 'ヨ', 'ラ', 'リ', 'ル', 'レ', 'ロ', 'ワ',
+        'ン', '゛', '゜',
+    ];
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len() * 2);
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == ' ' {
+            out.push('\u{3000}');
+            i += 1;
+            continue;
+        }
+        if ('!'..='~').contains(&ch) {
+            out.push(char::from_u32(ch as u32 - 0x21 + 0xFF01).unwrap());
+            i += 1;
+            continue;
+        }
+        let code = ch as u32;
+        if (0xFF61..=0xFF9F).contains(&code) {
+            let next = chars.get(i + 1).copied();
+            if next == Some('\u{FF9E}') {
+                let dakuten = match ch {
+                    'ｳ' => Some('ヴ'),
+                    'ｶ' => Some('ガ'), 'ｷ' => Some('ギ'), 'ｸ' => Some('グ'), 'ｹ' => Some('ゲ'), 'ｺ' => Some('ゴ'),
+                    'ｻ' => Some('ザ'), 'ｼ' => Some('ジ'), 'ｽ' => Some('ズ'), 'ｾ' => Some('ゼ'), 'ｿ' => Some('ゾ'),
+                    'ﾀ' => Some('ダ'), 'ﾁ' => Some('ヂ'), 'ﾂ' => Some('ヅ'), 'ﾃ' => Some('デ'), 'ﾄ' => Some('ド'),
+                    'ﾊ' => Some('バ'), 'ﾋ' => Some('ビ'), 'ﾌ' => Some('ブ'), 'ﾍ' => Some('ベ'), 'ﾎ' => Some('ボ'),
+                    _ => None,
+                };
+                if let Some(combined) = dakuten {
+                    out.push(combined);
+                    i += 2;
+                    continue;
+                }
+            } else if next == Some('\u{FF9F}') {
+                let handakuten = match ch {
+                    'ﾊ' => Some('パ'), 'ﾋ' => Some('ピ'), 'ﾌ' => Some('プ'), 'ﾍ' => Some('ペ'), 'ﾎ' => Some('ポ'),
+                    _ => None,
+                };
+                if let Some(combined) = handakuten {
+                    out.push(combined);
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push(BASE[(code - 0xFF61) as usize]);
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+/// Full-width ASCII & Katakana -> Half-width (`ZenToHan 0x56`).
+fn zen_to_han(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch == '\u{3000}' {
+            out.push(' ');
+            continue;
+        }
+        let code = ch as u32;
+        if (0xFF01..=0xFF5E).contains(&code) {
+            out.push(char::from_u32(code - 0xFF01 + 0x21).unwrap());
+            continue;
+        }
+        match ch {
+            '。' => out.push('｡'), '「' => out.push('｢'), '」' => out.push('｣'),
+            '、' => out.push('､'), '・' => out.push('･'), 'ー' => out.push('ｰ'),
+            '゛' => out.push('ﾞ'), '゜' => out.push('ﾟ'),
+            'ァ' => out.push('ｧ'), 'ィ' => out.push('ｨ'), 'ゥ' => out.push('ｩ'),
+            'ェ' => out.push('ｪ'), 'ォ' => out.push('ｫ'), 'ャ' => out.push('ｬ'),
+            'ュ' => out.push('ｭ'), 'ョ' => out.push('ｮ'), 'ッ' => out.push('ｯ'),
+            'ア' => out.push('ｱ'), 'イ' => out.push('ｲ'), 'ウ' => out.push('ｳ'),
+            'エ' => out.push('ｴ'), 'オ' => out.push('ｵ'), 'カ' => out.push('ｶ'),
+            'キ' => out.push('ｷ'), 'ク' => out.push('ｸ'), 'ケ' => out.push('ｹ'),
+            'コ' => out.push('ｺ'), 'サ' => out.push('ｻ'), 'シ' => out.push('ｼ'),
+            'ス' => out.push('ｽ'), 'セ' => out.push('ｾ'), 'ソ' => out.push('ｿ'),
+            'タ' => out.push('ﾀ'), 'チ' => out.push('ﾁ'), 'ツ' => out.push('ﾂ'),
+            'テ' => out.push('ﾃ'), 'ト' => out.push('ﾄ'), 'ナ' => out.push('ﾅ'),
+            'ニ' => out.push('ﾆ'), 'ヌ' => out.push('ﾇ'), 'ネ' => out.push('ﾈ'),
+            'ノ' => out.push('ﾉ'), 'ハ' => out.push('ﾊ'), 'ヒ' => out.push('ﾋ'),
+            'フ' => out.push('ﾌ'), 'ヘ' => out.push('ﾍ'), 'ホ' => out.push('ﾎ'),
+            'マ' => out.push('ﾏ'), 'ミ' => out.push('ﾐ'), 'ム' => out.push('ﾑ'),
+            'メ' => out.push('ﾒ'), 'モ' => out.push('ﾓ'), 'ヤ' => out.push('ﾔ'),
+            'ユ' => out.push('ﾕ'), 'ヨ' => out.push('ﾖ'), 'ラ' => out.push('ﾗ'),
+            'リ' => out.push('ﾘ'), 'ル' => out.push('ﾙ'), 'レ' => out.push('ﾚ'),
+            'ロ' => out.push('ﾛ'), 'ワ' => out.push('ﾜ'), 'ヲ' => out.push('ｦ'),
+            'ン' => out.push('ﾝ'),
+            'ヴ' => out.push_str("ｳﾞ"),
+            'ガ' => out.push_str("ｶﾞ"), 'ギ' => out.push_str("ｷﾞ"), 'グ' => out.push_str("ｸﾞ"), 'ゲ' => out.push_str("ｹﾞ"), 'ゴ' => out.push_str("ｺﾞ"),
+            'ザ' => out.push_str("ｻﾞ"), 'ジ' => out.push_str("ｼﾞ"), 'ズ' => out.push_str("ｽﾞ"), 'ゼ' => out.push_str("ｾﾞ"), 'ゾ' => out.push_str("ｿﾞ"),
+            'ダ' => out.push_str("ﾀﾞ"), 'ヂ' => out.push_str("ﾁﾞ"), 'ヅ' => out.push_str("ﾂﾞ"), 'デ' => out.push_str("ﾃﾞ"), 'ド' => out.push_str("ﾄﾞ"),
+            'バ' => out.push_str("ﾊﾞ"), 'ビ' => out.push_str("ﾋﾞ"), 'ブ' => out.push_str("ﾌﾞ"), 'ベ' => out.push_str("ﾍﾞ"), 'ボ' => out.push_str("ﾎﾞ"),
+            'パ' => out.push_str("ﾊﾟ"), 'ピ' => out.push_str("ﾋﾟ"), 'プ' => out.push_str("ﾌﾟ"), 'ペ' => out.push_str("ﾍﾟ"), 'ポ' => out.push_str("ﾎﾟ"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 #[cfg(test)]

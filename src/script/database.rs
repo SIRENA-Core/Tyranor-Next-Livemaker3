@@ -91,6 +91,7 @@ impl Database {
             }
             (0x5a, [index]) => Value::Flag(self.set_rec_no(index.integer()?)),
             (0x5b, []) => Value::Flag(self.insert_row()),
+            (0x5b, values) => Value::Flag(self.insert_row_with_values(values)?),
             (0x5c, []) => Value::Flag(self.delete_row()),
             (0x5d, [field]) => self.get_cursor_cell(&field.string()?, DirectKind::Int),
             (0x5e, [field, value]) => {
@@ -130,9 +131,18 @@ impl Database {
                     .and_then(|path| resources.get(&path));
                 Value::Flag(source.is_some_and(|source| self.load_tsv(source)))
             }
+            (0x74, [dst]) => Value::Flag(self.copy_active_rows_to(&dst.string()?, None)?),
             (0x74, [src, dst]) => Value::Flag(self.copy_table(&src.string()?, dst.string()?, None)),
             (0x74, [src, dst, status]) => {
                 Value::Flag(self.copy_table(&src.string()?, dst.string()?, Some(status.truth()?)))
+            }
+            (0x74, [dst, fields, values, rest @ ..]) if rest.len() <= 2 => {
+                let insensitive = rest.first().map(Value::truth).transpose()?.unwrap_or(false);
+                let partial = rest.get(1).map(Value::truth).transpose()?.unwrap_or(false);
+                Value::Flag(self.copy_active_rows_to(
+                    &dst.string()?,
+                    Some((fields, values, insensitive, partial)),
+                )?)
             }
             (0x75, []) => Value::Flag(self.delete(self.active)),
             (0x75, [name]) => {
@@ -140,12 +150,27 @@ impl Database {
                 let index = self.tables.iter().position(|table| table.name == name);
                 Value::Flag(self.delete(index))
             }
+            // DBInsertTable(srcTable[, condFields, condVals[, insensitive[, partial]]])
+            (0x76, [src]) => Value::Flag(self.insert_table(&src.string()?, None)?),
+            (0x76, [src, fields, values, rest @ ..]) if rest.len() <= 2 => {
+                let insensitive = rest.first().map(Value::truth).transpose()?.unwrap_or(false);
+                let partial = rest.get(1).map(Value::truth).transpose()?.unwrap_or(false);
+                Value::Flag(self.insert_table(
+                    &src.string()?,
+                    Some((fields, values, insensitive, partial)),
+                )?)
+            }
+            // DBCopy(dstTable): append current record of active table into dstTable.
+            (0x77, [dst]) => Value::Flag(self.copy_active_record(&dst.string()?)),
             (0x78, []) => Value::Flag(self.clear_table(self.active)),
             (0x78, [name]) => {
                 let name = name.string()?;
                 let index = self.tables.iter().position(|table| table.name == name);
                 Value::Flag(self.clear_table(index))
             }
+            // DBSort(fieldNames[, reverseFlags])
+            (0x79, [fields]) => Value::Flag(self.sort_active(fields, None)?),
+            (0x79, [fields, reverse]) => Value::Flag(self.sort_active(fields, Some(reverse))?),
             (0x7a, []) => Value::Str(
                 self.active
                     .and_then(|idx| self.tables.get(idx))
@@ -153,6 +178,14 @@ impl Database {
                     .unwrap_or_default(),
             ),
             (0x7b, []) => Value::Int(self.get_rec_no()),
+            (0x7b, [name]) => Value::Int(self.get_rec_no_by_name(&name.string()?)),
+            // DBClearRecord([tableName]): clear rows while keeping schema.
+            (0x7c, []) => Value::Flag(self.clear_table(self.active)),
+            (0x7c, [name]) => {
+                let name = name.string()?;
+                let index = self.tables.iter().position(|table| table.name == name);
+                Value::Flag(self.clear_table(index))
+            }
             (0x9f, []) => Value::Int(self.tables.len() as i32),
             (0xa0, [index]) => {
                 let index = index.integer()?;
@@ -330,6 +363,47 @@ impl Database {
             return -1;
         }
         table.cursor as i32
+    }
+
+    fn get_rec_no_by_name(&self, name: &str) -> i32 {
+        let Some(table) = self.tables.iter().find(|t| t.name == name) else {
+            return -1;
+        };
+        if table.data.rows.is_empty() || table.cursor >= table.data.rows.len() {
+            return -1;
+        }
+        table.cursor as i32
+    }
+
+    fn insert_row_with_values(&mut self, values: &[Value]) -> Result<bool, ScriptError> {
+        let Some(active) = self.active else {
+            return Ok(false);
+        };
+        let table = &mut self.tables[active];
+        if table.data.rows.len() >= MAX_ROWS {
+            return Ok(false);
+        }
+        let mut row = Vec::with_capacity(table.data.fields.len());
+        for (idx, field) in table.data.fields.iter().enumerate() {
+            let cell = match values.get(idx) {
+                Some(val) => field.coerce(val.clone())?,
+                None => match field.kind {
+                    FieldKind::Int => Value::Int(0),
+                    FieldKind::Float => Value::Float(0.0),
+                    FieldKind::Flag => Value::Flag(false),
+                    FieldKind::Text(_) => Value::Str(String::new()),
+                },
+            };
+            row.push(cell);
+        }
+        let added = row_size(&row);
+        if self.data_bytes + added > MAX_DATABASE_BYTES {
+            return Ok(false);
+        }
+        table.cursor = table.data.rows.len();
+        table.data.rows.push(row);
+        self.data_bytes += added;
+        Ok(true)
     }
 
     fn insert_row(&mut self) -> bool {
@@ -536,6 +610,194 @@ impl Database {
         self.active = Some(self.tables.len());
         self.tables.push(cloned);
         true
+    }
+
+    fn copy_active_rows_to(
+        &mut self,
+        dst_name: &str,
+        cond: Option<(&Value, &Value, bool, bool)>,
+    ) -> Result<bool, ScriptError> {
+        let Some(active_idx) = self.active else {
+            return Ok(false);
+        };
+        let Some(dst_idx) = self.tables.iter().position(|t| t.name == dst_name) else {
+            return Ok(false);
+        };
+        if active_idx == dst_idx {
+            return Ok(false);
+        }
+        self.append_rows_between(active_idx, dst_idx, cond)
+    }
+
+    fn insert_table(
+        &mut self,
+        src_name: &str,
+        cond: Option<(&Value, &Value, bool, bool)>,
+    ) -> Result<bool, ScriptError> {
+        let Some(dst_idx) = self.active else {
+            return Ok(false);
+        };
+        let Some(src_idx) = self.tables.iter().position(|t| t.name == src_name) else {
+            return Ok(false);
+        };
+        if src_idx == dst_idx {
+            return Ok(false);
+        }
+        self.append_rows_between(src_idx, dst_idx, cond)
+    }
+
+    fn append_rows_between(
+        &mut self,
+        src_idx: usize,
+        dst_idx: usize,
+        cond: Option<(&Value, &Value, bool, bool)>,
+    ) -> Result<bool, ScriptError> {
+        let filter = match cond {
+            Some((fields, values, insensitive, partial)) => {
+                let fields = string_list(fields)?;
+                let values = value_list(values);
+                if fields.is_empty() || fields.len() != values.len() {
+                    return Ok(false);
+                }
+                Some((fields, values, insensitive, partial))
+            }
+            None => None,
+        };
+        let src = &self.tables[src_idx];
+        let dst = &self.tables[dst_idx];
+        let mapping: Vec<Option<usize>> = dst
+            .data
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(col, field)| {
+                src.data
+                    .field_index(&field.name)
+                    .or_else(|| (col < src.data.fields.len()).then_some(col))
+            })
+            .collect();
+        let mut new_rows = Vec::new();
+        let mut added_bytes = 0usize;
+        for row in &src.data.rows {
+            if let Some((ref fields, ref values, insensitive, partial)) = filter {
+                if !row_matches(&src.data, row, fields, values, insensitive, partial) {
+                    continue;
+                }
+            }
+            if dst.data.rows.len() + new_rows.len() >= MAX_ROWS {
+                return Ok(false);
+            }
+            let mut mapped = Vec::with_capacity(dst.data.fields.len());
+            for (dst_col, src_col) in mapping.iter().enumerate() {
+                let val = match src_col {
+                    Some(c) => dst.data.fields[dst_col].coerce(row[*c].clone())?,
+                    None => match dst.data.fields[dst_col].kind {
+                        FieldKind::Int => Value::Int(0),
+                        FieldKind::Float => Value::Float(0.0),
+                        FieldKind::Flag => Value::Flag(false),
+                        FieldKind::Text(_) => Value::Str(String::new()),
+                    },
+                };
+                mapped.push(val);
+            }
+            added_bytes += row_size(&mapped);
+            if self.data_bytes + added_bytes > MAX_DATABASE_BYTES {
+                return Ok(false);
+            }
+            new_rows.push(mapped);
+        }
+        let dst = &mut self.tables[dst_idx];
+        dst.data.rows.extend(new_rows);
+        self.data_bytes += added_bytes;
+        Ok(true)
+    }
+
+    fn copy_active_record(&mut self, dst_name: &str) -> bool {
+        let Some(src_idx) = self.active else {
+            return false;
+        };
+        let Some(dst_idx) = self.tables.iter().position(|t| t.name == dst_name) else {
+            return false;
+        };
+        let src = &self.tables[src_idx];
+        let Some(src_row) = src.data.rows.get(src.cursor) else {
+            return false;
+        };
+        let dst = &self.tables[dst_idx];
+        if dst.data.rows.len() >= MAX_ROWS {
+            return false;
+        }
+        let mut mapped = Vec::with_capacity(dst.data.fields.len());
+        for (col, field) in dst.data.fields.iter().enumerate() {
+            let src_col = src
+                .data
+                .field_index(&field.name)
+                .or_else(|| (col < src.data.fields.len()).then_some(col));
+            let val = match src_col.and_then(|c| src_row.get(c)) {
+                Some(v) => match field.coerce(v.clone()) {
+                    Ok(c) => c,
+                    Err(_) => return false,
+                },
+                None => match field.kind {
+                    FieldKind::Int => Value::Int(0),
+                    FieldKind::Float => Value::Float(0.0),
+                    FieldKind::Flag => Value::Flag(false),
+                    FieldKind::Text(_) => Value::Str(String::new()),
+                },
+            };
+            mapped.push(val);
+        }
+        let added = row_size(&mapped);
+        if self.data_bytes + added > MAX_DATABASE_BYTES {
+            return false;
+        }
+        let dst = &mut self.tables[dst_idx];
+        dst.cursor = dst.data.rows.len();
+        dst.data.rows.push(mapped);
+        self.data_bytes += added;
+        true
+    }
+
+    fn sort_active(
+        &mut self,
+        fields_val: &Value,
+        reverse_val: Option<&Value>,
+    ) -> Result<bool, ScriptError> {
+        let Some(active) = self.active else {
+            return Ok(false);
+        };
+        let fields = string_list(fields_val)?;
+        if fields.is_empty() {
+            return Ok(false);
+        }
+        let reverses: Vec<bool> = match reverse_val {
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| v.truth().unwrap_or(false))
+                .collect(),
+            Some(scalar) => vec![scalar.truth()?],
+            None => Vec::new(),
+        };
+        let table = &mut self.tables[active];
+        let mut keys = Vec::with_capacity(fields.len());
+        for (i, name) in fields.iter().enumerate() {
+            let Some(col) = table.data.field_index(name) else {
+                return Ok(false);
+            };
+            let desc = reverses.get(i).copied().unwrap_or_else(|| reverses.first().copied().unwrap_or(false));
+            keys.push((col, desc));
+        }
+        table.data.rows.sort_by(|a, b| {
+            for &(col, desc) in &keys {
+                let ord = compare_db_values(&a[col], &b[col]);
+                if ord != std::cmp::Ordering::Equal {
+                    return if desc { ord.reverse() } else { ord };
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+        table.cursor = 0;
+        Ok(true)
     }
 
     fn clear_table(&mut self, index: Option<usize>) -> bool {
@@ -927,6 +1189,22 @@ fn truncate_text(text: &str, mut width: usize) -> &str {
             }
         })
         .unwrap_or(text)
+}
+
+fn compare_db_values(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Int(l), Value::Int(r)) => l.cmp(r),
+        (Value::Float(l), Value::Float(r)) => l.total_cmp(r),
+        (Value::Flag(l), Value::Flag(r)) => l.cmp(r),
+        (Value::Str(l), Value::Str(r)) => l.cmp(r),
+        _ => match (a.number(), b.number()) {
+            (Ok(l), Ok(r)) => l.total_cmp(&r),
+            _ => a
+                .string()
+                .unwrap_or_default()
+                .cmp(&b.string().unwrap_or_default()),
+        },
+    }
 }
 
 #[cfg(test)]
