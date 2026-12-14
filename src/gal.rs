@@ -1,4 +1,4 @@
-//! Decoding for the Gale105, Gale106 and GaleX200 images used by LiveMaker.
+//! Decoding for the Gale100–Gale107 and GaleX200 images used by LiveMaker.
 use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 use std::borrow::Cow;
 
@@ -115,17 +115,24 @@ impl CachedFrame {
 
 fn cached_layer<'a>(
     cache: &'a [CachedFrame],
+    current: &'a [CachedLayer],
     frame: usize,
     layer: usize,
     alpha: bool,
 ) -> Result<&'a [u8], String> {
-    let frame = cache
-        .get(frame)
-        .ok_or("GAL tile references a frame that is not available")?;
-    let layer = frame
-        .layers
-        .get(layer)
-        .ok_or("GAL tile references a missing layer")?;
+    let layer = if frame == cache.len() {
+        current
+            .get(layer)
+            .ok_or("GAL tile references a missing layer in the current frame")?
+    } else {
+        let frame = cache
+            .get(frame)
+            .ok_or("GAL tile references a frame that is not available")?;
+        frame
+            .layers
+            .get(layer)
+            .ok_or("GAL tile references a missing layer")?
+    };
     if alpha {
         layer
             .alpha
@@ -159,7 +166,8 @@ impl Plane {
 
     /// Unpack one color or alpha plane. Tile entries with a non-negative kind
     /// reference the same tile position of an earlier frame (`kind` is the
-    /// frame index and the second word is the source layer index).
+    /// frame index and the second word is the source layer index), or an
+    /// already-decoded layer of the current frame (`kind == cache.len()`).
     fn unpack(
         self,
         stored: &[u8],
@@ -168,6 +176,7 @@ impl Plane {
         randomized: bool,
         key: u32,
         cache: &[CachedFrame],
+        current: &[CachedLayer],
         alpha: bool,
     ) -> Result<Vec<u8>, String> {
         let stride = self.stride();
@@ -272,7 +281,7 @@ impl Plane {
                     }
                 }
                 kind if kind >= 0 => {
-                    let source = cached_layer(cache, kind as usize, reference, alpha)?;
+                    let source = cached_layer(cache, current, kind as usize, reference, alpha)?;
                     if source.len() < plane_bytes {
                         return Err("GAL cross-frame tile source is too small".into());
                     }
@@ -327,7 +336,7 @@ struct Layer<'a> {
 }
 
 impl<'a> Layer<'a> {
-    fn read(input: &mut Reader<'a>) -> Result<Self, String> {
+    fn read(input: &mut Reader<'a>, version: u16) -> Result<Self, String> {
         let left = input.word()? as i32;
         let top = input.word()? as i32;
         let visible = input.byte()? != 0;
@@ -335,6 +344,9 @@ impl<'a> Layer<'a> {
         let opacity = u8::try_from(input.word()?).map_err(|_| "Invalid GAL layer opacity")?;
         let alpha_enabled = input.byte()? != 0;
         input.field()?; // Name
+        if version >= 107 {
+            let _lock = input.byte()?;
+        }
         let pixels = input.field()?;
         let alpha = input.field()?;
         Ok(Self {
@@ -391,25 +403,40 @@ enum Compression {
 fn jpeg_colors(data: &[u8], plane: Plane) -> Result<Vec<u8>, String> {
     use jpeg_decoder::{Decoder, PixelFormat};
 
-    let expected = plane.width * plane.height * 3;
+    let expected_rgb = plane.width * plane.height * 3;
     let mut decoder = Decoder::new(data);
-    decoder.set_max_decoding_buffer_size(expected);
+    decoder.set_max_decoding_buffer_size(expected_rgb);
     decoder
         .read_info()
         .map_err(|error| format!("Invalid GAL JPEG header: {error}"))?;
     let info = decoder.info().ok_or("Missing GAL JPEG dimensions")?;
     if (usize::from(info.width), usize::from(info.height)) != (plane.width, plane.height)
-        || info.pixel_format != PixelFormat::RGB24
+        || !matches!(info.pixel_format, PixelFormat::RGB24 | PixelFormat::L8)
     {
         return Err("GAL JPEG dimensions or pixel depth differ from the frame".into());
     }
-    let colors = decoder
+    let decoded = decoder
         .decode()
         .map_err(|error| format!("Invalid GAL JPEG data: {error}"))?;
-    if colors.len() != expected {
-        return Err("Incorrect GAL JPEG scanline data length".into());
+    match info.pixel_format {
+        PixelFormat::RGB24 => {
+            if decoded.len() != expected_rgb {
+                return Err("Incorrect GAL JPEG scanline data length".into());
+            }
+            Ok(decoded)
+        }
+        PixelFormat::L8 => {
+            if decoded.len() != plane.width * plane.height {
+                return Err("Incorrect GAL JPEG scanline data length".into());
+            }
+            let mut rgb = Vec::with_capacity(expected_rgb);
+            for luma in decoded {
+                rgb.extend_from_slice(&[luma, luma, luma]);
+            }
+            Ok(rgb)
+        }
+        _ => unreachable!(),
     }
-    Ok(colors)
 }
 
 fn paint_layer(
@@ -459,27 +486,53 @@ fn paint_layer(
         let start = ((dst_y + row) * width + dst_x) * 4;
         let dest = &mut rgba[start..start + columns * 4];
         for (column, dst) in (src_x..src_x + columns).zip(dest.as_chunks_mut::<4>().0.iter_mut()) {
-            let (bgr, palette_index) = match bits {
-                24 => (&color_row[column * 3..][..3], None),
-                8 => {
-                    let index = usize::from(color_row[column]);
-                    (&palette[index * 4..][..3], Some(index))
-                }
-                4 => {
-                    let pair = color_row[column / 2];
-                    let index = usize::from(if column % 2 == 0 {
-                        pair >> 4
-                    } else {
-                        pair & 15
-                    });
-                    (&palette[index * 4..][..3], Some(index))
-                }
-                _ => return,
-            };
-            let [b, g, r] = if matches!(compression, Compression::Jpeg) {
-                [bgr[2], bgr[1], bgr[0]]
+            let (b, g, r, embedded_alpha, palette_index) = if matches!(compression, Compression::Jpeg) {
+                let rgb = &color_row[column * 3..][..3];
+                (rgb[2], rgb[1], rgb[0], None, None)
             } else {
-                bgr.try_into().unwrap()
+                match bits {
+                    32 => {
+                        let px = &color_row[column * 4..][..4];
+                        (px[0], px[1], px[2], Some(px[3]), None)
+                    }
+                    24 => {
+                        let bgr = &color_row[column * 3..][..3];
+                        (bgr[0], bgr[1], bgr[2], None, None)
+                    }
+                    16 => {
+                        let raw = u16::from_le_bytes([
+                            color_row[column * 2],
+                            color_row[column * 2 + 1],
+                        ]);
+                        // BGR;15 (RGB555 little-endian: bits 0..4 = B, 5..9 = G, 10..14 = R)
+                        let b5 = (raw & 0x1f) as u8;
+                        let g5 = ((raw >> 5) & 0x1f) as u8;
+                        let r5 = ((raw >> 10) & 0x1f) as u8;
+                        (
+                            (b5 << 3) | (b5 >> 2),
+                            (g5 << 3) | (g5 >> 2),
+                            (r5 << 3) | (r5 >> 2),
+                            None,
+                            None,
+                        )
+                    }
+                    8 => {
+                        let index = usize::from(color_row[column]);
+                        let bgr = &palette[index * 4..][..3];
+                        (bgr[0], bgr[1], bgr[2], None, Some(index))
+                    }
+                    4 => {
+                        let pair = color_row[column / 2];
+                        let index = usize::from(if column % 2 == 0 {
+                            pair >> 4
+                        } else {
+                            pair & 15
+                        });
+                        let bgr = &palette[index * 4..][..3];
+                        (bgr[0], bgr[1], bgr[2], None, Some(index))
+                    }
+                    _ => return,
+                }
             };
             let coverage = alpha_row.map_or_else(
                 || {
@@ -491,7 +544,11 @@ fn paint_layer(
                     } else {
                         layer.key == u32::from_le_bytes([b, g, r, 0])
                     };
-                    u8::from(!transparent) * 255
+                    if transparent {
+                        0
+                    } else {
+                        embedded_alpha.unwrap_or(255)
+                    }
                 },
                 |row| row[column],
             );
@@ -519,35 +576,42 @@ pub fn dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
         return x200::dimensions(Reader(data));
     }
     let mut input = Reader(bytes);
-    read_binary_signature(&mut input)?;
-    if input.word()? < 12 {
-        return Err("Truncated GAL header".into());
-    }
-    input.read(4)?; // Header attributes
-    let (width, height) = (input.word()?, input.word()?);
+    let version = read_binary_signature(&mut input)?;
+    let (width, height) = if version <= 102 {
+        input.word()?; // Name length
+        (input.word()?, input.word()?)
+    } else {
+        if input.word()? < 12 {
+            return Err("Truncated GAL header".into());
+        }
+        input.read(4)?; // Header attributes
+        (input.word()?, input.word()?)
+    };
     pixel_count(width, height)?;
     Ok((width, height))
 }
 
-fn read_binary_signature(input: &mut Reader<'_>) -> Result<(), String> {
-    match input.read(7)? {
-        b"Gale105" | b"Gale106" => Ok(()),
-        version if version.starts_with(b"Gale") => Err(format!(
-            "Unsupported GAL version {}",
-            String::from_utf8_lossy(version)
-        )),
-        _ => Err("Missing GAL signature".into()),
-    }
+fn read_binary_signature(input: &mut Reader<'_>) -> Result<u16, String> {
+    let raw = input.read(7)?;
+    let Some(digits) = raw.strip_prefix(b"Gale") else {
+        return Err("Missing GAL signature".into());
+    };
+    let version = std::str::from_utf8(digits)
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|v| (100..=107).contains(v))
+        .ok_or_else(|| format!("Unsupported GAL version {}", String::from_utf8_lossy(raw)))?;
+    Ok(version)
 }
 
 struct FrameSpec<'a> {
+    plane: Plane,
     palette: &'a [u8],
     layers: Vec<Layer<'a>>,
 }
 
-/// A validated frame table shared by the Gale105/106 decode entry points.
+/// A validated frame table shared by the Gale100–Gale107 decode entry points.
 struct Table<'a> {
-    plane: Plane,
     tile: Option<(usize, usize)>,
     randomized: bool,
     compression: Compression,
@@ -557,28 +621,32 @@ struct Table<'a> {
 impl Table<'_> {
     fn layer_color(
         &self,
+        plane: Plane,
         layer: &Layer<'_>,
         cache: &[CachedFrame],
+        current: &[CachedLayer],
         key: u32,
     ) -> Result<Vec<u8>, String> {
         match self.compression {
-            Compression::Jpeg => jpeg_colors(layer.pixels, self.plane),
-            Compression::Raw => self.plane.unpack(
+            Compression::Jpeg => jpeg_colors(layer.pixels, plane),
+            Compression::Raw => plane.unpack(
                 layer.pixels,
                 false,
                 self.tile,
                 self.randomized,
                 key,
                 cache,
+                current,
                 false,
             ),
-            Compression::Zlib => self.plane.unpack(
+            Compression::Zlib => plane.unpack(
                 layer.pixels,
                 true,
                 self.tile,
                 self.randomized,
                 key,
                 cache,
+                current,
                 false,
             ),
         }
@@ -586,65 +654,69 @@ impl Table<'_> {
 
     fn layer_alpha(
         &self,
+        plane: Plane,
         layer: &Layer<'_>,
         cache: &[CachedFrame],
+        current: &[CachedLayer],
         key: u32,
     ) -> Result<Option<Vec<u8>>, String> {
         if layer.alpha.is_empty() {
             return Ok(None);
         }
-        let plane = Plane {
-            bits: 8,
-            ..self.plane
-        };
+        let alpha_plane = Plane { bits: 8, ..plane };
         let compressed = !matches!(self.compression, Compression::Raw);
-        Ok(Some(plane.unpack(
+        Ok(Some(alpha_plane.unpack(
             layer.alpha,
             compressed,
             self.tile,
             self.randomized,
             key,
             cache,
+            current,
             true,
         )?))
     }
 }
 
-/// Walk the whole Gale105/106 frame table, validating every frame record.
-///
-/// A multi-frame file stores an unknown per-frame block after each frame's
-/// layers. It starts with two little-endian counts, followed by
-/// `count0 + count1` opaque 16-byte entries; only the length is needed to reach
-/// the next frame, so the entries are skipped. The inferred block-length rule
-/// was checked against every multi-frame GAL in the reference game data (all
-/// frames parse to an exact end of file). Single-frame files are read exactly
-/// like before and do not need the block, which keeps `decode` byte-compatible
-/// with older fixtures.
+/// Walk the whole Gale100–Gale107 frame table, validating every frame record.
 fn parse_binary_table(bytes: &[u8]) -> Result<Table<'_>, String> {
     let mut input = Reader(bytes);
-    read_binary_signature(&mut input)?;
-    let mut header = Reader(input.field()?);
-    header.read(4)?; // Header attributes
-    let width = header.word()?;
-    let height = header.word()?;
-    let bits = header.word()? as usize;
-    let frames = header.word()?;
-    header.read(1)?; // Frame flags
-    let randomized = header.byte()? != 0;
-    let compression = match header.byte()? {
-        0 => Compression::Zlib,
-        1 => Compression::Raw,
-        kind => return Err(format!("Unsupported GAL compression {kind}")),
+    let version = read_binary_signature(&mut input)?;
+    let (width, height, bits, frames, randomized, compression, tile) = if version <= 102 {
+        // Legacy Gale100–102 fixed header (matches pylivemaker GalImagePlugin.py).
+        let name_length = input.word()? as usize;
+        let width = input.word()?;
+        let height = input.word()?;
+        let bits = input.word()? as usize;
+        // Skip name + 22 fixed trailing header bytes so input lands at offset = name_length + 45.
+        input.read(name_length.checked_add(22).ok_or("Invalid GAL header")?)?;
+        (width, height, bits, 1u32, false, Compression::Raw, None)
+    } else {
+        let mut header = Reader(input.field()?);
+        header.read(4)?; // Header attributes
+        let width = header.word()?;
+        let height = header.word()?;
+        let bits = header.word()? as usize;
+        let frames = header.word()?;
+        header.read(1)?; // Frame flags
+        let randomized = header.byte()? != 0;
+        let compression = match header.byte()? {
+            0 => Compression::Zlib,
+            1 => Compression::Raw,
+            2 => Compression::Jpeg,
+            kind => return Err(format!("Unsupported GAL compression {kind}")),
+        };
+        header.read(5)?; // Compression level and background color
+        let tile_width = header.word()? as i32;
+        let tile_height = header.word()? as i32;
+        let tile = match (tile_width, tile_height) {
+            (0, 0) => None,
+            (w, h) if w > 0 && h > 0 => Some((w as usize, h as usize)),
+            _ => return Err("Invalid GAL tile dimensions".into()),
+        };
+        (width, height, bits, frames, randomized, compression, tile)
     };
-    header.read(5)?; // Compression level and background color
-    let tile_width = header.word()? as i32;
-    let tile_height = header.word()? as i32;
-    let tile = match (tile_width, tile_height) {
-        (0, 0) => None,
-        (w, h) if w > 0 && h > 0 => Some((w as usize, h as usize)),
-        _ => return Err("Invalid GAL tile dimensions".into()),
-    };
-    if !matches!(bits, 4 | 8 | 24) {
+    if !matches!(bits, 4 | 8 | 16 | 24 | 32) {
         return Err(format!("Unsupported GAL pixel depth {bits}"));
     }
     pixel_count(width, height)?;
@@ -663,17 +735,21 @@ fn parse_binary_table(bytes: &[u8]) -> Result<Table<'_>, String> {
         if layer_count == 0 || layer_count > 64 {
             return Err("Invalid or oversized GAL layer count".into());
         }
-        if (input.word()?, input.word()?, input.word()? as usize) != (width, height, bits) {
-            return Err("GAL frame dimensions or pixel depth differ from the canvas".into());
+        let frame_width = input.word()?;
+        let frame_height = input.word()?;
+        let frame_bits = input.word()? as usize;
+        if !matches!(frame_bits, 4 | 8 | 16 | 24 | 32) {
+            return Err(format!("Unsupported GAL pixel depth {frame_bits}"));
         }
-        let palette = if bits <= 8 {
-            input.read(4 << bits)?
+        pixel_count(frame_width, frame_height)?;
+        let palette = if frame_bits <= 8 {
+            input.read(4 << frame_bits)?
         } else {
             &[]
         };
         let mut layers = Vec::with_capacity(layer_count as usize);
         for _ in 0..layer_count {
-            let mut layer = Layer::read(&mut input)?;
+            let mut layer = Layer::read(&mut input, version)?;
             if layer.key == u32::MAX && frame_key != u32::MAX {
                 layer.key = frame_key;
             }
@@ -689,17 +765,20 @@ fn parse_binary_table(bytes: &[u8]) -> Result<Table<'_>, String> {
             let entries = (first as usize + second as usize) * 16;
             input.read(entries)?;
         }
-        table_frames.push(FrameSpec { palette, layers });
+        table_frames.push(FrameSpec {
+            plane: Plane {
+                width: frame_width as usize,
+                height: frame_height as usize,
+                bits: frame_bits,
+            },
+            palette,
+            layers,
+        });
     }
     if frames > 1 && !input.0.is_empty() {
         return Err("Unexpected bytes after the GAL frame table".into());
     }
     Ok(Table {
-        plane: Plane {
-            width: width as usize,
-            height: height as usize,
-            bits,
-        },
         tile,
         randomized,
         compression,
@@ -708,7 +787,6 @@ fn parse_binary_table(bytes: &[u8]) -> Result<Table<'_>, String> {
 }
 
 fn decode_table_frame(table: &Table<'_>, index: usize, key: u32) -> Result<GalImage, String> {
-    let pixels = table.plane.width * table.plane.height;
     let mut cache: Vec<CachedFrame> = Vec::with_capacity(index);
     let mut cached_bytes = 0;
     for frame_index in 0..=index {
@@ -716,27 +794,28 @@ fn decode_table_frame(table: &Table<'_>, index: usize, key: u32) -> Result<GalIm
         let target = frame_index == index;
         let mut layers = Vec::with_capacity(spec.layers.len());
         for layer in &spec.layers {
-            if target && !layer.visible {
+            if target && !layer.visible && table.tile.is_none() {
                 layers.push(CachedLayer {
                     pixels: Vec::new(),
                     alpha: None,
                 });
                 continue;
             }
-            let colors = table.layer_color(layer, &cache, key)?;
-            let alpha = table.layer_alpha(layer, &cache, key)?;
+            let colors = table.layer_color(spec.plane, layer, &cache, &layers, key)?;
+            let alpha = table.layer_alpha(spec.plane, layer, &cache, &layers, key)?;
             layers.push(CachedLayer {
                 pixels: colors,
                 alpha,
             });
         }
         if target {
+            let pixels = spec.plane.width * spec.plane.height;
             let mut rgba = vec![0; pixels * 4];
             let single = spec.layers.len() == 1;
             for (layer, cached) in spec.layers.iter().zip(layers.iter()) {
                 if layer.visible {
                     paint_layer(
-                        table.plane,
+                        spec.plane,
                         table.compression,
                         spec.palette,
                         layer,
@@ -748,8 +827,8 @@ fn decode_table_frame(table: &Table<'_>, index: usize, key: u32) -> Result<GalIm
                 }
             }
             return Ok(GalImage {
-                width: table.plane.width as u32,
-                height: table.plane.height as u32,
+                width: spec.plane.width as u32,
+                height: spec.plane.height as u32,
                 rgba,
             });
         }

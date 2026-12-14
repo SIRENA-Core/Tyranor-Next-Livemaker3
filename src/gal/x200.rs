@@ -2,7 +2,7 @@ use super::{
     paint_layer, pixel_count, unpack_bytes, CachedFrame, CachedLayer, Compression, GalImage, Layer,
     Plane, Reader, MAX_FRAMES, MAX_REFERENCE_CACHE,
 };
-use encoding_rs::SHIFT_JIS;
+use encoding_rs::{GBK, SHIFT_JIS};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader as XmlReader;
 
@@ -15,10 +15,13 @@ fn metadata(input: &mut Reader<'_>) -> Result<String, String> {
         return Err("GaleX200 metadata exceeds the size limit".into());
     }
     let xml = unpack_bytes(input.read(length)?, true, MAX_XML_BYTES)?;
-    let (text, had_errors) = SHIFT_JIS.decode_without_bom_handling(&xml);
-    if had_errors {
-        return Err("Invalid GaleX200 metadata encoding".into());
+    if let Some(text) = SHIFT_JIS.decode_without_bom_handling_and_without_replacement(&xml) {
+        return Ok(text.into_owned());
     }
+    if let Some(text) = GBK.decode_without_bom_handling_and_without_replacement(&xml) {
+        return Ok(text.into_owned());
+    }
+    let (text, _) = SHIFT_JIS.decode_without_bom_handling(&xml);
     Ok(text.into_owned())
 }
 
@@ -104,7 +107,7 @@ fn header(root: &BytesStart<'_>) -> Result<Header, String> {
     if frames as u32 > MAX_FRAMES {
         return Err("Too many GaleX200 frames".into());
     }
-    if !matches!(bits, 4 | 8 | 24) {
+    if !matches!(bits, 4 | 8 | 16 | 24 | 32) {
         return Err(format!("Unsupported GaleX200 pixel depth {bits}"));
     }
     let compression = match compression {
@@ -150,12 +153,6 @@ pub(super) fn decode_frame(mut input: Reader<'_>, index: u32, key: u32) -> Resul
     }
     let bits = header.bits;
     let (width, height) = (header.width, header.height);
-    let plane = Plane {
-        width: width as usize,
-        height: height as usize,
-        bits,
-    };
-    let alpha_plane = Plane { bits: 8, ..plane };
     let mut cache: Vec<CachedFrame> = Vec::with_capacity(index as usize);
     let mut cached_bytes = 0usize;
     let keep_cache = header.tile.is_some();
@@ -164,53 +161,84 @@ pub(super) fn decode_frame(mut input: Reader<'_>, index: u32, key: u32) -> Resul
         let frame_tag = start(&mut xml, "Frame")?;
         let [frame_key] = numbers(&frame_tag, [(b"TransColor", -1)])?;
         let layers = start(&mut xml, "Layers")?;
-        let [layer_count, frame_width, frame_height, frame_bits] = numbers(
+        let [layer_count, frame_width, frame_height, frame_bits, frame_bits_lower] = numbers(
             &layers,
             [
                 (b"Count", 0),
                 (b"Width", width as i32),
                 (b"Height", height as i32),
                 (b"Bpp", bits as i32),
+                (b"bpp", -1),
             ],
         )?;
+        let frame_bits = if frame_bits_lower > 0 {
+            frame_bits_lower
+        } else {
+            frame_bits
+        };
         if !(1..=64).contains(&layer_count) {
             return Err("Invalid or oversized GaleX200 layer count".into());
         }
-        if (frame_width, frame_height, frame_bits) != (width as i32, height as i32, bits as i32) {
-            return Err("GaleX200 frame dimensions or pixel depth differ from the canvas".into());
+        if !matches!(frame_bits, 4 | 8 | 16 | 24 | 32) {
+            return Err(format!("Unsupported GaleX200 pixel depth {frame_bits}"));
         }
+        if frame_width <= 0 || frame_height <= 0 {
+            return Err("Invalid GaleX200 frame dimensions".into());
+        }
+        let (frame_w, frame_h) = (frame_width as u32, frame_height as u32);
+        pixel_count(frame_w, frame_h)?;
+        let frame_plane = Plane {
+            width: frame_w as usize,
+            height: frame_h as usize,
+            bits: frame_bits as usize,
+        };
+        let alpha_plane = Plane {
+            bits: 8,
+            ..frame_plane
+        };
         let mut palette = Vec::new();
-        let mut pending_layer = None;
-        if bits <= 8 {
+        let mut pending_layer: Option<(BytesStart<'_>, bool)> = None;
+        if frame_plane.bits <= 8 {
             match next_tag(&mut xml)? {
                 Event::Start(tag) if tag.name().as_ref() == b"RGB" => {
-                    palette = read_palette(&mut xml, 1 << bits)?;
+                    palette = read_palette(&mut xml, 1 << frame_plane.bits)?;
                 }
                 Event::Empty(tag) if tag.name().as_ref() == b"Layer" => {
-                    palette.resize(4 << bits, 0);
-                    pending_layer = Some(tag);
+                    palette.resize(4 << frame_plane.bits, 0);
+                    pending_layer = Some((tag, false));
+                }
+                Event::Start(tag) if tag.name().as_ref() == b"Layer" => {
+                    palette.resize(4 << frame_plane.bits, 0);
+                    pending_layer = Some((tag, true));
                 }
                 _ => return Err("Expected RGB palette or Layer in GaleX200 metadata".into()),
             }
         }
         let target = frame_index == index;
         let need_decode = target || (keep_cache && frame_index < index);
-        let mut cached_layers = if keep_cache && !target {
+        let mut cached_layers = if keep_cache {
             Vec::with_capacity(layer_count as usize)
         } else {
             Vec::new()
         };
         let mut rgba = target
-            .then(|| pixel_count(width, height).map(|pixels| vec![0; pixels * 4]))
+            .then(|| pixel_count(frame_w, frame_h).map(|pixels| vec![0; pixels * 4]))
             .transpose()?;
         for _ in 0..layer_count {
-            let tag = match pending_layer.take() {
-                Some(tag) => tag,
+            let (tag, needs_end) = match pending_layer.take() {
+                Some(pair) => pair,
                 None => match next_tag(&mut xml)? {
-                    Event::Empty(tag) if tag.name().as_ref() == b"Layer" => tag,
+                    Event::Empty(tag) if tag.name().as_ref() == b"Layer" => (tag, false),
+                    Event::Start(tag) if tag.name().as_ref() == b"Layer" => (tag, true),
                     _ => return Err("Expected Layer in GaleX200 metadata".into()),
                 },
             };
+            if needs_end {
+                match next_tag(&mut xml)? {
+                    Event::End(end) if end.name().as_ref() == b"Layer" => {}
+                    _ => return Err("Expected closing Layer tag in GaleX200 metadata".into()),
+                }
+            }
             let [left, top, visible, trans_key, opacity, alpha_enabled] = numbers(
                 &tag,
                 [
@@ -225,7 +253,7 @@ pub(super) fn decode_frame(mut input: Reader<'_>, index: u32, key: u32) -> Resul
             let effective_key = if trans_key == -1 { frame_key } else { trans_key };
             let pixels = input.field()?;
             let alpha = input.field()?;
-            if need_decode && (!target || visible != 0) {
+            if need_decode && (!target || visible != 0 || keep_cache) {
                 let layer = Layer {
                     left,
                     top,
@@ -236,23 +264,25 @@ pub(super) fn decode_frame(mut input: Reader<'_>, index: u32, key: u32) -> Resul
                     alpha: if alpha_enabled != 0 { alpha } else { &[] },
                 };
                 let colors = match header.compression {
-                    Compression::Jpeg => super::jpeg_colors(layer.pixels, plane)?,
-                    Compression::Raw => plane.unpack(
+                    Compression::Jpeg => super::jpeg_colors(layer.pixels, frame_plane)?,
+                    Compression::Raw => frame_plane.unpack(
                         layer.pixels,
                         false,
                         header.tile,
                         header.randomized,
                         key,
                         &cache,
+                        &cached_layers,
                         false,
                     )?,
-                    Compression::Zlib => plane.unpack(
+                    Compression::Zlib => frame_plane.unpack(
                         layer.pixels,
                         true,
                         header.tile,
                         header.randomized,
                         key,
                         &cache,
+                        &cached_layers,
                         false,
                     )?,
                 };
@@ -266,12 +296,13 @@ pub(super) fn decode_frame(mut input: Reader<'_>, index: u32, key: u32) -> Resul
                         header.randomized,
                         key,
                         &cache,
+                        &cached_layers,
                         true,
                     )?)
                 };
                 if let (true, Some(rgba), true) = (target, rgba.as_mut(), layer.visible) {
                     paint_layer(
-                        plane,
+                        frame_plane,
                         header.compression,
                         &palette,
                         &layer,
@@ -281,7 +312,7 @@ pub(super) fn decode_frame(mut input: Reader<'_>, index: u32, key: u32) -> Resul
                         layer_count == 1,
                     );
                 }
-                if keep_cache && !target {
+                if keep_cache {
                     cached_layers.push(CachedLayer {
                         pixels: colors,
                         alpha: alpha_raster,
@@ -295,8 +326,8 @@ pub(super) fn decode_frame(mut input: Reader<'_>, index: u32, key: u32) -> Resul
         }
         if let Some(rgba) = rgba {
             return Ok(GalImage {
-                width,
-                height,
+                width: frame_w,
+                height: frame_h,
                 rgba,
             });
         }
