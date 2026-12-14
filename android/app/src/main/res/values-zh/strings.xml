@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tyranor Next LiveMaker</string>
+    <string name="launch_from_tyn">请从 Tyranor Next 启动游戏。</string>
+    <string name="invalid_protocol">LiveMaker 启动请求须使用协议版本 1。</string>
+    <string name="update_required">请更新 LiveMaker 宿主后再启动游戏。</string>
+    <string name="wrong_engine">启动请求指定了其他引擎。</string>
+    <string name="missing_directory">缺少有效的游戏目录 GAME_DIR。</string>
+    <string name="shared_storage_required">游戏目录必须位于可共享存储中。</string>
+    <string name="storage_permission">LiveMaker 需要读取游戏目录。请允许“所有文件访问权限”，随后返回。</string>
+    <string name="open_settings">去设置</string>
+    <string name="unreadable_directory">无法读取游戏目录或未找到有效的 LiveMaker 封包。</string>
+    <string name="save_dir_failed">无法创建存档目录。</string>
+    <string name="launch_failed">LiveMaker 启动失败</string>
+    <string name="return_to_tyn">返回 TYN</string>
+
+    <string name="close">关闭</string>
+    <string name="loading">正在打开游戏…</string>
+    <string name="continue_game">继续</string>
+    <string name="restart">重新开始</string>
+    <string name="scene_unavailable">LiveMaker 无法打开这个场景。</string>
+    <string name="runtime_unavailable">此设备无法加载 LiveMaker 原生运行库。</string>
+    <string name="background_unavailable">无法显示背景：%1$s</string>
+    <string name="save_progress">存档</string>
+    <string name="load_progress">读档</string>
+    <string name="empty_slot">空</string>
+    <string name="slot_label">%1$d · %2$s</string>
+    <string name="replace_slot">覆盖第 %1$d 个存档？</string>
+    <string name="slot_saved">已保存到第 %1$d 个存档</string>
+    <string name="checkpoint_failed">存档操作失败，请检查游戏文件和存储权限。</string>
+    <string name="input_field_number">输入框 %1$d</string>
+    <string name="input_field_limit">输入过长或含有无效文字。</string>
+    <string name="game_menu">游戏菜单</string>
+    <string name="close_game">退出到 TYN</string>
+    <string name="native_save_unavailable">没有可写入原作存档槽的游戏进度。</string>
+    <string name="native_save_failed">写入原作存档槽失败。</string>
+    <string name="native_load_unavailable">无法读取这个原作存档槽。</string>
+    <string name="native_import">导入原生存档</string>
+    <string name="native_import_missing">游戏文件夹中未找到原生存档 save.dat。</string>
+    <string name="native_import_choose">选择 save.dat</string>
+    <string name="native_import_slot">槽 %1$d · %2$s</string>
+    <string name="native_import_loading">正在导入原作存档槽 %1$d…</string>
+    <string name="native_import_loaded">已导入原作存档槽 %1$d</string>
+    <string name="native_import_empty">这个原生存档没有可用的槽位。</string>
+    <string name="native_import_failed">无法导入这个原生存档。</string>
+    <string name="backlog">对话历史</string>
+    <string name="backlog_empty">暂无对话历史。</string>
+</resources>

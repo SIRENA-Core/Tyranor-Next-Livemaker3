@@ -1,22 +1,20 @@
-# Livemaker3-Tyn 0.9.1 玩家外测
+# Tyranor Next LiveMaker 外置宿主试玩说明
 
-本版修复了部分机器上的构建与存档恢复问题，并改善了过场淡入淡出、多帧图片、界面组件和未知指令的容错。遇到无法识别的演出时会跳过并记录警告，而不再中断整个场景。
-
-这是 Tyranor Next 的独立 Android 引擎模块，支持 Android 8 及以上的 64 位 ARM 手机和平板。模块在本地读取 LiveMaker 3 游戏。以下步骤适用于收到外测 APK 和样例 ZIP 的玩家。源码构建与样例文件见[项目说明](../README.md)。
+本模块已按 `Tyranor-Next-Minori` 架构升级为 Tyranor Next 的独立外置宿主 APK（包名 `com.tyranor.next.livemaker`，协议版本 `1`，支持 Android 11+ 的 `arm64-v8a` 与 `x86_64` 设备）。详细启动协议、设置项与构建步骤见 [TYN 集成说明](../docs/tyn-integration.md) 与 [项目说明](../README.md)。
 
 ## 安装与试玩
 
-1. 安装 [Tyranor Next 1.72](https://github.com/Weiss-UltimateSavior/Tyranor-Next/releases/tag/beta-1.72) 和包中的 `LiveMakerRuntime-0.9.1.apk`。装过 0.5.0 等旧调试版的玩家，请先备份游戏目录中的 `livemaker-saves`，卸载旧模块后再安装。两者使用不同签名。
-2. 解压包中的 `TidalSignals.zip`，例如得到 `Games/Tidal Signals/game.dat` 和 `Games/Tidal Signals/livemaker.runtime`。
-3. 在 Tyranor Next 的「工具 → 引擎模块管理」启用 Livemaker3-Tyn，将 `Games` 添加为扫描目录并重新扫描。从游戏库打开该游戏，再按提示授予模块存储权限。
-4. 轻触画面推进对白，直接点选想走的路线。用右上角菜单或系统返回键打开「对话历史」「存档」「读档」「导入原生存档」「退出游戏」。三个存档槽保存在各游戏自己的目录里。
+1. 安装新版 Tyranor Next 与外置宿主 `Tyranor-Next-LiveMaker.apk`（从 Tyranor Next 引擎页 LiveMaker 卡片下载，或通过 `tools/build-android.ps1` 本地构建调试包）。
+2. 将游戏目录直接放到手机可共享存储目录下（如 `Games/<游戏名>/`），**不再需要把 EXE 改名为 `game.dat` 或放置 `livemaker.runtime` 标记文件**。
+3. 在 Tyranor Next 中添加父目录 `Games` 并扫描，系统会按 VF 封包结构自动识别为 **LiveMaker**；启动前可在「引擎 → LiveMaker」或单游戏设置中调整文字速度、BGM/音效音量、画面与转场效果以及右上角悬浮菜单按钮。
+4. 从游戏库启动游戏，首次打开时按提示授予宿主“所有文件访问权限”。轻触画面推进对白，直接点选选项或热点；用右上角悬浮菜单按钮或系统返回键调出「对话历史」「存档」「读档」「导入原生存档」「退出到 TYN」。
 
-## 想帮忙测的话
+## 存档与目录规则
 
-先试一下对话框里的文字能否看清，选项图的位置是否点得准。可以在选项前存档，退出游戏后重新从 Tyranor 启动，经游戏菜单读回该存档，再选另一条路线。
+- 游戏目录保持严格只读，不会在游戏目录内生成 `livemaker-saves/`。
+- 模块 3 槽存档、原作 0..999 槽位及 `save:` 缩略图隔离保存在宿主私有目录 `filesDir/games/<GAME_KEY>/userdata/`。
+- 仍可在游戏菜单中通过「导入原生存档」从游戏目录只读导入 Windows 原版 `save.dat` 并继续游玩和存档。
 
-《タマシイ横丁》Ver.1.02 可从 [作者发布页](https://www.freem.ne.jp/win/game/18882) 下载。将解压出来的游戏主 EXE 原样复制为新游戏目录中的 `game.dat`，再从原创样例复制 `livemaker.runtime`。已有游戏目录和存档可直接使用。
+## 反馈建议
 
-反馈时请附手机或平板型号、Android 版本、游戏名称及版本、横竖屏方向，以及出问题前的最后一步操作。涉及排版或触摸时，附一张完整游戏画面截图，便于复核。
-
-本次外测重点是画面、触控、读档和文本输入。Windows 专用字体在 Android 上可能以近似字体显示，部分逐字文字装饰和转场动画仍有差异。
+反馈问题时请附设备型号、Android 版本、游戏名称与版本、横竖屏方向，以及出问题前的最后一步操作和完整画面截图。

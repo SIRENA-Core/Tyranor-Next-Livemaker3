@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tyranor Next LiveMaker</string>
+    <string name="launch_from_tyn">Tyranor Next からゲームを起動してください。</string>
+    <string name="invalid_protocol">LiveMaker の起動リクエストにはプロトコルバージョン 1 が必要です。</string>
+    <string name="update_required">LiveMaker ホストを更新してから起動してください。</string>
+    <string name="wrong_engine">起動リクエストで指定されたエンジンが異なります。</string>
+    <string name="missing_directory">有効なゲームフォルダー GAME_DIR が指定されていません。</string>
+    <string name="shared_storage_required">共有ストレージ上のゲームフォルダーを指定してください。</string>
+    <string name="storage_permission">LiveMaker がゲームフォルダーを読み取るには、すべてのファイルへのアクセス権限が必要です。設定で許可してから戻ってください。</string>
+    <string name="open_settings">設定を開く</string>
+    <string name="unreadable_directory">ゲームフォルダーを読み取れないか、有効な LiveMaker アーカイブが見つかりません。</string>
+    <string name="save_dir_failed">セーブフォルダーを作成できません。</string>
+    <string name="launch_failed">LiveMaker の起動に失敗しました</string>
+    <string name="return_to_tyn">TYN に戻る</string>
+
+    <string name="close">閉じる</string>
+    <string name="loading">ゲームを開いています…</string>
+    <string name="continue_game">続ける</string>
+    <string name="restart">最初からやり直す</string>
+    <string name="scene_unavailable">LiveMaker はこのシーンを開けませんでした。</string>
+    <string name="runtime_unavailable">この端末では LiveMaker ネイティブランタイムを読み込めません。</string>
+    <string name="background_unavailable">背景を表示できません：%1$s</string>
+    <string name="save_progress">セーブ</string>
+    <string name="load_progress">ロード</string>
+    <string name="empty_slot">空き</string>
+    <string name="slot_label">%1$d · %2$s</string>
+    <string name="replace_slot">スロット %1$d のセーブを上書きしますか？</string>
+    <string name="slot_saved">スロット %1$d にセーブしました</string>
+    <string name="checkpoint_failed">セーブ操作に失敗しました。ゲームファイルと権限を確認してください。</string>
+    <string name="input_field_number">入力欄 %1$d</string>
+    <string name="input_field_limit">入力が長すぎるか、無効な文字が含まれています。</string>
+    <string name="game_menu">ゲームメニュー</string>
+    <string name="close_game">TYN に戻る</string>
+    <string name="native_save_unavailable">原作セーブスロットに保存できるゲーム進行がありません。</string>
+    <string name="native_save_failed">原作セーブスロットを書き込めませんでした。</string>
+    <string name="native_load_unavailable">この原作セーブスロットを読み込めませんでした。</string>
+    <string name="native_import">save.dat をインポート</string>
+    <string name="native_import_missing">ゲームフォルダーに save.dat が見つかりません。</string>
+    <string name="native_import_choose">save.dat を選択</string>
+    <string name="native_import_slot">スロット %1$d · %2$s</string>
+    <string name="native_import_loading">原作セーブスロット %1$d をインポート中…</string>
+    <string name="native_import_loaded">原作セーブスロット %1$d をインポートしました</string>
+    <string name="native_import_empty">この原作セーブに使用可能なスロットはありません。</string>
+    <string name="native_import_failed">原作セーブをインポートできませんでした。</string>
+    <string name="backlog">バックログ</string>
+    <string name="backlog_empty">会話履歴はまだありません。</string>
+</resources>

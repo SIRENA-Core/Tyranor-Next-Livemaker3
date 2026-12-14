@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tyranor Next LiveMaker</string>
+    <string name="launch_from_tyn">Launch this game from Tyranor Next.</string>
+    <string name="invalid_protocol">The LiveMaker request must use protocol version 1.</string>
+    <string name="update_required">Update the LiveMaker host to launch this game.</string>
+    <string name="wrong_engine">The request is for a different engine.</string>
+    <string name="missing_directory">GAME_DIR is missing or invalid.</string>
+    <string name="shared_storage_required">Select a game directory on shared storage.</string>
+    <string name="storage_permission">LiveMaker needs to read the game directory. Allow access to all files, then return.</string>
+    <string name="open_settings">Open settings</string>
+    <string name="unreadable_directory">Cannot read the game directory or no valid LiveMaker archive was found.</string>
+    <string name="save_dir_failed">Cannot create the save directory.</string>
+    <string name="launch_failed">LiveMaker launch failed</string>
+    <string name="return_to_tyn">Return to TYN</string>
+
+    <string name="close">Close</string>
+    <string name="loading">Opening game…</string>
+    <string name="continue_game">Continue</string>
+    <string name="restart">Restart</string>
+    <string name="scene_unavailable">LiveMaker could not open this scene.</string>
+    <string name="runtime_unavailable">The native LiveMaker runtime is unavailable for this device.</string>
+    <string name="background_unavailable">Could not display background: %1$s</string>
+    <string name="save_progress">Save</string>
+    <string name="load_progress">Load</string>
+    <string name="empty_slot">Empty</string>
+    <string name="slot_label">%1$d · %2$s</string>
+    <string name="replace_slot">Replace the save in slot %1$d?</string>
+    <string name="slot_saved">Saved in slot %1$d</string>
+    <string name="checkpoint_failed">Could not use this save. Check the game files and storage access.</string>
+    <string name="input_field_number">Input field %1$d</string>
+    <string name="input_field_limit">This entry is too long or contains invalid text.</string>
+    <string name="game_menu">Game menu</string>
+    <string name="close_game">Return to TYN</string>
+    <string name="native_save_unavailable">No gameplay position to store for the original save slot.</string>
+    <string name="native_save_failed">Could not write the original save slot.</string>
+    <string name="native_load_unavailable">Could not load this original save slot.</string>
+    <string name="native_import">Import save.dat</string>
+    <string name="native_import_missing">No native save.dat found in the game folder.</string>
+    <string name="native_import_choose">Choose save.dat</string>
+    <string name="native_import_slot">Slot %1$d · %2$s</string>
+    <string name="native_import_loading">Importing native save slot %1$d…</string>
+    <string name="native_import_loaded">Imported native save slot %1$d</string>
+    <string name="native_import_empty">This native save has no usable slots.</string>
+    <string name="native_import_failed">Could not import this native save.</string>
+    <string name="backlog">Backlog</string>
+    <string name="backlog_empty">No dialogue history yet.</string>
+</resources>

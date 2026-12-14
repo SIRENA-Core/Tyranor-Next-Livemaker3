@@ -3,6 +3,7 @@ use jni::objects::{JByteArray, JClass};
 use jni::sys::jbyteArray;
 use jni::JNIEnv;
 use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -60,6 +61,9 @@ fn scene_bytes(scene: &crate::script::Scene, revision: u64) -> Result<Vec<u8>, S
 }
 
 fn response(env: &JNIEnv, bytes: &[u8]) -> jbyteArray {
+    if env.exception_check().unwrap_or(true) {
+        return std::ptr::null_mut();
+    }
     env.byte_array_from_slice(bytes)
         .map(|b| b.into_raw())
         .unwrap_or(std::ptr::null_mut())
@@ -69,14 +73,57 @@ fn error_bytes(error: String) -> Vec<u8> {
     serde_json::json!({"error": error}).to_string().into_bytes()
 }
 
+fn jni_bytes(env: &JNIEnv, f: impl FnOnce() -> Result<Vec<u8>, String>) -> jbyteArray {
+    let bytes = match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => error_bytes(error),
+        Err(_) => error_bytes("Internal native runtime panic".into()),
+    };
+    response(env, &bytes)
+}
+
 #[no_mangle]
-pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_evaluate(
+pub extern "system" fn Java_com_tyranor_next_livemaker_NativeScene_setSaveDir(
+    env: JNIEnv,
+    _class: JClass,
+    save_dir: JByteArray,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let dir = utf8(&env, &save_dir).ok().and_then(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        });
+        if let Ok(mut replay) = REPLAY.lock() {
+            replay.set_save_root(dir);
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tyranor_next_livemaker_NativeScene_findGameArchive(
+    env: JNIEnv,
+    _class: JClass,
+    folder: JByteArray,
+) -> jbyteArray {
+    jni_bytes(&env, || {
+        let archive_path = find_game(Path::new(&utf8(&env, &folder)?))?;
+        let mut archive = Archive::open(&archive_path)?;
+        let _ = archive.read("live.lpb")?;
+        serde_json::to_vec(&serde_json::json!({
+            "path": archive_path.display().to_string(),
+        }))
+        .map_err(|e| e.to_string())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_tyranor_next_livemaker_NativeScene_evaluate(
     env: JNIEnv,
     _class: JClass,
     folder: JByteArray,
     history: JByteArray,
 ) -> jbyteArray {
-    let result = (|| {
+    jni_bytes(&env, || {
         let count = env.get_array_length(&history).map_err(|e| e.to_string())? as usize;
         if count > 128 * 1024 {
             return Err("Saved history exceeds 128 KiB".into());
@@ -89,9 +136,7 @@ pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_evaluate(
         let mut replay = REPLAY.lock().map_err(|_| "Unavailable game session")?;
         let (scene, revision) = replay.evaluate(&path, inputs)?;
         scene_bytes(scene, revision)
-    })();
-    let bytes = result.unwrap_or_else(error_bytes);
-    response(&env, &bytes)
+    })
 }
 
 /// `inspectSave(FOLDER, SAVE_PATH)` returns the native `save.dat` slots as
@@ -100,13 +145,13 @@ pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_evaluate(
 /// `<folder>/全CG存档/save.dat`. Decoding failures come back as
 /// `{"error": "..."}` instead of throwing.
 #[no_mangle]
-pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_inspectSave(
+pub extern "system" fn Java_com_tyranor_next_livemaker_NativeScene_inspectSave(
     env: JNIEnv,
     _class: JClass,
     folder: JByteArray,
     save: JByteArray,
 ) -> jbyteArray {
-    let result = (|| {
+    jni_bytes(&env, || {
         let path = save_file(&env, &folder, &save)?;
         let mut saves = crate::save::SaveArchive::open(&path)?;
         let slots: Vec<serde_json::Value> = saves
@@ -119,9 +164,7 @@ pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_inspectSav
             "slots": slots,
         }))
         .map_err(|e| e.to_string())
-    })();
-    let bytes = result.unwrap_or_else(error_bytes);
-    response(&env, &bytes)
+    })
 }
 
 /// `jumpSave(FOLDER, SAVE_PATH, SLOT, TARGET)` starts a session from one
@@ -130,7 +173,7 @@ pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_inspectSav
 /// installs it as the active session, so later `evaluate` calls continue from
 /// the imported scene. Returns the same JSON payload as `evaluate`.
 #[no_mangle]
-pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_jumpSave(
+pub extern "system" fn Java_com_tyranor_next_livemaker_NativeScene_jumpSave(
     env: JNIEnv,
     _class: JClass,
     folder: JByteArray,
@@ -138,7 +181,7 @@ pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_jumpSave(
     slot: jni::sys::jint,
     target: JByteArray,
 ) -> jbyteArray {
-    let result = (|| {
+    jni_bytes(&env, || {
         if slot < 0 {
             return Err("Save slot must not be negative".into());
         }
@@ -152,35 +195,31 @@ pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_jumpSave(
         let mut replay = REPLAY.lock().map_err(|_| "Unavailable game session")?;
         let (scene, revision) = replay.import_save(&game_path, &save_path, slot, &target)?;
         scene_bytes(scene, revision)
-    })();
-    let bytes = result.unwrap_or_else(error_bytes);
-    response(&env, &bytes)
+    })
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_currentScene(
+pub extern "system" fn Java_com_tyranor_next_livemaker_NativeScene_currentScene(
     env: JNIEnv,
     _class: JClass,
     folder: JByteArray,
 ) -> jbyteArray {
-    let result = (|| {
+    jni_bytes(&env, || {
         let path = find_game(Path::new(&utf8(&env, &folder)?))?;
         let mut replay = REPLAY.lock().map_err(|_| "Unavailable game session")?;
         let (scene, revision) = replay.current_scene(&path)?;
         scene_bytes(scene, revision)
-    })();
-    let bytes = result.unwrap_or_else(error_bytes);
-    response(&env, &bytes)
+    })
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_step(
+pub extern "system" fn Java_com_tyranor_next_livemaker_NativeScene_step(
     env: JNIEnv,
     _class: JClass,
     folder: JByteArray,
     input: JByteArray,
 ) -> jbyteArray {
-    let result = (|| {
+    jni_bytes(&env, || {
         let count = env.get_array_length(&input).map_err(|e| e.to_string())? as usize;
         if count > 128 * 1024 {
             return Err("Input action exceeds 128 KiB".into());
@@ -191,34 +230,30 @@ pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_step(
         let mut replay = REPLAY.lock().map_err(|_| "Unavailable game session")?;
         let (scene, revision) = replay.step(&path, action)?;
         scene_bytes(scene, revision)
-    })();
-    let bytes = result.unwrap_or_else(error_bytes);
-    response(&env, &bytes)
+    })
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_snapshot(
+pub extern "system" fn Java_com_tyranor_next_livemaker_NativeScene_snapshot(
     env: JNIEnv,
     _class: JClass,
     save_slot: jni::sys::jint,
 ) -> jbyteArray {
-    let result = (|| {
+    jni_bytes(&env, || {
         let replay = REPLAY.lock().map_err(|_| "Unavailable game session")?;
         let snap = replay.snapshot((save_slot >= 0).then_some(save_slot))?;
         serde_json::to_vec(&snap).map_err(|e| e.to_string())
-    })();
-    let bytes = result.unwrap_or_else(error_bytes);
-    response(&env, &bytes)
+    })
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_restoreSnapshot(
+pub extern "system" fn Java_com_tyranor_next_livemaker_NativeScene_restoreSnapshot(
     env: JNIEnv,
     _class: JClass,
     folder: JByteArray,
     snapshot: JByteArray,
 ) -> jbyteArray {
-    let result = (|| {
+    jni_bytes(&env, || {
         let count = env.get_array_length(&snapshot).map_err(|e| e.to_string())? as usize;
         if count == 0 || count > MAX_SNAPSHOT_BYTES {
             return Err("Snapshot size is invalid".into());
@@ -231,49 +266,51 @@ pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_restoreSna
         let mut replay = REPLAY.lock().map_err(|_| "Unavailable game session")?;
         let (scene, revision) = replay.restore_snapshot(&path, snap)?;
         scene_bytes(scene, revision)
-    })();
-    let bytes = result.unwrap_or_else(error_bytes);
-    response(&env, &bytes)
+    })
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_clearSession(
+pub extern "system" fn Java_com_tyranor_next_livemaker_NativeScene_clearSession(
     _env: JNIEnv,
     _class: JClass,
 ) {
-    if let Ok(mut replay) = REPLAY.lock() {
-        replay.clear();
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut replay) = REPLAY.lock() {
+            replay.clear();
+        }
+    }));
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_asset(
+pub extern "system" fn Java_com_tyranor_next_livemaker_NativeScene_asset(
     env: JNIEnv,
     _class: JClass,
     folder: JByteArray,
     member: JByteArray,
 ) -> jbyteArray {
-    let data = (|| game(&env, &folder)?.read(&utf8(&env, &member)?))();
-    data.map(|bytes| response(&env, &bytes))
-        .unwrap_or(std::ptr::null_mut())
+    match catch_unwind(AssertUnwindSafe(|| {
+        game(&env, &folder)?.read(&utf8(&env, &member)?)
+    })) {
+        Ok(Ok(bytes)) => response(&env, &bytes),
+        _ => std::ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_pixels(
+pub extern "system" fn Java_com_tyranor_next_livemaker_NativeScene_pixels(
     mut env: JNIEnv,
     _class: JClass,
     folder: JByteArray,
     member: JByteArray,
     frame: jni::sys::jint,
 ) -> jni::sys::jintArray {
-    let result = (|| {
+    let result = match catch_unwind(AssertUnwindSafe(|| {
         let path = utf8(&env, &member)?;
         let mut archive = game(&env, &folder)?;
         let image = crate::artwork(&mut archive, &path, frame.max(0) as u32)?;
         let count = image.rgba.len() / 4;
-        let array = env
-            .new_int_array((count + 2) as i32)
-            .map_err(|e| e.to_string())?;
+        let len = i32::try_from(count + 2).map_err(|_| "Image exceeds JNI array size".to_owned())?;
+        let array = env.new_int_array(len).map_err(|e| e.to_string())?;
         env.set_int_array_region(&array, 0, &[image.width as i32, image.height as i32])
             .map_err(|e| e.to_string())?;
         let mut chunk = [0i32; 1024];
@@ -288,7 +325,10 @@ pub extern "system" fn Java_com_tyranor_runtime_livemaker_NativeScene_pixels(
             index += n as i32;
         }
         Ok::<_, String>(array.into_raw())
-    })();
+    })) {
+        Ok(res) => res,
+        Err(_) => Err("Internal native runtime panic".into()),
+    };
     result.unwrap_or_else(|e| {
         if !env.exception_check().unwrap_or(true) {
             let _ = env.throw_new("java/lang/IllegalArgumentException", e);

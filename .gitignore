@@ -1,5 +1,10 @@
 /build/
 /target/
+/android/.gradle/
+/android/**/build/
+/android/app/src/main/jniLibs/
+*.apk
+*.aab
 __pycache__/
 *.pyc
 *.keystore
