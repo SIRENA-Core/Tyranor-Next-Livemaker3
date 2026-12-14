@@ -220,6 +220,8 @@ struct MenuInputSnapshot {
     disabled: Vec<bool>,
     #[serde(default)]
     checked: Vec<bool>,
+    #[serde(default)]
+    selected: Vec<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -465,6 +467,7 @@ impl Vm {
                         hidden: menu.hidden.clone(),
                         disabled: menu.disabled.clone(),
                         checked: menu.checked.clone(),
+                        selected: menu.selected.clone(),
                     },
                 )
             })
@@ -637,15 +640,21 @@ impl Vm {
         for (name, menu) in snapshot.menus {
             menus.insert(
                 name,
-                MenuInput {
-                    callback: menu.callback,
-                    auto_scrap: menu.auto_scrap,
-                    choices: menu.choices,
-                    preview: menu.preview.map(Arc::new),
-                    click: menu.click,
-                    hidden: menu.hidden,
-                    disabled: menu.disabled,
-                    checked: menu.checked,
+                {
+                    let choice_count = menu.choices.len();
+                    let mut selected = menu.selected;
+                    selected.resize(choice_count, false);
+                    MenuInput {
+                        callback: menu.callback,
+                        auto_scrap: menu.auto_scrap,
+                        choices: menu.choices,
+                        preview: menu.preview.map(Arc::new),
+                        click: menu.click,
+                        hidden: menu.hidden,
+                        disabled: menu.disabled,
+                        checked: menu.checked,
+                        selected,
+                    }
                 },
             );
         }

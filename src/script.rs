@@ -53,15 +53,11 @@ const PR_ONPLAYEND: usize = 0x2c;
 const PR_COUNT: usize = 0x2e;
 const PR_POWER: usize = 0x5a;
 const PR_PARTMOTION: usize = 0x5f;
-const PR_PARAM: usize = 0x60;
-const PR_PARAM2: usize = 0x61;
-const PR_PARAM3: usize = 0x67;
 const PR_MAPSOURCE: usize = 0x6b;
 const PR_AMP: usize = 0x6c;
 const PR_WAVELEN: usize = 0x6d;
 const PR_SCROLLX: usize = 0x6e;
 const PR_SCROLLY: usize = 0x6f;
-const PR_MAPTEXT: usize = 0x82;
 const TIMER_QUANTUM_MS: u64 = 15;
 const TIMER_DELAY: usize = 0x1b;
 const TIMER_CALLBACK: usize = 0x22;
@@ -854,6 +850,7 @@ struct MenuInput {
     hidden: Vec<bool>,
     disabled: Vec<bool>,
     checked: Vec<bool>,
+    selected: Vec<bool>,
 }
 
 struct PresentedTextInput {
@@ -1178,6 +1175,14 @@ pub struct Vm {
     image_sizes: HashMap<String, (i32, i32)>,
     image_frames: HashMap<String, u32>,
     text_resources: HashMap<String, String>,
+    /// Canonical lowercase keys of every member present in the opened game archive/folder.
+    archive_entries: HashSet<String>,
+    /// Project title from `live.lpb`, exposed via `@Title` and restored on full Reset.
+    project_title: String,
+    /// Per-component IME open state (`GetImeOpened 0xA6` / `SetImeOpened 0xA7`).
+    ime_opened: HashMap<String, bool>,
+    /// Per-clip LiveCinema property overrides (`GetCinemaProp 0xA9` / `SetCinemaProp 0xAA`).
+    cinema_props: HashMap<(String, String, usize), Value>,
     database: Database,
     history_limits: HashMap<String, i32>,
     history_formats: BTreeMap<String, String>,
@@ -1380,7 +1385,7 @@ impl Vm {
                     name, kind, scope, ..
                 } = &item.command
                 {
-                    if *scope == 0 && (1..=4).contains(kind) {
+                    if (*scope == 0 || *scope == 3) && (1..=4).contains(kind) {
                         kinds.entry(name.clone()).or_insert(*kind);
                     }
                 }
@@ -1430,6 +1435,10 @@ impl Vm {
             image_sizes: HashMap::new(),
             image_frames: HashMap::new(),
             text_resources: HashMap::new(),
+            archive_entries: HashSet::new(),
+            project_title: String::new(),
+            ime_opened: HashMap::new(),
+            cinema_props: HashMap::new(),
             database: Database::default(),
             history_limits: HashMap::new(),
             history_formats: BTreeMap::new(),
@@ -1524,6 +1533,19 @@ impl Vm {
         }
         self.image_frames.insert(key(path).map_err(fail)?, frames);
         Ok(())
+    }
+
+    /// Record a canonical archive/project member path so `FileExists (0x47)` can
+    /// query any asset type (scripts, menus, images, audio, movies, data files).
+    pub fn insert_archive_entry(&mut self, canonical_path: &str) {
+        self.archive_entries.insert(canonical_path.to_owned());
+    }
+
+    /// Expose the project's title from `live.lpb` through LiveNovel's `@Title` variable.
+    pub fn set_project_title(&mut self, title: &str) -> Result<(), ScriptError> {
+        self.project_title = title.to_owned();
+        self.variables
+            .assign("@Title".into(), Value::Str(title.to_owned()))
     }
 
     pub fn set_project_value(
@@ -1728,7 +1750,15 @@ impl Vm {
         let spec = self
             .objects
             .get(&link.target)
-            .map(|object| property_string(&object.properties, 0x22))
+            .map(|object| {
+                // LiveNovel <A> links dispatch PR_ONLINK (0x2F), falling back to PR_ONNOTIFY (0x22).
+                let on_link = property_string(&object.properties, 0x2f)?;
+                if !on_link.is_empty() {
+                    Ok(on_link)
+                } else {
+                    property_string(&object.properties, 0x22)
+                }
+            })
             .transpose()?
             .unwrap_or_default();
         if self.parked_at_wait && self.frame.pc > 0 {
@@ -1947,6 +1977,16 @@ impl Vm {
         let objects = &mut self.objects;
         let audio = &mut self.audio;
         let menus = &mut self.menus;
+        let timers = &mut self.timers;
+        let motions = &mut self.motions;
+        let presented_menu = &mut self.presented_menu;
+        let calls = &mut self.calls;
+        let sequence = &mut self.sequence;
+        let scripts = &self.scripts;
+        let previews = &self.previews;
+        let archive_entries = &self.archive_entries;
+        let ime_opened = &mut self.ime_opened;
+        let cinema_props = &mut self.cinema_props;
         let text = &self.scene.text;
         let resources = &self.text_resources;
         let database = &mut self.database;
@@ -1964,6 +2004,7 @@ impl Vm {
         let pending_copies = &mut self.pending_copies;
         let game_folder = self.game_folder.as_deref();
         let history_count = self.history_count;
+        let mut stack_changed = false;
         let mut notes: Vec<String> = Vec::new();
         let result =
             self.variables
@@ -1978,7 +2019,7 @@ impl Vm {
                                 dependencies.audio.insert(name.clone(), id);
                             }
                         }
-                        Ok(object_value(objects, audio, &name, index, text))
+                        Ok(object_value(objects, audio, images, &name, index, text))
                     }
                     (0x13, [name]) => {
                         let name = name.string()?;
@@ -2054,15 +2095,21 @@ impl Vm {
                     (0x47, [path]) => {
                         let path = key(&path.string()?).map_err(fail)?;
                         Ok(Value::Flag(
-                            resources.contains_key(&path) || images.contains_key(&path),
+                            archive_entries.contains(&path)
+                                || resources.contains_key(&path)
+                                || images.contains_key(&path)
+                                || scripts.contains_key(&path)
+                                || previews.contains_key(&path),
                         ))
                     }
                     (0x48, [path]) => {
                         let path = key(&path.string()?).map_err(fail)?;
-                        let text = resources.get(&path).cloned().unwrap_or_default();
-                        Ok(Value::Str(text))
+                        Ok(resources
+                            .get(&path)
+                            .cloned()
+                            .map_or(Value::Empty, Value::Str))
                     }
-                    (0x83 | 0x8c | 0x91, [name, choice]) => {
+                    (0x83 | 0x8c | 0x91 | 0x92, [name, choice]) => {
                         let name = name.string()?;
                         let menu = menus.get(&name);
                         let index = menu.and_then(|menu| menu_choice_index(menu, choice));
@@ -2074,6 +2121,11 @@ impl Vm {
                             0x8c => {
                                 Value::Flag(choice.is_some_and(|(menu, index)| !menu.hidden[index]))
                             }
+                            0x92 => Value::Flag(
+                                choice.is_some_and(|(menu, index)| {
+                                    menu.selected.get(index).copied().unwrap_or(false)
+                                }),
+                            ),
                             _ => Value::Int(
                                 choice
                                     .and_then(|(menu, index)| menu.preview.as_ref()?.get(index))
@@ -2089,6 +2141,12 @@ impl Vm {
                                 match opcode {
                                     0x84 => menu.disabled[index] = !flag,
                                     0x8d => menu.hidden[index] = !flag,
+                                    0x93 => {
+                                        if menu.selected.len() <= index {
+                                            menu.selected.resize(menu.choices.len(), false);
+                                        }
+                                        menu.selected[index] = flag;
+                                    }
                                     _ => {}
                                 }
                             }
@@ -2106,10 +2164,29 @@ impl Vm {
                                 .unwrap_or_default(),
                         ))
                     }
-                    // SetProp: same semantics as the 0x12 command, reports success.
+                    // SetProp: same semantics as the 0x12 command (including PR_NAME rename).
                     (0x03, [name, property, value]) => {
                         let name = name.string()?;
                         let property = property_index(property)?;
+                        if property == 1 {
+                            if !objects.contains_key(&name) {
+                                return Ok(Value::Flag(false));
+                            }
+                            let new_name = value.string()?;
+                            if !new_name.is_empty() && new_name != name {
+                                rename_object_maps(
+                                    objects,
+                                    menus,
+                                    timers,
+                                    motions,
+                                    audio,
+                                    presented_menu,
+                                    &name,
+                                    new_name,
+                                );
+                            }
+                            return Ok(Value::Flag(true));
+                        }
                         let Some(object) = objects.get_mut(&name) else {
                             return Ok(Value::Flag(false));
                         };
@@ -2123,6 +2200,99 @@ impl Vm {
                             }
                         }
                         object.set_property(property, value.clone());
+                        Ok(Value::Flag(true))
+                    }
+                    // DeleteStack(index): remove one call stack entry (0..@StackCount-1).
+                    (0x9d, [index]) => {
+                        let idx = index.integer()?;
+                        if idx >= 0 && (idx as usize) < calls.len() {
+                            calls.remove(idx as usize);
+                            stack_changed = true;
+                            Ok(Value::Flag(true))
+                        } else {
+                            Ok(Value::Flag(false))
+                        }
+                    }
+                    // CreateObject(compoType, name[, parent]): dynamically create a stage component.
+                    (0xa1, [kind_val, name_val, rest @ ..]) if rest.len() <= 1 => {
+                        let name = name_val.string()?;
+                        if name.is_empty() {
+                            return Ok(Value::Flag(false));
+                        }
+                        let Some(kind) = object_kind_from_value(kind_val)? else {
+                            notes.push(format!("CreateObject: unsupported component type {kind_val:?}"));
+                            return Ok(Value::Flag(false));
+                        };
+                        let parent = rest
+                            .first()
+                            .map(Value::string)
+                            .transpose()?
+                            .unwrap_or_default();
+                        let mut props = BTreeMap::new();
+                        props.insert(1, Value::Str(name.clone()));
+                        if !parent.is_empty() {
+                            props.insert(2, Value::Str(parent));
+                        }
+                        props.insert(0x30, Value::Flag(true));
+                        *sequence += 1;
+                        objects.insert(
+                            name,
+                            Object {
+                                kind,
+                                sequence: *sequence,
+                                properties: props,
+                                message_text: String::new(),
+                                message_spans: Vec::new(),
+                                indent_level: 0,
+                                div_align: None,
+                                div_pad_left: 0,
+                                div_pad_right: 0,
+                                div_no_height: false,
+                            },
+                        );
+                        Ok(Value::Flag(true))
+                    }
+                    // DeleteObject(name): dynamically remove a component and its children.
+                    (0xa2, [name]) => {
+                        let name = name.string()?;
+                        let existed = objects.contains_key(&name);
+                        if existed {
+                            remove_object_maps(objects, menus, timers, motions, audio, &name);
+                        }
+                        Ok(Value::Flag(existed))
+                    }
+                    // GetImeOpened(name) / SetImeOpened(name, open)
+                    (0xa6, [name]) => {
+                        let name = name.string()?;
+                        Ok(Value::Flag(ime_opened.get(&name).copied().unwrap_or(false)))
+                    }
+                    (0xa7, [name, open]) => {
+                        let name = name.string()?;
+                        let open = open.truth()?;
+                        ime_opened.insert(name, open);
+                        Ok(Value::Flag(open))
+                    }
+                    // Alert(message): record diagnostic without aborting playback.
+                    (0xa8, [message]) => {
+                        notes.push(format!("Alert: {}", message.string()?));
+                        Ok(Value::Flag(true))
+                    }
+                    // GetCinemaProp(cinema, clip, prop) / SetCinemaProp(cinema, clip, prop, val)
+                    (0xa9, [cinema, clip, prop]) => {
+                        let cinema = cinema.string()?;
+                        let clip = clip.string()?;
+                        let prop_idx = property_index(prop)?;
+                        if let Some(val) = cinema_props.get(&(cinema.clone(), clip, prop_idx)) {
+                            Ok(val.clone())
+                        } else {
+                            Ok(object_value(objects, audio, images, &cinema, prop_idx, text))
+                        }
+                    }
+                    (0xaa, [cinema, clip, prop, value]) => {
+                        let cinema = cinema.string()?;
+                        let clip = clip.string()?;
+                        let prop_idx = property_index(prop)?;
+                        cinema_props.insert((cinema, clip, prop_idx), value.clone());
                         Ok(Value::Flag(true))
                     }
                     // Menu check state (0x18 GetCheck / 0x19 SetCheck).
@@ -2251,6 +2421,12 @@ impl Vm {
                         }
                     },
                 });
+        if stack_changed {
+            let count = self.calls.len() as i32;
+            let _ = self
+                .variables
+                .assign("@StackCount".into(), Value::Int(count));
+        }
         notes.extend(self.variables.take_pending());
         for note in notes {
             self.warn(note);
@@ -2505,6 +2681,7 @@ impl Vm {
                 let value = object_value(
                     &self.objects,
                     &self.audio,
+                    &self.image_sizes,
                     &name,
                     property,
                     &self.scene.text,
@@ -3096,6 +3273,7 @@ impl Vm {
                 hidden: vec![false; count],
                 disabled: vec![false; count],
                 checked: vec![false; count],
+                selected: vec![false; count],
             },
         );
         Ok(())
@@ -3409,56 +3587,27 @@ impl Vm {
     }
 
     fn rename_object(&mut self, old_name: &str, new_name: String) {
-        let Some(mut object) = self.objects.remove(old_name) else {
-            return;
-        };
-        if self.objects.contains_key(&new_name) {
-            self.remove_object(&new_name);
-        }
-        object.properties.insert(1, Value::Str(new_name.clone()));
-        self.objects.insert(new_name.clone(), object);
-        if let Some(menu) = self.menus.remove(old_name) {
-            self.menus.insert(new_name.clone(), menu);
-        }
-        if let Some(deadline) = self.timers.remove(old_name) {
-            self.timers.insert(new_name.clone(), deadline);
-        }
-        if let Some(motion) = self.motions.remove(old_name) {
-            self.motions.insert(new_name.clone(), motion);
-        }
-        for motion in self.motions.values_mut() {
-            if motion.target == old_name {
-                motion.target = new_name.clone();
-            }
-        }
-        for child in self.objects.values_mut() {
-            if child.parent() == old_name {
-                child.properties.insert(2, Value::Str(new_name.clone()));
-            }
-        }
-        if self.presented_menu.as_deref() == Some(old_name) {
-            self.presented_menu = Some(new_name);
-        }
+        rename_object_maps(
+            &mut self.objects,
+            &mut self.menus,
+            &mut self.timers,
+            &mut self.motions,
+            &mut self.audio,
+            &mut self.presented_menu,
+            old_name,
+            new_name,
+        );
     }
 
     fn remove_object(&mut self, name: &str) {
-        let mut pending = vec![name.to_owned()];
-        while let Some(name) = pending.pop() {
-            self.menus.remove(&name);
-            self.timers.remove(&name);
-            self.motions.remove(&name);
-            if self.objects.remove(&name).is_some() {
-                self.audio.stop(&name, 0);
-                let start = pending.len();
-                pending.extend(
-                    self.objects
-                        .iter()
-                        .filter(|(_, object)| object.parent() == name)
-                        .map(|(name, _)| name.clone()),
-                );
-                pending[start..].sort_unstable();
-            }
-        }
+        remove_object_maps(
+            &mut self.objects,
+            &mut self.menus,
+            &mut self.timers,
+            &mut self.motions,
+            &mut self.audio,
+            name,
+        );
     }
 
     fn object_names(&mut self, args: &[Expression]) -> Result<HashSet<String>, ScriptError> {
@@ -4334,11 +4483,15 @@ impl Vm {
             self.motions.clear();
             self.presented_menu = None;
             self.presented_text_input = None;
+            self.presented_buttons = None;
+            self.parked_at_wait = false;
+            self.idle_event_loop = false;
             self.audio.stop_all();
             self.scene.title = None;
             self.scene.text.clear();
             self.scene.message_layers = None;
             self.scene.image_layers.clear();
+            self.scene.movies.clear();
             self.scene.background = None;
             self.scene.choices.clear();
             self.scene.choice_images.clear();
@@ -4356,7 +4509,13 @@ impl Vm {
             self.scene.text_links.clear();
             self.scene.history.clear();
             self.scene.backlog_request = None;
+            self.ime_opened.clear();
+            self.cinema_props.clear();
             init_variables(&mut self.variables)?;
+            if !self.project_title.is_empty() {
+                self.variables
+                    .assign("@Title".into(), Value::Str(self.project_title.clone()))?;
+            }
             for (name, value) in self.project_values.clone() {
                 self.variables.assign(name, value)?;
             }
@@ -4389,7 +4548,11 @@ impl Vm {
         while let Some(word) = text.get(run.next) {
             run.next += 1;
             let word = match word {
-                Word::Conditional(target, word) if target.as_ref() == run.target => word.as_ref(),
+                Word::Conditional(target, word)
+                    if matches_tpword_target(target.as_ref(), &run.target) =>
+                {
+                    word.as_ref()
+                }
                 Word::Conditional(_, _) => continue,
                 word => word,
             };
@@ -4452,6 +4615,25 @@ impl Vm {
                         }
                     }
                 }
+                Word::VarExpr { expr, style, link } => {
+                    match self.eval(expr).and_then(|v| v.string()) {
+                        Ok(value) => {
+                            if !value.is_empty() {
+                                self.append_styled_text(
+                                    &run.target,
+                                    &value,
+                                    style.as_deref(),
+                                    0,
+                                    link.as_ref(),
+                                )?;
+                                run.wrote = true;
+                            }
+                        }
+                        Err(error) => {
+                            self.warn(format!("inline variable expression ignored: {error}"))
+                        }
+                    }
+                }
                 Word::Image(image) => {
                     self.append_inline_image(&run.target, image)?;
                     run.wrote = true;
@@ -4464,7 +4646,7 @@ impl Vm {
                     self.clear_text(&run.target);
                     run.wrote = false;
                 }
-                Word::Page if self.scene.text.is_empty() => {}
+                Word::Page if self.scene.text.is_empty() && !run.wrote => {}
                 Word::Page | Word::Pause => {
                     if run.wrote {
                         self.commit_history()?;
@@ -4505,6 +4687,20 @@ impl Vm {
                         self.resolve_word_value(name).string().unwrap_or_default(),
                         dynamic,
                     );
+                    if !text.is_empty() {
+                        match &mut self.pending_history_speaker {
+                            Some(existing) => {
+                                let _ = append(existing, &text);
+                            }
+                            None => self.pending_history_speaker = Some(text),
+                        }
+                    }
+                }
+                Word::HistoryExpr(expr) => {
+                    let text = self
+                        .eval(expr)
+                        .and_then(|v| v.string())
+                        .unwrap_or_default();
                     if !text.is_empty() {
                         match &mut self.pending_history_speaker {
                             Some(existing) => {
@@ -4808,16 +5004,33 @@ fn init_variables(variables: &mut Variables) -> Result<(), ScriptError> {
         "@ParamCount",
         "@StackCount",
         "@TickCount",
+        "@PCTickCount",
+        "@MouseX",
+        "@MouseY",
+        "@TextDelay",
     ] {
         variables.assign(name.into(), Value::Int(0))?;
     }
+    variables.assign("@HistoryMaxCount".into(), Value::Int(100))?;
     // The runtime exposes one display mode: the current canvas. Predefining these
     // keeps the game's display-mode option screen functional.
     variables.assign("@DisplayModeCount".into(), Value::Int(1))?;
     variables.assign("@DisplayModeIndex".into(), Value::Int(0))?;
+    // LiveNovel mathematical and TDateTime constants.
+    variables.assign("@Pi".into(), Value::Float(std::f64::consts::PI))?;
+    variables.assign("@1Hour".into(), Value::Float(1.0 / 24.0))?;
+    variables.assign("@1Min".into(), Value::Float(1.0 / 1440.0))?;
+    variables.assign("@1Sec".into(), Value::Float(1.0 / 86400.0))?;
+    // System flags and strings.
+    variables.assign("@SoundON".into(), Value::Flag(true))?;
+    variables.assign("@FullScr".into(), Value::Flag(false))?;
+    variables.assign("@CGDither".into(), Value::Flag(false))?;
+    variables.assign("@IsDebug".into(), Value::Flag(false))?;
+    for name in ["@Sender", "@Title", "@Cursor", "@Fonts", "@FixedFonts"] {
+        variables.assign(name.into(), Value::Str(String::new()))?;
+    }
     variables.assign("@ParamStr".into(), Value::Array(Arc::new(Vec::new())))?;
     variables.assign("@Result".into(), Value::Empty)?;
-    variables.assign("@Sender".into(), Value::Str(String::new()))?;
     // The original save UI builds its caption from the system clock. Values are
     // captured once per session so replaying the same input history stays stable.
     let (year, month, day, hour, minute, second, week) = local_time();
@@ -4836,15 +5049,14 @@ fn init_variables(variables: &mut Variables) -> Result<(), ScriptError> {
 }
 
 /// Local calendar time exposed through LiveNovel's `@Year`/`@Month`/... system
-/// variables. Android and desktop builds are unix; other hosts fall back to a
-/// fixed epoch so replay stays deterministic.
+/// variables. `@Week` uses LiveNovel's documented 1 (Sunday) .. 7 (Saturday) range.
 #[cfg(unix)]
 fn local_time() -> (i32, i32, i32, i32, i32, i32, i32) {
     let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
     let time = unsafe {
         let now = libc::time(std::ptr::null_mut());
         if libc::localtime_r(&now, tm.as_mut_ptr()).is_null() {
-            return (1970, 1, 1, 0, 0, 0, 0);
+            return (1970, 1, 1, 0, 0, 0, 5);
         }
         tm.assume_init()
     };
@@ -4855,13 +5067,36 @@ fn local_time() -> (i32, i32, i32, i32, i32, i32, i32) {
         time.tm_hour,
         time.tm_min,
         time.tm_sec,
-        time.tm_wday,
+        time.tm_wday + 1,
     )
 }
 
 #[cfg(not(unix))]
 fn local_time() -> (i32, i32, i32, i32, i32, i32, i32) {
-    (1970, 1, 1, 0, 0, 0, 0)
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return (1970, 1, 1, 0, 0, 0, 5);
+    };
+    let secs = elapsed.as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400) as i32;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    // 1970-01-01 was Thursday (day 4 in 0=Sun..6=Sat => 5 in 1=Sun..7=Sat).
+    let week = ((days + 4).rem_euclid(7) as i32) + 1;
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as i32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as i32;
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m, d, hour, minute, second, week)
 }
 
 const MAX_TILES: usize = 256;
@@ -5318,6 +5553,180 @@ fn file_copy_request(args: &[Value]) -> Result<FileCopy, String> {
     })
 }
 
+fn matches_tpword_target(condition: &str, target: &str) -> bool {
+    let (negated, rest) = match condition.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, condition),
+    };
+    let matched = rest
+        .split('\n')
+        .map(|item| item.trim_end_matches('\r'))
+        .filter(|item| !item.is_empty())
+        .any(|item| item == target);
+    if negated {
+        !matched
+    } else {
+        matched
+    }
+}
+
+fn rename_object_maps(
+    objects: &mut HashMap<String, Object>,
+    menus: &mut HashMap<String, MenuInput>,
+    timers: &mut HashMap<String, u64>,
+    motions: &mut HashMap<String, Motion>,
+    audio: &mut Audio,
+    presented_menu: &mut Option<String>,
+    old_name: &str,
+    new_name: String,
+) {
+    let Some(mut object) = objects.remove(old_name) else {
+        return;
+    };
+    if objects.contains_key(&new_name) {
+        remove_object_maps(objects, menus, timers, motions, audio, &new_name);
+    }
+    object.properties.insert(1, Value::Str(new_name.clone()));
+    objects.insert(new_name.clone(), object);
+    if let Some(menu) = menus.remove(old_name) {
+        menus.insert(new_name.clone(), menu);
+    }
+    if let Some(deadline) = timers.remove(old_name) {
+        timers.insert(new_name.clone(), deadline);
+    }
+    if let Some(motion) = motions.remove(old_name) {
+        motions.insert(new_name.clone(), motion);
+    }
+    for motion in motions.values_mut() {
+        if motion.target == old_name {
+            motion.target = new_name.clone();
+        }
+    }
+    for child in objects.values_mut() {
+        if child.parent() == old_name {
+            child.properties.insert(2, Value::Str(new_name.clone()));
+        }
+    }
+    if presented_menu.as_deref() == Some(old_name) {
+        *presented_menu = Some(new_name);
+    }
+}
+
+fn remove_object_maps(
+    objects: &mut HashMap<String, Object>,
+    menus: &mut HashMap<String, MenuInput>,
+    timers: &mut HashMap<String, u64>,
+    motions: &mut HashMap<String, Motion>,
+    audio: &mut Audio,
+    name: &str,
+) {
+    let mut pending = vec![name.to_owned()];
+    while let Some(name) = pending.pop() {
+        menus.remove(&name);
+        timers.remove(&name);
+        motions.remove(&name);
+        if objects.remove(&name).is_some() {
+            audio.stop(&name, 0);
+            let start = pending.len();
+            pending.extend(
+                objects
+                    .iter()
+                    .filter(|(_, object)| object.parent() == name)
+                    .map(|(name, _)| name.clone()),
+            );
+            pending[start..].sort_unstable();
+        }
+    }
+}
+
+fn object_kind_type_id(kind: ObjectKind) -> i32 {
+    match kind {
+        ObjectKind::Message => 1,
+        ObjectKind::Box => 2,
+        ObjectKind::Timer => 3,
+        ObjectKind::Movie => 4,
+        ObjectKind::Particle => 5,
+        ObjectKind::Fire => 6,
+        ObjectKind::Tile => 7,
+        ObjectKind::Image => 8,
+        ObjectKind::Caption => 9,
+        ObjectKind::CgCaption => 10,
+        ObjectKind::Menu => 11,
+        ObjectKind::Memo => 13,
+        ObjectKind::Button => 14,
+        ObjectKind::Edit => 15,
+        ObjectKind::Sound => 17,
+        ObjectKind::Slider => 18,
+        ObjectKind::Scrollbar => 19,
+        ObjectKind::Gauge => 20,
+        ObjectKind::MapImg => 21,
+        ObjectKind::Wave => 22,
+        ObjectKind::Motion => 23,
+        ObjectKind::Cinema => 16,
+        ObjectKind::Cabinet => 0,
+    }
+}
+
+fn object_kind_from_value(value: &Value) -> Result<Option<ObjectKind>, ScriptError> {
+    if let Value::Str(name) = value {
+        let trimmed = name.trim();
+        if let Ok(code) = trimmed.parse::<i32>() {
+            return object_kind_from_value(&Value::Int(code));
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        return Ok(match upper.as_str() {
+            "MESSAGE" | "MESNEW" | "MESSAGEBOX" => Some(ObjectKind::Message),
+            "BOX" | "BOXNEW" => Some(ObjectKind::Box),
+            "TIMER" => Some(ObjectKind::Timer),
+            "MOVIE" => Some(ObjectKind::Movie),
+            "PARTICLE" | "PARTICLENEW" => Some(ObjectKind::Particle),
+            "FIRE" | "FIRENEW" => Some(ObjectKind::Fire),
+            "TILE" | "TILENEW" => Some(ObjectKind::Tile),
+            "IMAGE" | "IMG" | "IMGNEW" => Some(ObjectKind::Image),
+            "CAPTION" => Some(ObjectKind::Caption),
+            "CGCAPTION" => Some(ObjectKind::CgCaption),
+            "MENU" | "PREVMENU" | "PREVMENUNEW" => Some(ObjectKind::Menu),
+            "MEMO" | "MEMONEW" => Some(ObjectKind::Memo),
+            "BUTTON" => Some(ObjectKind::Button),
+            "EDIT" | "EDITNEW" => Some(ObjectKind::Edit),
+            "CINEMA" => Some(ObjectKind::Cinema),
+            "SOUND" => Some(ObjectKind::Sound),
+            "SLIDER" | "SLIDERNEW" => Some(ObjectKind::Slider),
+            "SCROLLBAR" | "SCROLLBARNEW" => Some(ObjectKind::Scrollbar),
+            "GAUGE" | "GAUGENEW" => Some(ObjectKind::Gauge),
+            "MAPIMG" | "MAPIMGNEW" => Some(ObjectKind::MapImg),
+            "WAVE" | "WAVENEW" => Some(ObjectKind::Wave),
+            "MOTION" | "PROPMOTION" => Some(ObjectKind::Motion),
+            _ => None,
+        });
+    }
+    Ok(match value.integer()? {
+        1 => Some(ObjectKind::Message),
+        2 => Some(ObjectKind::Box),
+        3 => Some(ObjectKind::Timer),
+        4 => Some(ObjectKind::Movie),
+        5 => Some(ObjectKind::Particle),
+        6 => Some(ObjectKind::Fire),
+        7 => Some(ObjectKind::Tile),
+        8 => Some(ObjectKind::Image),
+        9 => Some(ObjectKind::Caption),
+        10 => Some(ObjectKind::CgCaption),
+        11 | 12 => Some(ObjectKind::Menu),
+        13 => Some(ObjectKind::Memo),
+        14 => Some(ObjectKind::Button),
+        15 => Some(ObjectKind::Edit),
+        16 => Some(ObjectKind::Cinema),
+        17 => Some(ObjectKind::Sound),
+        18 => Some(ObjectKind::Slider),
+        19 => Some(ObjectKind::Scrollbar),
+        20 => Some(ObjectKind::Gauge),
+        21 => Some(ObjectKind::MapImg),
+        22 => Some(ObjectKind::Wave),
+        23 => Some(ObjectKind::Motion),
+        _ => None,
+    })
+}
+
 fn property_index(value: &Value) -> Result<usize, ScriptError> {
     if let Value::Str(name) = value {
         if name.trim().parse::<i32>().is_ok() {
@@ -5325,59 +5734,181 @@ fn property_index(value: &Value) -> Result<usize, ScriptError> {
         }
         let name = name.to_ascii_uppercase();
         let name = name.strip_prefix("PR_").unwrap_or(&name);
+        // Complete PropertyType (0x01..=0xAD) mapping from pylivemaker lsb/core.py.
         return match name {
-            "NAME" => Ok(1),
-            "SOURCE" => Ok(3),
-            "LEFT" => Ok(4),
-            "TOP" => Ok(5),
-            "WIDTH" => Ok(6),
-            "HEIGHT" => Ok(7),
-            "COLOR" => Ok(9),
+            "NAME" => Ok(0x01),
+            "PARENT" => Ok(0x02),
+            "SOURCE" => Ok(0x03),
+            "LEFT" => Ok(0x04),
+            "TOP" => Ok(0x05),
+            "WIDTH" => Ok(0x06),
+            "HEIGHT" => Ok(0x07),
+            "ZOOMX" => Ok(0x08),
+            "COLOR" => Ok(0x09),
+            "BORDERWIDTH" => Ok(0x0a),
+            "BORDERCOLOR" => Ok(0x0b),
             "ALPHA" => Ok(0x0c),
             "PRIORITY" => Ok(0x0d),
-            "ANGLE" => Ok(PR_ANGLE),
-            "ONPLAYEND" => Ok(PR_ONPLAYEND),
-            "COUNT" => Ok(PR_COUNT),
-            "POWER" => Ok(PR_POWER),
-            "PARTMOTION" => Ok(PR_PARTMOTION),
-            "PARAM" => Ok(PR_PARAM),
-            "PARAM2" => Ok(PR_PARAM2),
-            "PARAM3" => Ok(PR_PARAM3),
-            "MAPSOURCE" => Ok(PR_MAPSOURCE),
-            "AMP" => Ok(PR_AMP),
-            "WAVELEN" => Ok(PR_WAVELEN),
-            "SCROLLX" => Ok(PR_SCROLLX),
-            "SCROLLY" => Ok(PR_SCROLLY),
-            "MAPTEXT" => Ok(PR_MAPTEXT),
-            "FONTNAME" => Ok(FONT_NAME),
-            "FONTHEIGHT" => Ok(FONT_HEIGHT),
-            "LINESPACE" => Ok(LINE_SPACE),
-            "FONTCOLOR" => Ok(FONT_COLOR),
-            "MARGINX" => Ok(MARGIN_X),
-            "MARGINY" => Ok(MARGIN_Y),
-            "HALIGN" => Ok(H_ALIGN),
-            "FONTSHADOWCOLOR" => Ok(FONT_SHADOW_COLOR),
-            "FONTSHADOW" => Ok(FONT_SHADOW),
-            "PADDINGLEFT" => Ok(PADDING_LEFT),
-            "PADDINGRIGHT" | "PADDING_RIGHT" => Ok(PADDING_RIGHT),
-            "PAUSED" => Ok(PAUSED),
-            "VOLUME" => Ok(VOLUME),
-            "REPEAT" => Ok(REPEAT),
+            "OFFSETX" => Ok(0x0e),
+            "OFFSETY" => Ok(0x0f),
+            "FONTNAME" => Ok(0x10),
+            "FONTHEIGHT" => Ok(0x11),
+            "FONTSTYLE" => Ok(0x12),
+            "LINESPACE" => Ok(0x13),
+            "FONTCOLOR" => Ok(0x14),
+            "FONTLINKCOLOR" => Ok(0x15),
+            "FONTBORDERCOLOR" => Ok(0x16),
+            "FONTHOVERCOLOR" => Ok(0x17),
+            "FONTHOVERSTYLE" => Ok(0x18),
+            "HOVERCOLOR" => Ok(0x19),
+            "ANTIALIAS" => Ok(0x1a),
+            "DELAY" => Ok(0x1b),
+            "PAUSED" => Ok(0x1c),
+            "VOLUME" => Ok(0x1d),
+            "REPEAT" => Ok(0x1e),
+            "BALANCE" => Ok(0x1f),
+            "ANGLE" => Ok(0x20),
+            "ONPLAYING" => Ok(0x21),
+            "ONNOTIFY" => Ok(0x22),
+            "ONMOUSEMOVE" => Ok(0x23),
+            "ONMOUSEOUT" => Ok(0x24),
+            "ONLBTNDOWN" => Ok(0x25),
+            "ONLBTNUP" => Ok(0x26),
+            "ONRBTNDOWN" => Ok(0x27),
+            "ONRBTNUP" => Ok(0x28),
+            "ONWHEELDOWN" => Ok(0x29),
+            "ONWHEELUP" => Ok(0x2a),
+            "BRIGHTNESS" => Ok(0x2b),
+            "ONPLAYEND" => Ok(0x2c),
+            "INDEX" => Ok(0x2d),
+            "COUNT" => Ok(0x2e),
+            "ONLINK" => Ok(0x2f),
             "VISIBLE" => Ok(0x30),
+            "COLCOUNT" => Ok(0x31),
+            "ROWCOUNT" => Ok(0x32),
             "TEXT" => Ok(0x33),
-            "MIN" => Ok(MIN_VALUE),
-            "MAX" => Ok(MAX_VALUE),
-            "VALUE" => Ok(CURRENT_VALUE),
-            "ORIENTATION" => Ok(ORIENTATION),
-            "BARSIZE" => Ok(BAR_SIZE),
-            "ONNOTIFY" => Ok(TIMER_CALLBACK),
-            "ONLBTNDOWN" => Ok(ON_LBTN_DOWN),
-            "ONLBTNUP" => Ok(ON_LBTN_UP),
-            "IGNOREMOUSE" => Ok(IGNORE_MOUSE),
-            "ONMOUSEIN" => Ok(ON_MOUSE_IN),
-            "ONRELEASE" => Ok(ON_RELEASE),
-            "AUTOSCRAP" => Ok(AUTOSCRAP),
-            "PLAYING" => Ok(PLAYING),
+            "MARGINX" => Ok(0x34),
+            "MARGINY" => Ok(0x35),
+            "HALIGN" => Ok(0x36),
+            "BORDERSOURCETL" => Ok(0x37),
+            "BORDERSOURCETC" => Ok(0x38),
+            "BORDERSOURCETR" => Ok(0x39),
+            "BORDERSOURCECL" => Ok(0x3a),
+            "BORDERSOURCECC" => Ok(0x3b),
+            "BORDERSOURCECR" => Ok(0x3c),
+            "BORDERSOURCEBL" => Ok(0x3d),
+            "BORDERSOURCEBC" => Ok(0x3e),
+            "BORDERSOURCEBR" => Ok(0x3f),
+            "BORDERHALIGNT" => Ok(0x40),
+            "BORDERHALIGNC" => Ok(0x41),
+            "BORDERHALIGNB" => Ok(0x42),
+            "BORDERVALIGNL" => Ok(0x43),
+            "BORDERVALIGNC" => Ok(0x44),
+            "BORDERVALIGNR" => Ok(0x45),
+            "SCROLLSOURCE" => Ok(0x46),
+            "CHECKSOURCE" => Ok(0x47),
+            "AUTOSCRAP" => Ok(0x48),
+            "ONSELECT" => Ok(0x49),
+            "RCLICKSCRAP" => Ok(0x4a),
+            "ONOPENING" => Ok(0x4b),
+            "ONOPENED" => Ok(0x4c),
+            "ONCLOSING" => Ok(0x4d),
+            "ONCLOSED" => Ok(0x4e),
+            "CARETX" => Ok(0x4f),
+            "CARETY" => Ok(0x50),
+            "IGNOREMOUSE" => Ok(0x51),
+            "TEXTPAUSED" => Ok(0x52),
+            "TEXTDELAY" => Ok(0x53),
+            "HOVERSOURCE" => Ok(0x54),
+            "PRESSEDSOURCE" => Ok(0x55),
+            "GROUPINDEX" => Ok(0x56),
+            "ALLOWALLUP" => Ok(0x57),
+            "SELECTED" => Ok(0x58),
+            "CAPTUREMASK" => Ok(0x59),
+            "POWER" => Ok(0x5a),
+            "ORIGWIDTH" => Ok(0x5b),
+            "ORIGHEIGHT" => Ok(0x5c),
+            "APPEARX" => Ok(0x5d),
+            "APPEARY" => Ok(0x5e),
+            "PARTMOTION" => Ok(0x5f),
+            "PARAM" => Ok(0x60),
+            "PARAM2" => Ok(0x61),
+            "TOPINDEX" => Ok(0x62),
+            "READONLY" => Ok(0x63),
+            "CURSOR" => Ok(0x64),
+            "POSZOOMED" => Ok(0x65),
+            "ONPLAYSTART" => Ok(0x66),
+            "PARAM3" => Ok(0x67),
+            "ONMOUSEIN" => Ok(0x68),
+            "ONMAPIN" => Ok(0x69),
+            "ONMAPOUT" => Ok(0x6a),
+            "MAPSOURCE" => Ok(0x6b),
+            "AMP" => Ok(0x6c),
+            "WAVELEN" => Ok(0x6d),
+            "SCROLLX" => Ok(0x6e),
+            "SCROLLY" => Ok(0x6f),
+            "FLIPH" => Ok(0x70),
+            "FLIPV" => Ok(0x71),
+            "ONIDLE" => Ok(0x72),
+            "DISTANCEX" => Ok(0x73),
+            "DISTANCEY" => Ok(0x74),
+            "CLIPLEFT" => Ok(0x75),
+            "CLIPTOP" => Ok(0x76),
+            "CLIPWIDTH" => Ok(0x77),
+            "CLIPHEIGHT" => Ok(0x78),
+            "DURATION" => Ok(0x79),
+            "THUMBSOURCE" => Ok(0x7a),
+            "BUTTONSOURCE" => Ok(0x7b),
+            "MIN" => Ok(0x7c),
+            "MAX" => Ok(0x7d),
+            "VALUE" => Ok(0x7e),
+            "ORIENTATION" => Ok(0x7f),
+            "SMALLCHANGE" => Ok(0x80),
+            "LARGECHANGE" => Ok(0x81),
+            "MAPTEXT" => Ok(0x82),
+            "GLYPHWIDTH" => Ok(0x83),
+            "GLYPHHEIGHT" => Ok(0x84),
+            "ZOOMY" => Ok(0x85),
+            "CLICKEDSOURCE" => Ok(0x86),
+            "ANIPAUSED" => Ok(0x87),
+            "ONHOLD" => Ok(0x88),
+            "ONRELEASE" => Ok(0x89),
+            "REVERSE" => Ok(0x8a),
+            "PLAYING" => Ok(0x8b),
+            "REWINDONLOAD" => Ok(0x8c),
+            "COMPOTYPE" => Ok(0x8d),
+            "FONTSHADOWCOLOR" => Ok(0x8e),
+            "FONTBORDER" => Ok(0x8f),
+            "FONTSHADOW" => Ok(0x90),
+            "ONKEYDOWN" => Ok(0x91),
+            "ONKEYUP" => Ok(0x92),
+            "ONKEYREPEAT" => Ok(0x93),
+            "HANDLEKEY" => Ok(0x94),
+            "ONFOCUSIN" => Ok(0x95),
+            "ONFOCUSOUT" => Ok(0x96),
+            "OVERLAY" => Ok(0x97),
+            "TAG" => Ok(0x98),
+            "CAPTURELINK" => Ok(0x99),
+            "FONTHOVERBORDER" => Ok(0x9a),
+            "FONTHOVERBORDERCOLOR" => Ok(0x9b),
+            "FONTHOVERSHADOW" => Ok(0x9c),
+            "FONTHOVERSHADOWCOLOR" => Ok(0x9d),
+            "BARSIZE" => Ok(0x9e),
+            "MUTEONLOAD" => Ok(0x9f),
+            "PLUSX" => Ok(0xa0),
+            "PLUSY" => Ok(0xa1),
+            "CARETHEIGHT" => Ok(0xa2),
+            "REPEATPOS" => Ok(0xa3),
+            "BLURSPAN" => Ok(0xa4),
+            "BLURDELAY" => Ok(0xa5),
+            "FONTCHANGEABLED" => Ok(0xa6),
+            "IMEMODE" => Ok(0xa7),
+            "FLOATANGLE" => Ok(0xa8),
+            "FLOATZOOMX" => Ok(0xa9),
+            "FLOATZOOMY" => Ok(0xaa),
+            "CAPMASKLEVEL" => Ok(0xab),
+            "PADDINGLEFT" => Ok(0xac),
+            "PADDINGRIGHT" | "PADDING_RIGHT" => Ok(0xad),
             _ => Err(fail(format!("unsupported scene property {name:?}"))),
         };
     }
@@ -5496,6 +6027,7 @@ fn timer_delay(timer: &Object) -> u64 {
 fn object_value(
     objects: &HashMap<String, Object>,
     audio: &Audio,
+    images: &HashMap<String, (i32, i32)>,
     name: &str,
     index: usize,
     text: &str,
@@ -5505,7 +6037,33 @@ fn object_value(
     };
     match index {
         1 => Value::Str(name.to_owned()),
-        0x33 if object.kind == ObjectKind::Message => Value::Str(text.to_owned()),
+        0x33 if object.kind == ObjectKind::Message => Value::Str(if !object.message_text.is_empty() {
+            object.message_text.clone()
+        } else {
+            text.to_owned()
+        }),
+        0x5b | 0x5c => {
+            if let Some(existing) = object.properties.get(&index) {
+                return existing.clone();
+            }
+            if let Ok(src) = property_string(&object.properties, 3) {
+                if let Ok(canon) = key(&src) {
+                    if let Some(&(w, h)) = images.get(&canon) {
+                        return Value::Int(if index == 0x5b { w } else { h });
+                    }
+                }
+            }
+            object
+                .properties
+                .get(&(if index == 0x5b { 6 } else { 7 }))
+                .cloned()
+                .unwrap_or_default()
+        }
+        0x8d => object
+            .properties
+            .get(&index)
+            .cloned()
+            .unwrap_or_else(|| Value::Int(object_kind_type_id(object.kind))),
         PLAYING if object.kind == ObjectKind::Sound => Value::Flag(audio.is_playing(name)),
         PLAYING if object.kind == ObjectKind::Movie => {
             Value::Flag(object.number(PLAYING, 0) != 0 && object.number(PAUSED, 0) == 0)
@@ -6025,6 +6583,7 @@ mod tests {
                 hidden: vec![true, false, false],
                 disabled: vec![false; 3],
                 checked: vec![false; 3],
+                selected: vec![false; 3],
                 preview: None,
                 click: String::new(),
             },

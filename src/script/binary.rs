@@ -3,10 +3,14 @@ use std::{
     sync::Arc,
 };
 
-use encoding_rs::SHIFT_JIS;
+use encoding_rs::{GBK, SHIFT_JIS};
 
 use super::expression::{Expression, Operand, Operation, Value};
 use super::{fail, ScriptError};
+use crate::project::{decode_extended_float, MAX_LPB_VERSION, MIN_LPB_VERSION};
+
+const MIN_LSB_VERSION: u32 = MIN_LPB_VERSION;
+const MAX_LSB_VERSION: u32 = MAX_LPB_VERSION;
 
 const MAX_COMMANDS: usize = 200_000;
 const MAX_EXPRESSIONS: usize = 100_000;
@@ -30,7 +34,7 @@ impl Program {
     pub fn parse(bytes: &[u8]) -> Result<Self, ScriptError> {
         let mut input = Reader::new(bytes);
         let version = input.u32()?;
-        if version != 117 {
+        if !(MIN_LSB_VERSION..=MAX_LSB_VERSION).contains(&version) {
             return Err(input.error(format!("unsupported LSB version {version}")));
         }
         let flags = input.byte()?;
@@ -50,11 +54,13 @@ impl Program {
             let muted = input.byte()? != 0;
             let not_update = input.byte()? != 0;
             let line = input.u32()?;
-            let command = input.command(opcode, table, rows, width).map_err(|err| {
-                fail(format!(
-                    "line {line}, opcode {opcode:#04x}, record at {offset:#x}: {err}"
-                ))
-            })?;
+            let command = input
+                .command(version, opcode, table, rows, width)
+                .map_err(|err| {
+                    fail(format!(
+                        "line {line}, opcode {opcode:#04x}, record at {offset:#x}: {err}"
+                    ))
+                })?;
             if matches!(command, Command::Label(_)) && labels.insert(line, index).is_some() {
                 return Err(input.error(format!("duplicate label line {line}")));
             }
@@ -326,6 +332,12 @@ pub(super) enum Word {
         style: Option<Box<TextDecorator>>,
         link: Option<TextLink>,
     },
+    /// Compiled LiveParser variable expression used by TpWord < 102 (glyph 0x07).
+    VarExpr {
+        expr: Expression,
+        style: Option<Box<TextDecorator>>,
+        link: Option<TextLink>,
+    },
     Image(InlineImage),
     Line,
     Page,
@@ -335,6 +347,8 @@ pub(super) enum Word {
     Event(String),
     /// History-only text (TpWord glyph 0x0A); never shown in the main message box.
     History(String),
+    /// History-only compiled LiveParser expression used by TpWord < 102 (glyph 0x0A).
+    HistoryExpr(Expression),
     /// Row attributes (TpWord glyph 0x02).
     Div {
         align: u8,
@@ -409,10 +423,14 @@ impl<'a> Reader<'a> {
     }
 
     fn decode(&self, bytes: &[u8]) -> Result<String, ScriptError> {
-        SHIFT_JIS
-            .decode_without_bom_handling_and_without_replacement(bytes)
+        if let Some(value) =
+            SHIFT_JIS.decode_without_bom_handling_and_without_replacement(bytes)
+        {
+            return Ok(value.into_owned());
+        }
+        GBK.decode_without_bom_handling_and_without_replacement(bytes)
             .map(|value| value.into_owned())
-            .ok_or_else(|| self.error("invalid Windows-932 string"))
+            .ok_or_else(|| self.error("invalid Windows-932/GBK string"))
     }
 
     fn string(&mut self) -> Result<String, ScriptError> {
@@ -434,20 +452,7 @@ impl<'a> Reader<'a> {
         let value = match self.byte()? {
             0 => return self.string().map(Operand::Variable),
             1 => Value::Int(self.u32()? as i32),
-            2 => {
-                let bytes = self.take(10)?;
-                let significand = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-                let sign_exp = u16::from_le_bytes(bytes[8..].try_into().unwrap());
-                let sign = if sign_exp & 0x8000 == 0 { 1.0 } else { -1.0 };
-                let exp = sign_exp & 0x7fff;
-                let value = match exp {
-                    0x7fff if significand == 1 << 63 => f64::INFINITY,
-                    0x7fff => f64::NAN,
-                    0 => 0.0,
-                    _ => (significand as f64 / (1u64 << 63) as f64) * 2f64.powi(exp as i32 - 16383),
-                };
-                Value::Float(sign * value)
-            }
+            2 => Value::Float(decode_extended_float(self.take(10)?)),
             3 => Value::Flag(self.byte()? != 0),
             4 => Value::Str(self.string()?),
             other => return Err(self.error(format!("unknown operand type {other:#04x}"))),
@@ -523,8 +528,18 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn flag_expr(value: bool) -> Expression {
+        Expression(vec![Operation {
+            opcode: 1,
+            destination: String::new(),
+            function: None,
+            args: vec![Operand::Literal(Value::Flag(value))],
+        }])
+    }
+
     fn command(
         &mut self,
+        version: u32,
         opcode: u8,
         table: &[u8],
         rows: usize,
@@ -546,7 +561,11 @@ impl<'a> Reader<'a> {
             7 => Command::Wait {
                 condition: self.expression()?,
                 time: self.expression()?,
-                stop_event: self.expression()?,
+                stop_event: if version > 0x6A {
+                    self.expression()?
+                } else {
+                    Expression(Vec::new())
+                },
             },
             8 => Command::Box(self.properties(opcode, table, rows, width)?),
             9 => Command::Image(self.properties(opcode, table, rows, width)?),
@@ -560,9 +579,21 @@ impl<'a> Reader<'a> {
                 targets: self.expressions()?,
                 delete: self.expression()?,
                 params: [self.expression()?, self.expression()?],
-                source: self.expression()?,
-                stop_event: self.expression()?,
-                difference_only: self.expression()?,
+                source: if version > 0x64 {
+                    self.expression()?
+                } else {
+                    Expression(Vec::new())
+                },
+                stop_event: if version > 0x6A {
+                    self.expression()?
+                } else {
+                    Expression(Vec::new())
+                },
+                difference_only: if version > 0x74 {
+                    self.expression()?
+                } else {
+                    Expression(Vec::new())
+                },
             },
             14 => Command::Calc(self.expression()?),
             15 => Command::Declare {
@@ -594,14 +625,22 @@ impl<'a> Reader<'a> {
                     target: self.expression()?,
                     history: self.expression()?,
                     wait: self.expression()?,
-                    stop_event: self.expression()?,
+                    stop_event: if version > 0x6A {
+                        self.expression()?
+                    } else {
+                        Self::flag_expr(true)
+                    },
                 }
             }
             21 => Command::MovieStop {
                 target: self.expression()?,
                 time: self.expression()?,
                 wait: self.expression()?,
-                stop_event: self.expression()?,
+                stop_event: if version > 0x6A {
+                    self.expression()?
+                } else {
+                    Expression(Vec::new())
+                },
             },
             22 => Command::ClearHistory,
             23 => Command::Cinema(self.properties(opcode, table, rows, width)?),
@@ -619,7 +658,11 @@ impl<'a> Reader<'a> {
                 index: self.expression()?,
                 count: self.expression()?,
                 cut_break: self.expression()?,
-                format_name: self.expression()?,
+                format_name: if version > 0x6E {
+                    self.expression()?
+                } else {
+                    Expression(Vec::new())
+                },
             },
             30 => Command::Button(self.properties(opcode, table, rows, width)?),
             31 | 33 | 34 | 35 => {
@@ -640,7 +683,7 @@ impl<'a> Reader<'a> {
             38 => Command::GameSave {
                 slot: self.expression()?,
                 page: self.string()?,
-                label: self.u32()?,
+                label: if version > 0x68 { self.u32()? } else { 0 },
                 caption: self.expression()?,
             },
             39 => Command::GameLoad(self.expression()?),
@@ -673,9 +716,20 @@ impl<'a> Reader<'a> {
                 value: self.expression()?,
                 time: self.expression()?,
                 move_type: self.expression()?,
-                paused: self.expression()?,
+                paused: if version > 0x6B {
+                    self.expression()?
+                } else {
+                    Expression(Vec::new())
+                },
             },
-            58 => Command::FormatHistory(self.expression()?, self.expression()?),
+            58 => Command::FormatHistory(
+                self.expression()?,
+                if version > 0x6E {
+                    self.expression()?
+                } else {
+                    Expression(Vec::new())
+                },
+            ),
             59 | 60 => Command::Cabinet(
                 self.properties(opcode, table, rows, width)?,
                 self.expression()?,
@@ -699,17 +753,14 @@ impl<'a> Reader<'a> {
             .ok()
             .and_then(|value| value.parse::<u16>().ok())
             .ok_or_else(|| self.error("invalid TpWord version"))?;
-        // LSB 117 can embed older LiveNovel word formats. The main layout changes
-        // at 100 (decorator field width), 102 (var names), 104 (conditions) and
-        // 105 (links and image margins).
-        if !(100..=105).contains(&version) {
-            return Err(self.error(format!("unsupported TpWord version {version}")));
-        }
+        // Match pylivemaker's TpWord version layout across <100, 100, 101, 102..105+.
         let has_conditions = version >= 104;
         let new_links = version >= 105;
         let has_link_name = version < 105;
+        let var_has_link_name = version > 100 && version < 105;
         let mut decorators = Vec::new();
-        let decorator_count = self.count(38, MAX_WORDS)?;
+        let decorator_min_size = if version < 100 { 27 } else { 38 };
+        let decorator_count = self.count(decorator_min_size, MAX_WORDS)?;
         decorators.reserve(decorator_count);
         for _ in 0..decorator_count {
             let _count = self.u32()?;
@@ -718,11 +769,19 @@ impl<'a> Reader<'a> {
             let raw_size = self.u32()? as i32;
             let style_bits = self.byte()?;
             let _edge_style = self.byte()?;
-            let raw_outline = self.u32()?;
+            let outline_color = if version < 100 {
+                let raw = self.byte()?;
+                (raw != 0xff).then_some(u32::from(raw))
+            } else {
+                let raw = self.u32()?;
+                (raw <= 0xff_ffff).then_some(raw)
+            };
             let font_family = self.string()?;
             let ruby = self.string()?;
-            let _unk10 = self.u32()?;
-            let _unk11 = self.u32()?;
+            if version >= 100 {
+                let _unk10 = self.u32()?;
+                let _unk11 = self.u32()?;
+            }
             let ruby = ruby.trim().to_owned();
             decorators.push(TextDecorator {
                 color: (raw_color <= 0xff_ffff).then_some(raw_color),
@@ -732,7 +791,7 @@ impl<'a> Reader<'a> {
                 italic: style_bits & 0x02 != 0,
                 underline: style_bits & 0x04 != 0,
                 strikeout: style_bits & 0x08 != 0,
-                outline_color: (raw_outline <= 0xff_ffff).then_some(raw_outline),
+                outline_color,
                 font_family: (!font_family.is_empty()).then_some(font_family),
                 ruby: (!ruby.is_empty()).then_some(ruby),
             });
@@ -760,7 +819,7 @@ impl<'a> Reader<'a> {
                 }));
             }
         }
-        let count = self.count(5, MAX_WORDS)?;
+        let count = self.count(1, MAX_WORDS)?;
         let mut words = Vec::new();
         let mut run = String::new();
         let mut run_style: Option<TextDecorator> = None;
@@ -887,13 +946,13 @@ impl<'a> Reader<'a> {
                 7 | 10 => {
                     let decorator_index = self.u32()? as usize;
                     if version > 100 {
-                        self.u32()?; // unknown field
+                        self.u32()?; // unknown field (text speed)
                     }
                     let link = if new_links {
                         links
                             .get(self.u32()? as usize)
                             .and_then(|entry| entry.clone())
-                    } else if has_link_name {
+                    } else if var_has_link_name {
                         let name = self.string()?;
                         (!name.is_empty()).then(|| TextLink {
                             event: name.clone(),
@@ -902,21 +961,38 @@ impl<'a> Reader<'a> {
                     } else {
                         None
                     };
-                    let variable = self.string()?;
-                    if kind == 10 {
-                        Word::History(variable)
-                    } else {
-                        let style = decorators
-                            .get(decorator_index)
-                            .filter(|dec| !dec.is_default())
-                            .cloned();
-                        if style.is_none() && link.is_none() {
-                            Word::Variable(variable)
+                    if version < 102 {
+                        let expr = self.expression()?;
+                        if kind == 10 {
+                            Word::HistoryExpr(expr)
                         } else {
-                            Word::StyledVariable {
-                                name: variable,
+                            let style = decorators
+                                .get(decorator_index)
+                                .filter(|dec| !dec.is_default())
+                                .cloned();
+                            Word::VarExpr {
+                                expr,
                                 style: style.map(Box::new),
                                 link,
+                            }
+                        }
+                    } else {
+                        let variable = self.string()?;
+                        if kind == 10 {
+                            Word::History(variable)
+                        } else {
+                            let style = decorators
+                                .get(decorator_index)
+                                .filter(|dec| !dec.is_default())
+                                .cloned();
+                            if style.is_none() && link.is_none() {
+                                Word::Variable(variable)
+                            } else {
+                                Word::StyledVariable {
+                                    name: variable,
+                                    style: style.map(Box::new),
+                                    link,
+                                }
                             }
                         }
                     }

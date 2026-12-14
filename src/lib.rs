@@ -81,6 +81,8 @@ impl GameSession {
         let height = project.height;
         vm.set_screen_size(width, height)
             .map_err(|e| e.to_string())?;
+        vm.set_project_title(&project.title)
+            .map_err(|e| e.to_string())?;
         for (name, value) in project.settings {
             vm.set_project_value(&name, value)
                 .map_err(|e| e.to_string())?;
@@ -90,6 +92,7 @@ impl GameSession {
         let mut total = 0;
         for path in paths {
             let canonical = key(&path)?;
+            vm.insert_archive_entry(&canonical);
             let Some((_, ext)) = canonical.rsplit_once('.') else {
                 continue;
             };
